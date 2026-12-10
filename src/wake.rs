@@ -1,0 +1,1463 @@
+//! Always-on wake-word listener.
+//!
+//! The microphone stream is opened once and kept alive in a dedicated thread.
+//! A lightweight WebRTC VAD cuts speech into utterances; every closed utterance
+//! is transcribed by Qwen3-ASR. There is no streaming/partial recognition: the
+//! model only sees the complete segment after the pause. If the configured wake
+//! phrase is present, the command is sent to the dialog loop. No Enter key is
+//! involved.
+//!
+//! The wake phrase is deliberately arbitrary: it is compared against the
+//! transcript rather than baked into an acoustic model. Cyrillic and Latin
+//! spellings are transliterated to the same form, so `Джарвис` and `Jarvis`
+//! both match the same configured word.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use cpal::SampleFormat;
+use cpal::traits::{DeviceTrait, StreamTrait};
+use webrtc_vad::{SampleRate, Vad, VadMode};
+
+use crate::audio;
+use crate::config::Config;
+use crate::stt;
+
+const TARGET_RATE: u32 = 16_000;
+const FRAME_MS: u64 = 20;
+const FRAME_SAMPLES: usize = (TARGET_RATE as usize * FRAME_MS as usize) / 1000;
+const PREROLL_MS: u64 = 300;
+const START_SPEECH_FRAMES: usize = 3;
+const MIN_SPEECH_MS: u64 = 200;
+const MAX_SEGMENT_MS: u64 = 15_000;
+
+#[derive(Debug, Clone)]
+pub enum WakeEvent {
+    /// Only the wake word was heard; the main loop should prompt and arm the
+    /// listener for the following command.
+    Wake,
+    /// Wake word plus a command, or a command after a wake-only event.
+    Command(String),
+    /// No command arrived during the command window.
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Idle,
+    Command,
+}
+
+struct Control {
+    enabled: bool,
+    mode: Mode,
+    stop: bool,
+    epoch: u64,
+    command_deadline: Option<Instant>,
+    command_timeout: Duration,
+    debug: bool,
+    barge: bool,
+}
+
+impl Control {
+    fn new(command_timeout: Duration, debug: bool) -> Self {
+        Control {
+            enabled: true,
+            mode: Mode::Idle,
+            stop: false,
+            epoch: 0,
+            command_deadline: None,
+            command_timeout,
+            debug,
+            barge: false,
+        }
+    }
+}
+
+/// Handle to the background listener. Dropping it stops the thread.
+pub struct WakeHandle {
+    rx: Receiver<WakeEvent>,
+    barge_rx: Arc<Mutex<Receiver<WakeEvent>>>,
+    control: Arc<Mutex<Control>>,
+    alive: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Cloneable receiver for the barge-in watcher. It sees wake/command events
+/// while JARVIS is speaking, independently of the main dialog receiver.
+#[derive(Clone)]
+pub struct BargeHandle {
+    rx: Arc<Mutex<Receiver<WakeEvent>>>,
+}
+
+impl BargeHandle {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<WakeEvent> {
+        self.rx
+            .lock()
+            .ok()
+            .and_then(|rx| rx.recv_timeout(timeout).ok())
+    }
+}
+
+impl WakeHandle {
+    pub fn start(cfg: &Config) -> Result<Self> {
+        if cfg.wake_words.is_empty() {
+            bail!("WAKE_WORDS пуст: нечего слушать");
+        }
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let (barge_tx, barge_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let control = Arc::new(Mutex::new(Control::new(
+            Duration::from_secs(cfg.wake_timeout_secs),
+            cfg.wake_debug,
+        )));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let cfg_thread = cfg.clone();
+        let control_thread = control.clone();
+        let alive_thread = alive.clone();
+        let thread = thread::Builder::new()
+            .name("jarvis-wake".to_string())
+            .spawn(move || {
+                let result = run_listener(
+                    cfg_thread,
+                    event_tx,
+                    barge_tx,
+                    control_thread,
+                    alive_thread.clone(),
+                    ready_tx,
+                );
+                if let Err(err) = result {
+                    eprintln!("wake: {err}");
+                }
+                alive_thread.store(false, Ordering::SeqCst);
+            })?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => Ok(WakeHandle {
+                rx: event_rx,
+                barge_rx: Arc::new(Mutex::new(barge_rx)),
+                control,
+                alive,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                bail!("{err}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                bail!("wake: поток запуска завершился без ответа");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut control) = control.lock() {
+                    control.stop = true;
+                }
+                // Do not block shutdown if the model is still loading; the
+                // thread will observe `stop` and clean up by itself.
+                drop(thread);
+                bail!("wake: таймаут запуска (30 с)");
+            }
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<WakeEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<WakeEvent, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// Stop reacting to microphone audio, but keep the stream and model alive.
+    pub fn pause(&self) {
+        self.update(|control| {
+            control.enabled = false;
+            control.command_deadline = None;
+            control.epoch += 1;
+            if control.debug {
+                eprintln!("[wake] paused");
+            }
+        });
+    }
+
+    /// Return to idle listening and discard anything captured while paused.
+    pub fn resume(&self) {
+        // Drain while we are still paused. Doing it after enabling can throw
+        // away a fresh wake event that arrived immediately after resume.
+        self.drain();
+        self.drain_barge();
+        self.update(|control| {
+            control.mode = Mode::Idle;
+            control.enabled = true;
+            control.command_deadline = None;
+            control.barge = false;
+            control.epoch += 1;
+            if control.debug {
+                eprintln!("[wake] resumed idle");
+            }
+        });
+    }
+
+    /// Idle listening while JARVIS speaks. In this mode a bare "стоп" /
+    /// "хватит" also interrupts playback, not only the wake word.
+    pub fn start_barge(&self) {
+        self.drain();
+        self.drain_barge();
+        self.update(|control| {
+            control.mode = Mode::Idle;
+            control.enabled = true;
+            control.command_deadline = None;
+            control.barge = true;
+            control.epoch += 1;
+            if control.debug {
+                eprintln!("[wake] barge-in listening");
+            }
+        });
+    }
+
+    pub fn stop_barge(&self) {
+        self.update(|control| control.barge = false);
+    }
+
+    /// Start a follow-up window without requiring the wake word. Used for
+    /// ChatGPT-style continuous conversation after an answer.
+    pub fn arm_followup(&self) {
+        self.drain();
+        self.drain_barge();
+        self.update(|control| {
+            let timeout = control.command_timeout;
+            control.mode = Mode::Command;
+            control.enabled = true;
+            control.command_deadline = Some(Instant::now() + timeout);
+            control.barge = false;
+            control.epoch += 1;
+            if control.debug {
+                eprintln!("[wake] follow-up window");
+            }
+        });
+    }
+
+    pub fn drain(&self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+
+    pub fn barge_handle(&self) -> BargeHandle {
+        BargeHandle {
+            rx: self.barge_rx.clone(),
+        }
+    }
+
+    fn drain_barge(&self) {
+        if let Ok(rx) = self.barge_rx.lock() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+            && self
+                .thread
+                .as_ref()
+                .map(|thread| !thread.is_finished())
+                .unwrap_or(false)
+    }
+
+    pub fn stop(&mut self) {
+        self.update(|control| {
+            control.stop = true;
+            control.enabled = false;
+            control.epoch += 1;
+        });
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn update(&self, update: impl FnOnce(&mut Control)) {
+        if let Ok(mut control) = self.control.lock() {
+            update(&mut control);
+        }
+    }
+}
+
+impl Drop for WakeHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_listener(
+    cfg: Config,
+    event_tx: mpsc::Sender<WakeEvent>,
+    barge_tx: mpsc::Sender<WakeEvent>,
+    control: Arc<Mutex<Control>>,
+    alive: Arc<AtomicBool>,
+    ready: SyncSender<std::result::Result<(), String>>,
+) -> Result<()> {
+    // ~22 s of 48 kHz stereo audio: enough buffer for a long Qwen pass without
+    // dropping the user's next wake word.
+    let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(512);
+    let (stream, native_rate) = match open_input_stream(&cfg, audio_tx) {
+        Ok(value) => value,
+        Err(err) => {
+            let _ = ready.send(Err(err.to_string()));
+            alive.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+    };
+
+    if let Err(err) = stream.play() {
+        let _ = ready.send(Err(format!("не удалось запустить микрофон: {err}")));
+        alive.store(false, Ordering::SeqCst);
+        return Ok(());
+    }
+
+    if ready.send(Ok(())).is_err() {
+        return Ok(());
+    }
+
+    let mut resampler = Resampler::new(native_rate);
+    let mut segmenter = Segmenter::new(&cfg);
+    let mut frame_buf: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
+    let mut sequence = 0u64;
+    let mut last_audio = Instant::now();
+    let mut last_epoch = control
+        .lock()
+        .map(|control| control.epoch)
+        .unwrap_or_default();
+
+    loop {
+        let (stop, enabled, mode, mut deadline, epoch) = {
+            let control = match control.lock() {
+                Ok(control) => control,
+                Err(_) => break,
+            };
+            (
+                control.stop,
+                control.enabled,
+                control.mode,
+                control.command_deadline,
+                control.epoch,
+            )
+        };
+
+        if stop {
+            break;
+        }
+
+        if epoch != last_epoch {
+            last_epoch = epoch;
+            resampler.reset();
+            segmenter.reset();
+            frame_buf.clear();
+            // Audio captured while paused/TTS is stale. Drop the whole queue,
+            // not just the newest sample, or the next wake word gets mixed
+            // with JARVIS's own voice.
+            while audio_rx.try_recv().is_ok() {}
+        }
+
+        if !enabled {
+            while audio_rx.try_recv().is_ok() {
+                last_audio = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            if mode == Mode::Command && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                timeout(&control, &event_tx, &barge_tx);
+            }
+            continue;
+        }
+
+        match audio_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(chunk) => {
+                last_audio = Instant::now();
+                let mut pcm = Vec::with_capacity(chunk.len() / 2);
+                resampler.push(&chunk, &mut pcm);
+                frame_buf.extend_from_slice(&pcm);
+
+                while frame_buf.len() >= FRAME_SAMPLES {
+                    let frame = frame_buf.drain(..FRAME_SAMPLES).collect::<Vec<_>>();
+                    if let Some(segment) = segmenter.feed(&frame) {
+                        if let Err(err) = process_segment(
+                            &cfg, &control, &event_tx, &barge_tx, segment, mode, sequence,
+                        ) {
+                            // A corrupted segment must not kill the listener.
+                            eprintln!("wake: сегмент пропущен: {err}");
+                        }
+                        sequence += 1;
+                        // Qwen can take a few seconds on a long segment; the
+                        // mic kept delivering audio meanwhile, so do not treat
+                        // that as a dead input and restart the listener.
+                        last_audio = Instant::now();
+                        if control
+                            .lock()
+                            .map(|control| control.epoch)
+                            .unwrap_or(last_epoch)
+                            != last_epoch
+                        {
+                            break;
+                        }
+                    } else if mode == Mode::Command && segmenter.is_speech() {
+                        // The user is still talking. Keep the command window
+                        // open instead of timing out mid-phrase.
+                        if let Ok(mut control) = control.lock() {
+                            let extended = Instant::now() + control.command_timeout;
+                            control.command_deadline = Some(extended);
+                            deadline = Some(extended);
+                        }
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if last_audio.elapsed() > Duration::from_secs(5) {
+                    eprintln!("wake: микрофон перестал присылать аудио, перезапускаю слушатель");
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        let (current_mode, current_deadline) = control
+            .lock()
+            .map(|control| (control.mode, control.command_deadline))
+            .unwrap_or((mode, deadline));
+        if current_mode == Mode::Command
+            && !segmenter.is_speech()
+            && current_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            timeout(&control, &event_tx, &barge_tx);
+        }
+    }
+
+    drop(stream);
+    Ok(())
+}
+
+fn timeout(
+    control: &Arc<Mutex<Control>>,
+    event_tx: &mpsc::Sender<WakeEvent>,
+    barge_tx: &mpsc::Sender<WakeEvent>,
+) {
+    let _ = event_tx.send(WakeEvent::Timeout);
+    let _ = barge_tx.send(WakeEvent::Timeout);
+    if let Ok(mut control) = control.lock() {
+        if control.debug {
+            eprintln!("[wake] command window timeout");
+        }
+        control.enabled = false;
+        control.mode = Mode::Idle;
+        control.command_deadline = None;
+        control.epoch += 1;
+    }
+}
+
+/// Extend the command window without resetting the VAD/audio queue. Used when
+/// the transcript was just a thinking noise and the user is still speaking.
+fn extend_command_control(control: &Arc<Mutex<Control>>) {
+    if let Ok(mut control) = control.lock() {
+        let timeout = control.command_timeout;
+        control.enabled = true;
+        control.mode = Mode::Command;
+        control.command_deadline = Some(Instant::now() + timeout);
+        if control.debug {
+            eprintln!("[wake] command window extended after filler");
+        }
+    }
+}
+
+fn pause_control(control: &Arc<Mutex<Control>>) {
+    if let Ok(mut control) = control.lock() {
+        control.enabled = false;
+        control.mode = Mode::Idle;
+        control.command_deadline = None;
+        control.epoch += 1;
+    }
+}
+
+/// Arm the command window before the acknowledgement beep. Otherwise the
+/// first syllables of a command spoken right after the wake word would land
+/// while the listener is still paused.
+fn arm_command_control(control: &Arc<Mutex<Control>>) {
+    if let Ok(mut control) = control.lock() {
+        let timeout = control.command_timeout;
+        control.enabled = true;
+        control.mode = Mode::Command;
+        control.command_deadline = Some(Instant::now() + timeout);
+        control.epoch += 1;
+        if control.debug {
+            eprintln!("[wake] command window armed");
+        }
+    }
+}
+
+fn emit(event_tx: &mpsc::Sender<WakeEvent>, barge_tx: &mpsc::Sender<WakeEvent>, event: WakeEvent) {
+    let _ = event_tx.send(event.clone());
+    let _ = barge_tx.send(event);
+}
+
+fn process_segment(
+    cfg: &Config,
+    control: &Arc<Mutex<Control>>,
+    event_tx: &mpsc::Sender<WakeEvent>,
+    barge_tx: &mpsc::Sender<WakeEvent>,
+    segment: Vec<f32>,
+    mode: Mode,
+    sequence: u64,
+) -> Result<()> {
+    let min_samples = (TARGET_RATE as usize * MIN_SPEECH_MS as usize) / 1000;
+    if segment.len() < min_samples {
+        return Ok(());
+    }
+
+    // Quiet music/noise used to be transcribed as "Редактор субтитров..."
+    // and could even trigger playback. Gate by energy before spending a Qwen
+    // pass on a segment that contains no real voice.
+    let rms = (segment.iter().map(|sample| sample * sample).sum::<f32>()
+        / segment.len().max(1) as f32)
+        .sqrt();
+    if rms < cfg.wake_min_rms * 0.6 {
+        if cfg.wake_debug {
+            eprintln!("[wake] шумовой сегмент отброшен: rms {rms:.4}");
+        }
+        return Ok(());
+    }
+
+    let path = cfg
+        .temp_dir
+        .join(format!("wake_{}_{sequence}.wav", std::process::id()));
+    audio::write_wav(&path, &segment)?;
+
+    // Transcribe the complete utterance once, after the pause. There is no
+    // streaming/partial recognition: Qwen only sees the closed VAD segment.
+    let heard = match stt::transcribe(cfg, &path) {
+        Ok(text) => clean_transcript(&text),
+        Err(err) => {
+            eprintln!("wake: распознавание: {err}");
+            String::new()
+        }
+    };
+
+    if cfg.wake_debug {
+        eprintln!(
+            "[wake] {:.2} с, heard: {}",
+            segment.len() as f32 / TARGET_RATE as f32,
+            if heard.is_empty() {
+                "(пусто)"
+            } else {
+                &heard
+            }
+        );
+    }
+
+    match mode {
+        Mode::Command => {
+            if cfg.wake_debug {
+                eprintln!("[wake] final command: {heard}");
+            }
+            // The user may repeat the wake word during a follow-up window.
+            let text = match match_wake(&heard, &cfg.wake_words) {
+                Some(rest) if rest.trim().is_empty() => {
+                    let _ = std::fs::remove_file(&path);
+                    arm_command_control(control);
+                    emit(event_tx, barge_tx, WakeEvent::Wake);
+                    return Ok(());
+                }
+                Some(rest) => rest,
+                None => heard,
+            };
+            if !text.trim().is_empty() && is_filler_command(&text) {
+                let _ = std::fs::remove_file(&path);
+                if cfg.wake_debug {
+                    eprintln!("[wake] filler ignored: {text:?}");
+                }
+                extend_command_control(control);
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&path);
+            if text.trim().is_empty() {
+                timeout(control, event_tx, barge_tx);
+            } else {
+                pause_control(control);
+                emit(
+                    event_tx,
+                    barge_tx,
+                    WakeEvent::Command(text.trim().to_string()),
+                );
+            }
+        }
+        Mode::Idle => {
+            let barge = control.lock().map(|control| control.barge).unwrap_or(false);
+            let matched = match_wake(&heard, &cfg.wake_words).or_else(|| {
+                if barge {
+                    match_wake_anywhere(&heard, &cfg.wake_words)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(remainder) = matched {
+                let _ = std::fs::remove_file(&path);
+                if remainder.trim().is_empty() {
+                    arm_command_control(control);
+                    emit(event_tx, barge_tx, WakeEvent::Wake);
+                } else {
+                    pause_control(control);
+                    emit(
+                        event_tx,
+                        barge_tx,
+                        WakeEvent::Command(remainder.trim().to_string()),
+                    );
+                }
+            } else if barge
+                && heard.split_whitespace().count() <= 4
+                && (is_stop_phrase(&heard) || has_stop_word(&heard))
+            {
+                pause_control(control);
+                let _ = std::fs::remove_file(&path);
+                emit(event_tx, barge_tx, WakeEvent::Command("стоп".to_string()));
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn clean_transcript(text: &str) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("[BLANK_AUDIO]", " ")
+        .replace("[BLANK AUDIO]", " ");
+    stt::filter_hallucinations(&joined)
+        .trim()
+        .trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '«' | '»' | '“' | '”' | '-' | '—' | '–')
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn open_input_stream(cfg: &Config, tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
+    let device = audio::pick_device(cfg)?;
+    println!("wake: микрофон {device}");
+
+    let supported = device.default_input_config()?;
+    let sample_format = supported.sample_format();
+    let supported_buffer = *supported.buffer_size();
+    let default_config: cpal::StreamConfig = supported.into();
+    let rate = default_config.sample_rate;
+    let channels = default_config.channels as usize;
+
+    let mut stream_config = default_config;
+    if let cpal::SupportedBufferSize::Range { min, max } = supported_buffer {
+        let frames = 2048u32.clamp(min, max);
+        stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
+    }
+
+    let err_fn = |err: cpal::Error| {
+        let text = err.to_string();
+        if !text.contains("buffer underrun or overrun") {
+            eprintln!("wake audio input error: {text}");
+        }
+    };
+
+    let build = |config: cpal::StreamConfig| -> Result<cpal::Stream> {
+        let tx = tx.clone();
+        match sample_format {
+            SampleFormat::F32 => Ok(device.build_input_stream(
+                config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    send_mono(data.iter().copied(), channels, &tx);
+                },
+                err_fn,
+                None,
+            )?),
+            SampleFormat::I16 => Ok(device.build_input_stream(
+                config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    send_mono(
+                        data.iter().map(|&value| value as f32 / 32768.0),
+                        channels,
+                        &tx,
+                    );
+                },
+                err_fn,
+                None,
+            )?),
+            SampleFormat::U16 => Ok(device.build_input_stream(
+                config,
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    send_mono(
+                        data.iter().map(|&value| (value as f32 - 32768.0) / 32768.0),
+                        channels,
+                        &tx,
+                    );
+                },
+                err_fn,
+                None,
+            )?),
+            other => bail!("неподдерживаемый формат входа: {other:?}"),
+        }
+    };
+
+    let stream = match build(stream_config) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("wake: фиксированный буфер отклонён ({err}), пробую стандартный");
+            build(default_config)?
+        }
+    };
+
+    Ok((stream, rate))
+}
+
+fn send_mono(samples: impl Iterator<Item = f32>, channels: usize, tx: &SyncSender<Vec<f32>>) {
+    let channels = channels.max(1);
+    let mut mono = Vec::new();
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for sample in samples {
+        sum += sample;
+        count += 1;
+        if count == channels {
+            mono.push(sum / channels as f32);
+            sum = 0.0;
+            count = 0;
+        }
+    }
+    if count > 0 {
+        mono.push(sum / count as f32);
+    }
+    if !mono.is_empty() {
+        // Never block the audio callback. If the worker is busy, dropping a
+        // chunk is better than an audible glitch or a deadlock.
+        let _ = tx.try_send(mono);
+    }
+}
+
+struct Resampler {
+    step: f64,
+    pos: f64,
+    buffer: Vec<f32>,
+}
+
+impl Resampler {
+    fn new(rate: u32) -> Self {
+        let step = if rate == 0 {
+            1.0
+        } else {
+            rate as f64 / TARGET_RATE as f64
+        };
+        Resampler {
+            step,
+            pos: 0.0,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        self.buffer.extend_from_slice(input);
+
+        while self.pos + 1.0 < self.buffer.len() as f64 {
+            let index = self.pos.floor() as usize;
+            let fraction = (self.pos - index as f64) as f32;
+            let a = self.buffer[index];
+            let b = self.buffer[index + 1];
+            out.push(a + (b - a) * fraction);
+            self.pos += self.step;
+        }
+
+        let consumed = self.pos.floor() as usize;
+        if consumed > 0 {
+            let consumed = consumed.min(self.buffer.len());
+            self.buffer.drain(..consumed);
+            self.pos -= consumed as f64;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.pos = 0.0;
+    }
+}
+
+enum SegmentState {
+    Idle,
+    Speech {
+        samples: Vec<f32>,
+        speech_frames: usize,
+        silence_frames: usize,
+    },
+}
+
+struct Segmenter {
+    vad: Vad,
+    pre_roll: VecDeque<Vec<f32>>,
+    pre_roll_max: usize,
+    state: SegmentState,
+    speech_run: usize,
+    min_rms: f32,
+    silence_frames_needed: usize,
+    min_speech_frames: usize,
+    max_frames: usize,
+    debug: bool,
+}
+
+impl Segmenter {
+    fn new(cfg: &Config) -> Self {
+        Segmenter {
+            vad: new_vad(),
+            pre_roll: VecDeque::new(),
+            pre_roll_max: (PREROLL_MS / FRAME_MS).max(1) as usize,
+            state: SegmentState::Idle,
+            speech_run: 0,
+            min_rms: cfg.wake_min_rms,
+            silence_frames_needed: cfg.wake_silence_ms.div_ceil(FRAME_MS).max(1) as usize,
+            min_speech_frames: (MIN_SPEECH_MS / FRAME_MS).max(1) as usize,
+            max_frames: (MAX_SEGMENT_MS / FRAME_MS).max(1) as usize,
+            debug: cfg.wake_debug,
+        }
+    }
+
+    fn feed(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+        let pcm = frame
+            .iter()
+            .map(|&sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
+            .collect::<Vec<_>>();
+        let voiced = self.vad.is_voice_segment(&pcm).unwrap_or(false);
+        let rms = (frame.iter().map(|sample| sample * sample).sum::<f32>()
+            / frame.len().max(1) as f32)
+            .sqrt();
+        let speech = voiced && rms >= self.min_rms;
+
+        match &mut self.state {
+            SegmentState::Idle => {
+                self.pre_roll.push_back(frame.to_vec());
+                while self.pre_roll.len() > self.pre_roll_max {
+                    self.pre_roll.pop_front();
+                }
+
+                if speech {
+                    self.speech_run += 1;
+                    if self.speech_run >= START_SPEECH_FRAMES {
+                        let mut samples = Vec::new();
+                        for chunk in self.pre_roll.drain(..) {
+                            samples.extend(chunk);
+                        }
+                        if self.debug {
+                            eprintln!(
+                                "[wake-vad] speech start: rms {:.4}, pre-roll {:.2} с",
+                                rms,
+                                samples.len() as f32 / TARGET_RATE as f32
+                            );
+                        }
+                        self.state = SegmentState::Speech {
+                            samples,
+                            speech_frames: self.speech_run,
+                            silence_frames: 0,
+                        };
+                        self.speech_run = 0;
+                    }
+                } else {
+                    self.speech_run = 0;
+                }
+                None
+            }
+            SegmentState::Speech {
+                samples,
+                speech_frames,
+                silence_frames,
+            } => {
+                samples.extend_from_slice(frame);
+                if speech {
+                    *speech_frames += 1;
+                    *silence_frames = 0;
+                } else {
+                    *silence_frames += 1;
+                }
+
+                let enough_silence = *silence_frames >= self.silence_frames_needed;
+                let enough_speech = *speech_frames >= self.min_speech_frames;
+                let too_long = samples.len() / FRAME_SAMPLES >= self.max_frames;
+
+                // A click, beep or one short noise blip used to leave the VAD
+                // in Speech state until the 15-second cap, blocking commands.
+                // If silence is over and there was never enough speech, drop
+                // the segment and return to Idle immediately.
+                if (enough_silence || too_long) && !enough_speech {
+                    if self.debug {
+                        eprintln!(
+                            "[wake-vad] blip discarded: speech {:.2} с, total {:.2} с",
+                            *speech_frames as f32 * FRAME_MS as f32 / 1000.0,
+                            samples.len() as f32 / TARGET_RATE as f32
+                        );
+                    }
+                    self.state = SegmentState::Idle;
+                    self.vad = new_vad();
+                    self.pre_roll.clear();
+                    self.speech_run = 0;
+                    return None;
+                }
+
+                if (enough_silence && enough_speech) || too_long {
+                    if self.debug {
+                        eprintln!(
+                            "[wake-vad] segment end: speech {:.2} с, silence {:.2} с, total {:.2} с",
+                            *speech_frames as f32 * FRAME_MS as f32 / 1000.0,
+                            *silence_frames as f32 * FRAME_MS as f32 / 1000.0,
+                            samples.len() as f32 / TARGET_RATE as f32
+                        );
+                    }
+                    let finished = match std::mem::replace(&mut self.state, SegmentState::Idle) {
+                        SegmentState::Speech { samples, .. } => samples,
+                        SegmentState::Idle => Vec::new(),
+                    };
+                    self.vad = new_vad();
+                    self.pre_roll.clear();
+                    self.speech_run = 0;
+                    Some(finished)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn is_speech(&self) -> bool {
+        matches!(self.state, SegmentState::Speech { .. })
+    }
+
+    fn reset(&mut self) {
+        self.vad = new_vad();
+        self.pre_roll.clear();
+        self.speech_run = 0;
+        self.state = SegmentState::Idle;
+    }
+}
+
+fn new_vad() -> Vad {
+    // `Vad::reset()` also resets the sample rate and mode to 8 kHz/Quality,
+    // which silently breaks the 16 kHz/20 ms frames used here. Recreate the
+    // instance instead. Quality mode is more sensitive than Aggressive; the
+    // strict wake-word matcher filters background speech afterwards.
+    Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, VadMode::Quality)
+}
+
+fn is_stop_phrase(text: &str) -> bool {
+    let normalized = text
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>();
+    let first = normalized.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "стоп"
+            | "стой"
+            | "хватит"
+            | "замолчи"
+            | "заткнись"
+            | "тихо"
+            | "отмена"
+            | "перестань"
+            | "stop"
+            | "shut"
+            | "quiet"
+            | "enough"
+    )
+}
+
+fn has_stop_word(text: &str) -> bool {
+    let normalized = text
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>();
+    normalized.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "стоп"
+                | "стой"
+                | "хватит"
+                | "замолчи"
+                | "заткнись"
+                | "тихо"
+                | "отмена"
+                | "перестань"
+                | "stop"
+                | "shut"
+                | "quiet"
+                | "enough"
+        )
+    })
+}
+
+fn is_filler(token: &str) -> bool {
+    matches!(
+        token,
+        // Raw Cyrillic forms.
+        "эй"
+            | "ей"
+            | "окей"
+            | "слушай"
+            | "привет"
+            | "здравствуй"
+            | "а"
+            | "о"
+            | "ну"
+            | "так"
+            // Transliterated forms; `is_filler` receives normalized tokens.
+            | "ey"
+            | "yey"
+            | "hey"
+            | "okey"
+            | "okay"
+            | "ok"
+            | "slushay"
+            | "privet"
+            | "zdravstvuy"
+            | "a"
+            | "o"
+            | "nu"
+            | "tak"
+    )
+}
+
+fn word_eq(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let longest = expected.chars().count().max(actual.chars().count());
+    if longest <= 3 {
+        return false;
+    }
+    levenshtein(expected, actual) <= 1
+}
+
+fn word_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_filler_token(token: &str) -> bool {
+    is_filler(token) || is_filler(&transliterate(token))
+}
+
+fn match_phrase_at(tokens: &[String], start: usize, wake: &[String]) -> Option<usize> {
+    if wake.is_empty() || start + wake.len() > tokens.len() {
+        return None;
+    }
+    let matched = wake.iter().enumerate().all(|(index, expected)| {
+        word_eq(
+            &transliterate(expected),
+            &transliterate(&tokens[start + index]),
+        )
+    });
+    matched.then_some(start + wake.len())
+}
+
+/// Match the wake phrase at the start of the utterance (optionally after
+/// fillers such as "эй", "слушай", "ну"). Returns the command remainder.
+/// A short "м", "э", "ну" after the wake word is a thinking noise, not a
+/// command. Treat it as a filler and keep the command window open.
+fn is_filler_command(text: &str) -> bool {
+    let tokens = word_tokens(text);
+    if tokens.is_empty() {
+        return true;
+    }
+    if tokens.len() != 1 {
+        return false;
+    }
+    let word = tokens[0].as_str();
+    if matches!(
+        word,
+        "да" | "нет"
+            | "ок"
+            | "ok"
+            | "стоп"
+            | "тише"
+            | "громче"
+            | "дальше"
+            | "пауза"
+            | "продолжай"
+            | "включи"
+            | "выключи"
+    ) {
+        return false;
+    }
+    let letters = word.chars().filter(|ch| ch.is_alphabetic()).count();
+    if letters <= 2 {
+        return true;
+    }
+    matches!(
+        word,
+        "сейчас"
+            | "короче"
+            | "значит"
+            | "слушай"
+            | "эй"
+            | "ой"
+            | "блин"
+            | "хм"
+            | "мм"
+            | "ээ"
+            | "ага"
+            | "угу"
+    )
+}
+
+fn match_wake(text: &str, wake_words: &[String]) -> Option<String> {
+    let tokens = word_tokens(text);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut starts = vec![0usize];
+    let mut index = 0usize;
+    while index < tokens.len() && is_filler_token(&tokens[index]) {
+        index += 1;
+        starts.push(index);
+    }
+
+    for start in starts {
+        for wake in wake_words {
+            let wake_tokens = word_tokens(wake);
+            if let Some(end) = match_phrase_at(&tokens, start, &wake_tokens) {
+                return Some(tokens[end..].join(" "));
+            }
+        }
+    }
+    None
+}
+
+/// Barge-in variant: JARVIS's own TTS may precede the user's wake word in the
+/// same segment, so search at every token position.
+fn match_wake_anywhere(text: &str, wake_words: &[String]) -> Option<String> {
+    let tokens = word_tokens(text);
+    // Only the tail can be the user's live command: earlier tokens are usually
+    // JARVIS's own TTS picked up by the microphone. This keeps self-barge from
+    // triggering on the assistant's own name.
+    let from = tokens.len().saturating_sub(12);
+    for start in from..tokens.len() {
+        for wake in wake_words {
+            let wake_tokens = word_tokens(wake);
+            if let Some(end) = match_phrase_at(&tokens, start, &wake_tokens) {
+                return Some(tokens[end..].join(" "));
+            }
+        }
+    }
+    None
+}
+
+fn transliterate(input: &str) -> String {
+    let input = input.to_lowercase();
+    let chars = input.chars().collect::<Vec<_>>();
+    let mut output = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == 'д' && chars.get(index + 1) == Some(&'ж') {
+            output.push('j');
+            index += 2;
+            continue;
+        }
+        let mapped = match ch {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' => "i",
+            'й' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' => "",
+            'ы' => "y",
+            'ь' => "",
+            'э' => "e",
+            'ю' => "yu",
+            'я' => "ya",
+            'ё' => "e",
+            other => {
+                output.push(other);
+                index += 1;
+                continue;
+            }
+        };
+        output.push_str(mapped);
+        index += 1;
+    }
+    output
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a = a.chars().collect::<Vec<_>>();
+    let b = b.chars().collect::<Vec<_>>();
+    let mut previous = (0..=b.len()).collect::<Vec<_>>();
+    let mut current = vec![0usize; b.len() + 1];
+
+    for (i, &ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            current[j + 1] = (previous[j] + cost)
+                .min(previous[j + 1] + 1)
+                .min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+
+    previous[b.len()]
+}
+
+/// Offline validation: feed a WAV file through the same VAD, wake model and
+/// matcher without opening the microphone.
+pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
+    let recording = audio::read_wav(path)?;
+    let mut samples = audio::resample_mono(&recording.raw, recording.rate, recording.channels);
+    println!(
+        "wake-test: {} ({:.2} с, {} Гц, {} канал(ов))",
+        path.display(),
+        samples.len() as f32 / TARGET_RATE as f32,
+        recording.rate,
+        recording.channels
+    );
+    println!("wake words: {}", cfg.wake_words.join(", "));
+
+    let mut segmenter = Segmenter::new(cfg);
+    let mut sequence = 0u64;
+    let mut awaiting_command = false;
+    let mut found = 0usize;
+
+    // Ensure the final utterance is closed even if the file ends mid-speech.
+    samples.extend(std::iter::repeat_n(0.0, TARGET_RATE as usize * 2));
+
+    for chunk in samples.chunks(FRAME_SAMPLES) {
+        if chunk.len() < FRAME_SAMPLES {
+            break;
+        }
+        let Some(segment) = segmenter.feed(chunk) else {
+            continue;
+        };
+        sequence += 1;
+        println!(
+            "\n[{sequence}] сегмент {:.2} с",
+            segment.len() as f32 / TARGET_RATE as f32
+        );
+
+        let wav = cfg
+            .temp_dir
+            .join(format!("wake_test_{}_{sequence}.wav", std::process::id()));
+        audio::write_wav(&wav, &segment)?;
+        let heard = match stt::transcribe(cfg, &wav) {
+            Ok(text) => clean_transcript(&text),
+            Err(err) => {
+                eprintln!("  ошибка распознавания: {err}");
+                String::new()
+            }
+        };
+        println!(
+            "  STT: {}",
+            if heard.is_empty() {
+                "(пусто)"
+            } else {
+                &heard
+            }
+        );
+
+        if awaiting_command {
+            awaiting_command = false;
+            let command = heard;
+            let _ = std::fs::remove_file(&wav);
+            if command.trim().is_empty() {
+                println!("  COMMAND: (не расслышал)");
+            } else {
+                found += 1;
+                println!("  COMMAND: {command}");
+            }
+            continue;
+        }
+
+        match match_wake(&heard, &cfg.wake_words) {
+            Some(remainder) if remainder.trim().is_empty() => {
+                let _ = std::fs::remove_file(&wav);
+                found += 1;
+                awaiting_command = true;
+                println!("  WAKE: да, жду команду");
+            }
+            Some(remainder) => {
+                let _ = std::fs::remove_file(&wav);
+                found += 1;
+                println!("  COMMAND: {remainder}");
+            }
+            None => {
+                let _ = std::fs::remove_file(&wav);
+                println!("  wake word не найден");
+            }
+        }
+    }
+
+    println!("\nитого найдено событий: {found}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_filler_command, levenshtein, match_wake, match_wake_anywhere, transliterate};
+
+    fn words(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn transliterates_jarvis() {
+        assert_eq!(transliterate("джарвис"), "jarvis");
+        assert_eq!(transliterate("Jarvis"), "jarvis");
+        assert_eq!(transliterate("джервис"), "jervis");
+    }
+
+    #[test]
+    fn matches_wake_word_and_keeps_command() {
+        let wake = words(&["джарвис"]);
+        assert_eq!(
+            match_wake("Джарвис, включи музыку", &wake).as_deref(),
+            Some("включи музыку")
+        );
+        assert_eq!(
+            match_wake("Эй, Джарвис, который час?", &wake).as_deref(),
+            Some("который час")
+        );
+        assert_eq!(match_wake("Джарвис", &wake).as_deref(), Some(""));
+        assert_eq!(
+            match_wake("Jarvis play music", &wake).as_deref(),
+            Some("play music")
+        );
+        assert_eq!(match_wake("джервис", &wake).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn matches_qwen_wake_variants() {
+        let wake = words(&["джарвис"]);
+        for variant in ["Джарвис", "Джарис", "Джорвис", "Джарвес", "Jarvis"]
+        {
+            assert!(
+                match_wake(variant, &wake).is_some(),
+                "не распознан вариант {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn barge_matches_only_the_tail() {
+        let wake = words(&["джарвис"]);
+        assert_eq!(
+            match_wake_anywhere("длинный ответ ассистента, джарвис стоп", &wake).as_deref(),
+            Some("стоп")
+        );
+        let early = format!("джарвис {}", "слово ".repeat(20));
+        assert_eq!(match_wake_anywhere(&early, &wake), None);
+    }
+
+    #[test]
+    fn does_not_match_unrelated_speech() {
+        let wake = words(&["джарвис"]);
+        assert_eq!(match_wake("привет, как дела?", &wake), None);
+        assert_eq!(match_wake("это не джарвис", &wake), None);
+        assert_eq!(match_wake("джар", &wake), None);
+    }
+
+    #[test]
+    fn multiword_phrase() {
+        let wake = words(&["эй джарвис"]);
+        assert_eq!(
+            match_wake("эй джарвис, открой браузер", &wake).as_deref(),
+            Some("открой браузер")
+        );
+        assert_eq!(match_wake("джарвис открой браузер", &wake), None);
+    }
+
+    #[test]
+    fn levenshtein_basics() {
+        assert_eq!(levenshtein("jarvis", "jarvis"), 0);
+        assert_eq!(levenshtein("jarvis", "jervis"), 1);
+        assert_eq!(levenshtein("", "abc"), 3);
+    }
+
+    #[test]
+    fn ignores_thinking_noise_as_command() {
+        assert!(is_filler_command("М."));
+        assert!(is_filler_command("мм"));
+        assert!(is_filler_command("ну"));
+        assert!(!is_filler_command("Да."));
+        assert!(!is_filler_command("Дальше"));
+        assert!(!is_filler_command("Открой папку GTA 6"));
+    }
+
+    #[test]
+    fn recognizes_stop_phrases() {
+        assert!(super::is_stop_phrase("Стоп."));
+        assert!(super::is_stop_phrase("хватит, Джарвис"));
+        assert!(super::is_stop_phrase("замолчи пожалуйста"));
+        assert!(!super::is_stop_phrase("включи стоп-кран"));
+        assert!(!super::is_stop_phrase("не то"));
+    }
+
+    #[test]
+    fn barge_channel_receives_events() {
+        use std::sync::{Arc, Mutex};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = super::BargeHandle {
+            rx: Arc::new(Mutex::new(rx)),
+        };
+        tx.send(super::WakeEvent::Wake).unwrap();
+        assert!(matches!(
+            handle.recv_timeout(std::time::Duration::from_millis(50)),
+            Some(super::WakeEvent::Wake)
+        ));
+    }
+}

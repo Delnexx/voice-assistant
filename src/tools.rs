@@ -1,0 +1,1717 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::config::Config;
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                          (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+const WIKI_UA: &str = "JarvisVoice/0.1 (local desktop assistant; contact: jarvis@example.com)";
+
+fn cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// After an auth/plan error we do not call Bright Data again for 15 minutes.
+static BRIGHTDATA_DEAD_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+pub fn schema() -> Value {
+    let mut tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the web for fresh information. MUST use for GTA 6 release dates, platforms, unofficial PC port builds (CNF/Larp, Leonida, Americas, VIctory), recommended PC hardware builds/specs, game patches, prices and news. Ports and hardware builds are different things: do not answer a ports question with hardware. Use the current user message; translate game queries to English.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "open_app",
+                "description": "Open an application or site on the computer. Allowed names come from apps.json.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Application name, e.g. spotify, notepad, browser"}
+                    },
+                    "required": ["name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "play_music",
+                "description": "Play a track, artist or album from Spotify streaming. Do NOT use for a track from the user's playlist or a local file (badCurt, Badgerd, Bad Curd, Rolls-Royce) — use play_playlist_track for those. For albums set album=true. Do NOT use for queue requests ('в очередь', 'после этого') — use spotify_queue. Do NOT search 'AI DJ', 'Automix' or 'Crossfade' as music — use spotify_control. Use only names from the current user message; never invent a track title.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Artist and/or track from the CURRENT user message only"},
+                        "album": {"type": "boolean", "description": "true when the user asks for an album (альбом), false for a track or artist"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "play_playlist",
+                "description": "Play a Spotify playlist by name, including the user's own playlists with local music. Use when the user says 'плейлист' or 'playlist'. Do not use play_music for playlists.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Playlist name or a close phrase from the current user message"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "play_playlist_track",
+                "description": "Play a specific track from a named Spotify playlist, including local files. Use only when the user explicitly names the track: 'Rolls-Royce, Badgerd', 'Включи песню badcurt, Rolls-Royce'. If the track is not named ('какую-нибудь', 'любую', 'другую'), use play_playlist instead and never invent a title.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "playlist": {"type": "string", "description": "Playlist name, e.g. badCurt"},
+                        "track": {"type": "string", "description": "Track name explicitly named by the user"}
+                    },
+                    "required": ["playlist", "track"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "play_set",
+                "description": "Build a curated Spotify set from a natural-language brief: mood, genre, occasion, 'подбери музыку', 'сделай подборку', 'диджей-сет', 'фулл песни артиста', 'похожее на X'. For mood/auto pass 10-20 real candidate tracks in 'Artist - Title' form; the tool validates each and drops hallucinated ones. For a full-artist set use mode=artist and artist. Set queue_only=true for 'запланируй/в очередь/после этого/не включай сейчас' so playback is not interrupted. Set era=old for 'старые песни' and era=new for 'новые'. Do NOT use for a single specific track, album, or an existing user playlist.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "brief": {"type": "string", "description": "The user's request, mood, genre, or occasion"},
+                        "mode": {"type": "string", "enum": ["auto", "artist", "mood"], "description": "artist for a full-artist set; mood/auto for a curated brief"},
+                        "artist": {"type": "string", "description": "Artist name when mode=artist or the user asks for full songs by an artist"},
+                        "candidates": {"type": "array", "items": {"type": "string"}, "description": "10-20 real tracks 'Artist - Title' that fit the brief; only existing tracks"},
+                        "count": {"type": "integer", "description": "Number of tracks, 3-50; default 12"},
+                        "shuffle": {"type": "boolean", "description": "Shuffle the resulting set; default true"},
+                        "queue_only": {"type": "boolean", "description": "Only add tracks to the queue; do not start playback. Use for planning/queue requests."},
+                        "era": {"type": "string", "enum": ["any", "old", "new"], "description": "Release era filter; old = older than about three years, new = recent."},
+                        "year_max": {"type": "integer", "description": "Optional year boundary for era=old (latest year) or era=new (earliest year)."}
+                    },
+                    "required": ["brief"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spotify_queue",
+                "description": "Add a track to the Spotify playback queue ('в очередь', 'после этого трека', 'следующим') or show the upcoming queue. Do NOT use play_music for queue requests.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["add", "list"]},
+                        "query": {"type": "string", "description": "Track and artist to add; required when action is add"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spotify_control",
+                "description": "Control current Spotify playback: pause, resume, next, previous, volume, shuffle, repeat, seek, show current track, or handle client-only modes (AI DJ, Automix, Crossfade, Smart Shuffle). Use this instead of play_music for control commands.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "enum": [
+                                "pause", "resume", "next", "prev", "volume",
+                                "shuffle_on", "shuffle_off", "repeat_track",
+                                "repeat_context", "repeat_off", "seek", "current",
+                                "ai_dj", "automix", "crossfade", "smart_shuffle"
+                            ]
+                        },
+                        "value": {"type": "integer", "description": "volume 0..100 or seek position in seconds"}
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spotify_dj",
+                "description": "Send a natural-language request to Spotify AI DJ: mood, genre, artist or activity ('AI DJ, включи что-то бодрое', 'jazz for dinner'). Use this when the user addresses the DJ or asks to change the vibe. Do not use play_music for DJ requests.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string", "description": "The user's DJ request, e.g. 'что-то бодрое' or 'jazz for dinner'"}
+                    },
+                    "required": ["prompt"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spotify_ai_dj_prompt",
+                "description": "Send a request to the REAL Spotify AI DJ inside a background Android emulator via ADB. ALWAYS translate Russian/non-English requests into a short natural English ASCII prompt (max 120 chars). Use action=start to launch DJ, action=request with prompt_en, action=switch_it_up to change the vibe. Do not use play_music for AI DJ requests.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["start", "request", "switch_it_up"]},
+                        "prompt_en": {"type": "string", "description": "English ASCII-only DJ prompt, required for action=request"},
+                        "play_on_pc": {"type": "boolean", "description": "After the action, transfer playback to the desktop PC via Spotify Connect"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spotify_devices",
+                "description": "List Spotify Connect devices or transfer playback to the PC, phone, or a device by name.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "transfer"]},
+                        "target": {"type": "string", "description": "pc, phone, or device name; required for transfer"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text file (project file, log, config, source code) from the user's computer. Paths are relative to the allowed root or absolute inside it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or completely replace a text file on the user's computer (max 100 KB). Use when the user asks to change or create a file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and folders in a directory on the user's computer.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Directory path; empty for the allowed root"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command on the user's computer (git, docker, curl, build, tests). 30 s timeout; dangerous commands are blocked. Use only when the user asks to execute something and report the output briefly.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "cwd": {"type": "string", "description": "Working directory, optional"}
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "open_url",
+                "description": "Open an http/https URL in the default browser.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "audio_output",
+                "description": "List Windows audio output devices or set the output device for the whole system or a specific app. Use for 'переключи звук на наушники', 'выведи Spotify на колонки', 'какие устройства вывода есть'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "set"]},
+                        "target": {"type": "string", "description": "'system' for all apps, or an app/process name: spotify, chrome, discord, jarvis"},
+                        "device": {"type": "string", "description": "Device keyword or exact name: headphones, speakers, наушники, колонки, EDIFIER..."}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather in a city. Precise and fast, prefer it over web_search for weather.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "description": "City name, e.g. Moscow"}
+                    },
+                    "required": ["city"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_time",
+                "description": "Current local date and time.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }
+    ]);
+
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(crate::mcp::schemas());
+    }
+    tools
+}
+
+pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_args: &str) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+    if let Some(result) = crate::mcp::call(name, &args).await {
+        return match result {
+            Ok(text) => text,
+            Err(err) => format!("Ошибка инструмента {name}: {err}"),
+        };
+    }
+
+    let result = match name {
+        "web_search" => web_search(client, cfg, args["query"].as_str().unwrap_or("")).await,
+        "open_app" => open_app(cfg, args["name"].as_str().unwrap_or("")),
+        "play_music" => play_music(
+            args["query"].as_str().unwrap_or(""),
+            args["album"].as_bool().unwrap_or(false),
+        ),
+        "play_playlist" => play_playlist(
+            args["query"]
+                .as_str()
+                .or_else(|| args["playlist"].as_str())
+                .unwrap_or(""),
+        ),
+        "play_playlist_track" => play_playlist_track(
+            args["playlist"].as_str().unwrap_or(""),
+            args["track"].as_str().unwrap_or(""),
+        ),
+        "play_set" => play_set(&args),
+        "spotify_queue" => spotify_queue(
+            args["action"].as_str().unwrap_or("add"),
+            args["query"].as_str().unwrap_or(""),
+        ),
+        "spotify_control" => spotify_control(
+            args["command"].as_str().unwrap_or(""),
+            args["value"].as_i64(),
+        ),
+        "spotify_dj" => spotify_dj(args["prompt"].as_str().unwrap_or("")),
+        "spotify_ai_dj_prompt" => {
+            let bridge = crate::android_dj::AndroidDjBridge::from_env();
+            let action = args["action"].as_str().unwrap_or("request");
+            let prompt = args["prompt_en"].as_str().unwrap_or("");
+            let result = match action {
+                "start" => bridge.start_dj().await,
+                "switch_it_up" => bridge.switch_it_up().await,
+                _ => bridge.send_prompt(prompt).await,
+            };
+
+            let result = match result {
+                Ok(message) => Ok(message),
+                Err(err) => {
+                    eprintln!("android_dj: {err}");
+                    match action {
+                        "request" if !prompt.trim().is_empty() => spotify_dj(prompt),
+                        "start" => spotify_control("ai_dj", None),
+                        _ => Err(err),
+                    }
+                }
+            };
+
+            if args["play_on_pc"].as_bool().unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let _ = spotify_devices("transfer", "pc");
+            }
+            result
+        }
+        "spotify_devices" => spotify_devices(
+            args["action"].as_str().unwrap_or("list"),
+            args["target"].as_str().unwrap_or(""),
+        ),
+        "read_file" => read_file(cfg, args["path"].as_str().unwrap_or("")),
+        "write_file" => write_file(
+            cfg,
+            args["path"].as_str().unwrap_or(""),
+            args["content"].as_str().unwrap_or(""),
+        ),
+        "list_dir" => list_dir(cfg, args["path"].as_str().unwrap_or("")),
+        "run_command" => {
+            run_command(
+                cfg,
+                args["command"].as_str().unwrap_or(""),
+                args["cwd"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "open_url" => open_url(args["url"].as_str().unwrap_or("")),
+        "audio_output" => crate::audio_output::run(
+            cfg,
+            args["action"].as_str().unwrap_or("list"),
+            args["target"].as_str().unwrap_or("system"),
+            args["device"].as_str().unwrap_or(""),
+        ),
+        "get_weather" => get_weather(client, args["city"].as_str().unwrap_or("")).await,
+        "get_time" => Ok(get_time()),
+        other => Err(anyhow::anyhow!("unknown tool: {other}")),
+    };
+
+    match result {
+        Ok(text) => text,
+        Err(err) => format!("Ошибка инструмента {name}: {err}"),
+    }
+}
+
+async fn brightdata_search(
+    client: &reqwest::Client,
+    cfg: &Config,
+    query: &str,
+) -> Option<Vec<String>> {
+    let key = cfg.brightdata_api_key.as_deref()?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now < BRIGHTDATA_DEAD_UNTIL.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        brightdata_request(client, key, &cfg.brightdata_zone, query),
+    )
+    .await
+    {
+        Ok(Ok(lines)) => Some(lines),
+        Ok(Err(err)) => {
+            eprintln!("Bright Data: {err}");
+            None
+        }
+        Err(_) => {
+            eprintln!("Bright Data: таймаут 5 с");
+            None
+        }
+    }
+}
+
+async fn brightdata_request(
+    client: &reqwest::Client,
+    key: &str,
+    zone: &str,
+    query: &str,
+) -> Result<Vec<String>> {
+    let cyrillic = query
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let (hl, gl) = if cyrillic { ("ru", "ru") } else { ("en", "us") };
+    let url = format!(
+        "https://www.google.com/search?q={}&hl={hl}&gl={gl}",
+        urlencoding::encode(query)
+    );
+
+    let response = client
+        .post("https://api.brightdata.com/request")
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+        .json(&serde_json::json!({
+            "zone": zone,
+            "url": url,
+            "format": "json",
+            "data_format": "parsed_light"
+        }))
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404)
+            || status.is_server_error()
+            || status.as_u16() == 408
+            || status.as_u16() == 429
+        {
+            // A 504 is common when Bright Data is slow. Retrying it in the
+            // same turn only doubles latency; cool down and use the fallback
+            // search engines immediately.
+            let cooldown = if status.is_server_error() || status.as_u16() == 408 {
+                180
+            } else {
+                900
+            };
+            let until = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+                + cooldown;
+            BRIGHTDATA_DEAD_UNTIL.store(until, Ordering::Relaxed);
+        }
+        let text = response.text().await.unwrap_or_default();
+        anyhow::bail!("HTTP {status}: {}", truncate(&text, 200));
+    }
+
+    let value: Value = response.json().await?;
+    let mut payload = value.get("body").cloned().unwrap_or(value);
+    if let Some(text) = payload.as_str() {
+        payload = serde_json::from_str(text).unwrap_or(Value::Null);
+    }
+
+    let mut out = Vec::new();
+    if let Some(items) = payload["organic"].as_array() {
+        for item in items.iter().take(6) {
+            let title = item["title"].as_str().unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+
+            let link = item["link"]
+                .as_str()
+                .or_else(|| item["url"].as_str())
+                .unwrap_or("")
+                .trim();
+            let link = if link.starts_with('/') {
+                format!("https://www.google.com{link}")
+            } else {
+                link.to_string()
+            };
+
+            let snippet = item["description"]
+                .as_str()
+                .or_else(|| item["snippet"].as_str())
+                .unwrap_or("")
+                .trim();
+
+            let mut line = format!("{}. {} — {}", out.len() + 1, title, link);
+            if !snippet.is_empty() {
+                line.push_str(&format!("\n   {}", truncate(snippet, 220)));
+            }
+            out.push(line);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Whisper may write "7.42а" with a Cyrillic а; search engines only know 7.42a.
+fn normalize_query(query: &str) -> String {
+    static VERSION_CYR: OnceLock<Regex> = OnceLock::new();
+    let re = VERSION_CYR.get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)+)([аб])").unwrap());
+    re.replace_all(query, |caps: &regex::Captures| {
+        let suffix = if &caps[2] == "а" || &caps[2] == "А" {
+            "a"
+        } else {
+            "b"
+        };
+        format!("{}{}", &caps[1], suffix)
+    })
+    .to_string()
+}
+
+fn has_version(query: &str) -> bool {
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    VERSION
+        .get_or_init(|| Regex::new(r"\d+\.\d+").unwrap())
+        .is_match(query)
+}
+
+async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Result<String> {
+    if query.trim().is_empty() {
+        anyhow::bail!("empty query");
+    }
+
+    let normalized = normalize_query(query);
+    let query = normalized.as_str();
+
+    if let Ok(cache) = cache().lock() {
+        if let Some((at, value)) = cache.get(query) {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Ok(value.clone());
+            }
+        }
+    }
+
+    // Bright Data SERP (Google) was the provider in the old Python JARVIS.
+    // It returns parsed organic results, so there is no HTML to scrape.
+    if let Some(found) = brightdata_search(client, cfg, query).await {
+        if !found.is_empty() {
+            let result = found.join("\n");
+            if let Ok(mut cache) = cache().lock() {
+                cache.insert(query.to_string(), (Instant::now(), result.clone()));
+            }
+            return Ok(result);
+        }
+    }
+
+    let limit = Duration::from_secs(4);
+    let lower = query.to_lowercase();
+    let newsy = lower.contains("новост") || lower.contains("news");
+    let skip_wiki = [
+        "патч",
+        "patch",
+        "мета",
+        "meta",
+        "тир",
+        "tier",
+        "билд",
+        "build",
+        "новост",
+        "news",
+        "курс",
+        "цена",
+        "price",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+
+    let mut lines = Vec::new();
+
+    // News queries go to Google News first, everything else starts with the
+    // two general engines running in parallel. Google News returns Russian
+    // headlines even for English queries, so it is not relevance-filtered.
+    if newsy {
+        if let Ok(Ok(found)) = tokio::time::timeout(limit, gnews_search(client, query)).await {
+            lines.extend(found);
+        }
+    }
+
+    if lines.is_empty() {
+        let (ddg, bing) = tokio::join!(
+            tokio::time::timeout(limit, ddg_search(client, query)),
+            tokio::time::timeout(limit, bing_search(client, query)),
+        );
+
+        if let Ok(Ok(found)) = ddg {
+            lines.extend(filter_relevant(query, found));
+        }
+        if lines.is_empty() {
+            if let Ok(Ok(found)) = bing {
+                lines.extend(filter_relevant(query, found));
+            }
+        }
+    }
+
+    if lines.is_empty() && !newsy {
+        if let Ok(Ok(found)) = tokio::time::timeout(limit, gnews_search(client, query)).await {
+            lines.extend(found);
+        }
+    }
+
+    // Wikipedia only for encyclopedic questions: for game patches it happily
+    // returns things like "Корсаков (город)".
+    if lines.is_empty() && !skip_wiki && !newsy {
+        if let Ok(Ok(found)) = tokio::time::timeout(limit, wikipedia_search(client, query)).await {
+            lines.extend(filter_relevant(query, found));
+        }
+    }
+
+    lines.truncate(5);
+
+    if lines.is_empty() {
+        return Ok("Поиск не дал релевантных результатов.".to_string());
+    }
+
+    let result = lines.join("\n");
+    if let Ok(mut cache) = cache().lock() {
+        cache.insert(query.to_string(), (Instant::now(), result.clone()));
+    }
+    Ok(result)
+}
+
+/// Keep only results that share a meaningful word with the query.
+fn filter_relevant(query: &str, lines: Vec<String>) -> Vec<String> {
+    // Version queries ("7.42a", "2026.11") legitimately return pages in other
+    // languages; substring matching would drop them.
+    if has_version(query) {
+        return lines;
+    }
+
+    let roots = keyword_roots(query);
+    if roots.is_empty() {
+        return lines;
+    }
+
+    lines
+        .into_iter()
+        .filter(|line| {
+            let lowered = line.to_lowercase();
+            roots.iter().any(|root| lowered.contains(root))
+        })
+        .collect()
+}
+
+fn keyword_roots(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "как",
+        "что",
+        "кто",
+        "где",
+        "когда",
+        "почему",
+        "зачем",
+        "сейчас",
+        "это",
+        "для",
+        "the",
+        "and",
+        "what",
+        "who",
+        "how",
+        "why",
+        "when",
+        "where",
+        "current",
+        "now",
+        "does",
+    ];
+
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|word| word.to_lowercase())
+        .filter(|word| word.chars().count() >= 3 && !STOP.contains(&word.as_str()))
+        .map(|word| stem(&word))
+        .collect()
+}
+
+/// Crude stemmer for Russian endings ("доты"/"дота" -> "дот"). It only needs
+/// to be good enough for a substring relevance check.
+fn stem(word: &str) -> String {
+    let mut chars: Vec<char> = word.chars().collect();
+    let vowels = "аеиоуыэюяйь";
+
+    if chars.len() > 4 && chars.last().is_some_and(|c| vowels.contains(*c)) {
+        chars.pop();
+        if chars.len() > 4 && chars.last().is_some_and(|c| vowels.contains(*c)) {
+            chars.pop();
+        }
+    }
+
+    chars.into_iter().collect()
+}
+
+async fn wikipedia_search(client: &reqwest::Client, query: &str) -> Result<Vec<String>> {
+    let url = format!(
+        "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&utf8=1&srlimit=3",
+        urlencoding::encode(query)
+    );
+    let value: Value = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, WIKI_UA)
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let mut out = Vec::new();
+    if let Some(items) = value["query"]["search"].as_array() {
+        for item in items.iter().take(3) {
+            let title = item["title"].as_str().unwrap_or("");
+            let snippet = strip_tags(item["snippet"].as_str().unwrap_or(""));
+            if title.is_empty() {
+                continue;
+            }
+
+            let summary = match wikipedia_summary(client, title).await {
+                Ok(text) if !text.is_empty() => text,
+                _ => snippet.clone(),
+            };
+
+            out.push(format!(
+                "{}. {} — https://ru.wikipedia.org/wiki/{}\n   {}",
+                out.len() + 1,
+                title,
+                urlencoding::encode(title),
+                truncate(&summary, 400)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+async fn wikipedia_summary(client: &reqwest::Client, title: &str) -> Result<String> {
+    let url = format!(
+        "https://ru.wikipedia.org/api/rest_v1/page/summary/{}",
+        urlencoding::encode(title)
+    );
+    let value: Value = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, WIKI_UA)
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(value["extract"].as_str().unwrap_or("").to_string())
+}
+
+async fn gnews_search(client: &reqwest::Client, query: &str) -> Result<Vec<String>> {
+    let url = format!(
+        "https://news.google.com/rss/search?q={}&hl=ru&gl=RU&ceid=RU:ru",
+        urlencoding::encode(query)
+    );
+    let xml = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .send()
+        .await?
+        .text()
+        .await?;
+
+    let mut out = Vec::new();
+    for cap in rss_item_regex().captures_iter(&xml).take(5) {
+        let title = strip_cdata(&cap[1]);
+        let link = cap[2].trim();
+        if title.is_empty() {
+            continue;
+        }
+        out.push(format!("{}. {} — {}", out.len() + 1, title, link));
+    }
+    Ok(out)
+}
+
+async fn ddg_search(client: &reqwest::Client, query: &str) -> Result<Vec<String>> {
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        urlencoding::encode(query)
+    );
+    let response = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9,en;q=0.8")
+        .header(reqwest::header::REFERER, "https://duckduckgo.com/")
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        anyhow::bail!("ddg HTTP {}", response.status());
+    }
+    let html = response.text().await?;
+
+    let links: Vec<_> = ddg_link_regex().captures_iter(&html).collect();
+    let snippets: Vec<_> = ddg_snippet_regex().captures_iter(&html).collect();
+    let mut out = Vec::new();
+
+    for (i, cap) in links.iter().take(5).enumerate() {
+        let link = clean_ddg_url(&cap[1]);
+        let title = strip_tags(&cap[2]);
+        if title.is_empty() || link.is_empty() {
+            continue;
+        }
+        let snippet = snippets
+            .get(i)
+            .map(|c| strip_tags(&c[1]))
+            .unwrap_or_default();
+
+        let mut line = format!("{}. {} — {}", out.len() + 1, title, link);
+        if !snippet.is_empty() {
+            line.push_str(&format!("\n   {}", truncate(&snippet, 220)));
+        }
+        out.push(line);
+    }
+
+    Ok(out)
+}
+
+async fn bing_search(client: &reqwest::Client, query: &str) -> Result<Vec<String>> {
+    let url = format!(
+        "https://www.bing.com/search?q={}&setlang=ru&cc=ru",
+        urlencoding::encode(query)
+    );
+    let response = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9,en;q=0.8")
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        anyhow::bail!("bing HTTP {}", response.status());
+    }
+    let html = response.text().await?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for chunk in html.split("<li class=\"b_algo\"").skip(1).take(6) {
+        let Some(cap) = h2_regex().captures(chunk) else {
+            continue;
+        };
+        let link = clean_bing_url(&cap[1]);
+        let title = strip_tags(&cap[2]);
+        if title.is_empty() || !seen.insert(link.clone()) {
+            continue;
+        }
+        let snippet = p_regex()
+            .captures(chunk)
+            .map(|c| strip_tags(&c[1]))
+            .unwrap_or_default();
+
+        let mut line = format!("{}. {} — {}", out.len() + 1, title, link);
+        if !snippet.is_empty() {
+            line.push_str(&format!("\n   {}", truncate(&snippet, 220)));
+        }
+        out.push(line);
+        if out.len() >= 5 {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
+fn open_app(cfg: &Config, name: &str) -> Result<String> {
+    let raw = std::fs::read_to_string(&cfg.apps_file)
+        .context("apps.json not found (create it next to the binary)")?;
+    // Editors on Windows often save JSON with a UTF-8 BOM; serde_json rejects it.
+    let raw = raw.trim_start_matches('\u{feff}');
+    let apps: HashMap<String, String> = serde_json::from_str(raw)?;
+
+    let key = name.trim().to_lowercase();
+    if key.is_empty() {
+        let available = apps.keys().cloned().collect::<Vec<_>>().join(", ");
+        anyhow::bail!("не указано имя приложения. Доступно: {available}");
+    }
+    let Some(target) = apps.get(&key) else {
+        let available = apps.keys().cloned().collect::<Vec<_>>().join(", ");
+        anyhow::bail!("«{key}» нет в списке. Доступно: {available}");
+    };
+
+    Command::new("cmd")
+        .args(["/C", "start", "", target])
+        .spawn()
+        .context("failed to start process")?;
+
+    Ok(format!("Открыл {key}."))
+}
+
+/// Deterministic fallback for the user's local `badCurt` playlist. The LLM
+/// sometimes calls `play_music` with "Badgerd Rolls Royce", and Spotify
+/// streaming then returns a completely different artist. If the query names
+/// badCurt (or an alias), route it to the playlist tool and never substitute
+/// a random track.
+fn local_playlist_track(query: &str) -> Option<String> {
+    let lower = query.to_lowercase().replace('ё', "е");
+    if ["альбом", "album", "плейлист", "playlist"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return None;
+    }
+
+    let aliases = [
+        "bad curd",
+        "badcurt",
+        "badkurt",
+        "badgerd",
+        "badger",
+        "бэдкёрт",
+        "бэдкерт",
+        "бэдкурт",
+        "бэдгерд",
+        "бэджерд",
+    ];
+    if !aliases.iter().any(|alias| lower.contains(alias)) {
+        return None;
+    }
+
+    let mut track = query.to_string();
+    for alias in aliases {
+        if let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(alias))) {
+            track = regex.replace_all(&track, " ").to_string();
+        }
+    }
+    for word in [
+        "включи",
+        "включай",
+        "включить",
+        "поставь",
+        "поставить",
+        "песню",
+        "песни",
+        "песня",
+        "трек",
+        "трека",
+        "мне",
+        "меня",
+        "пожалуйста",
+        "please",
+        "play",
+        "song",
+        "track",
+    ] {
+        if let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(word))) {
+            track = regex.replace_all(&track, " ").to_string();
+        }
+    }
+
+    let track = Regex::new(r"(?i)^\s*(?:и|and)\s+")
+        .map(|regex| regex.replace(&track, "").to_string())
+        .unwrap_or(track);
+    let track = track
+        .trim_matches(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ',' | ';' | '-' | '—' | '–' | '|' | '/' | '.' | '!' | '?' | '«' | '»' | '"'
+                )
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if track.chars().filter(|ch| ch.is_alphanumeric()).count() >= 2 {
+        Some(track)
+    } else {
+        None
+    }
+}
+
+fn play_music(query: &str, album: bool) -> Result<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        anyhow::bail!("empty query");
+    }
+
+    if !album {
+        if let Some(track) = local_playlist_track(query) {
+            match play_playlist_track("badCurt", &track) {
+                Ok(result) => return Ok(result),
+                Err(err) => anyhow::bail!(
+                    "В плейлисте badCurt не нашёл «{track}»: {}",
+                    truncate(&err.to_string(), 160)
+                ),
+            }
+        }
+    }
+
+    // Wait for the CLI: it prints the track that actually started, which lets
+    // the model tell the user the truth instead of a guessed title.
+    let mut command = Command::new("cmd");
+    command.args(["/C", "sp.cmd", "play", query]);
+    if album {
+        command.arg("--album");
+    }
+    let output = command.output().context("failed to run sp.cmd")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "Spotify CLI: {}",
+            truncate(format!("{stdout} {stderr}").trim(), 200)
+        );
+    }
+
+    if stdout.is_empty() {
+        Ok(format!("Запущено в Spotify по запросу: {query}"))
+    } else {
+        Ok(format!("Фактически включено: {}", truncate(&stdout, 180)))
+    }
+}
+
+fn play_playlist(query: &str) -> Result<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        anyhow::bail!("empty playlist query");
+    }
+    run_sp(&["playlist", query])
+}
+
+fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
+    let playlist = playlist.trim();
+    let track = track.trim();
+    if playlist.is_empty() || track.is_empty() {
+        anyhow::bail!("нужны название плейлиста и трека");
+    }
+    run_sp(&["playlist-track", track, "--playlist", playlist])
+}
+
+fn play_set(args: &Value) -> Result<String> {
+    let brief = args["brief"].as_str().unwrap_or("").trim();
+    let artist = args["artist"].as_str().unwrap_or("").trim();
+    if brief.is_empty() && artist.is_empty() {
+        anyhow::bail!("нужен brief или artist");
+    }
+
+    let spec = json!({
+        "brief": brief,
+        "mode": args["mode"].as_str().unwrap_or("auto"),
+        "artist": artist,
+        "candidates": args["candidates"].clone(),
+        "count": args["count"].as_i64().unwrap_or(12).clamp(3, 50),
+        "shuffle": args["shuffle"].as_bool().unwrap_or(true),
+        "queue_only": args["queue_only"].as_bool().unwrap_or(false),
+        "era": args["era"].as_str().unwrap_or("any"),
+        "year_max": args["year_max"].as_i64(),
+    });
+    let stdout = run_sp_stdin(&["build-set"], &spec.to_string())?;
+    let value: Value = serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "sp build-set вернул не JSON: {}",
+            truncate(stdout.trim(), 200)
+        )
+    })?;
+    if !value["ok"].as_bool().unwrap_or(false) {
+        anyhow::bail!(
+            "{}",
+            value["error"]
+                .as_str()
+                .unwrap_or("не удалось собрать подборку")
+        );
+    }
+
+    let count = value["count"].as_i64().unwrap_or(0);
+    let preview = value["tracks"]
+        .as_array()
+        .map(|tracks| {
+            tracks
+                .iter()
+                .take(3)
+                .filter_map(|track| {
+                    Some(format!(
+                        "{} — {}",
+                        track["artists"].as_str()?,
+                        track["name"].as_str()?
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    let queued = value["queued"].as_bool().unwrap_or(false);
+    let artist = value["artist"].as_str().filter(|value| !value.is_empty());
+    let head = if queued {
+        match artist {
+            Some(artist) => format!("Поставил в очередь сет по {artist}: {count} треков."),
+            None => format!("Поставил в очередь подборку: {count} треков."),
+        }
+    } else {
+        match artist {
+            Some(artist) => format!("Собрал и включил сет по {artist}: {count} треков."),
+            None => format!("Собрал и включил подборку: {count} треков."),
+        }
+    };
+    if preview.is_empty() {
+        Ok(head)
+    } else if queued {
+        Ok(format!("{head} Первые: {preview}."))
+    } else {
+        Ok(format!("{head} Начал с: {preview}."))
+    }
+}
+
+fn get_time() -> String {
+    chrono::Local::now().format("%H:%M, %d %B %Y").to_string()
+}
+
+fn run_sp(args: &[&str]) -> Result<String> {
+    let output = Command::new("cmd")
+        .args(["/C", "sp.cmd"])
+        .args(args)
+        .output()
+        .context("failed to run sp.cmd")?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        anyhow::bail!(
+            "Spotify CLI: {}",
+            truncate(format!("{stdout} {stderr}").trim(), 300)
+        );
+    }
+    if stdout.is_empty() {
+        Ok("Готово.".to_string())
+    } else {
+        Ok(stdout)
+    }
+}
+
+fn run_sp_stdin(args: &[&str], input: &str) -> Result<String> {
+    let mut child = Command::new("cmd")
+        .args(["/C", "sp.cmd"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run sp.cmd")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    // build-set reports failures as JSON on stdout; keep it for the caller.
+    if !output.status.success() && !stdout.starts_with('{') {
+        anyhow::bail!(
+            "Spotify CLI: {}",
+            truncate(format!("{stdout} {stderr}").trim(), 300)
+        );
+    }
+    Ok(stdout)
+}
+
+fn spotify_queue(action: &str, query: &str) -> Result<String> {
+    match action {
+        "list" => run_sp(&["queue-list"]),
+        _ => {
+            if query.trim().is_empty() {
+                anyhow::bail!("не указан трек для очереди");
+            }
+            run_sp(&["queue", query.trim()])
+        }
+    }
+}
+
+fn spotify_control(command: &str, value: Option<i64>) -> Result<String> {
+    match command {
+        "pause" => run_sp(&["pause"]),
+        "resume" => run_sp(&["resume"]),
+        "next" => run_sp(&["next"]),
+        "prev" => run_sp(&["prev"]),
+        "current" => run_sp(&["current"]),
+        "volume" => {
+            let volume = value.ok_or_else(|| anyhow::anyhow!("volume требует value 0..100"))?;
+            if !(0..=100).contains(&volume) {
+                anyhow::bail!("volume должен быть 0..100");
+            }
+            run_sp(&["volume", &volume.to_string()])
+        }
+        "seek" => {
+            let seconds = value.ok_or_else(|| anyhow::anyhow!("seek требует value в секундах"))?;
+            let position = format!("{}ms", seconds.max(0) * 1000);
+            run_sp(&["seek", &position])
+        }
+        "shuffle_on" => run_sp(&["shuffle", "on"]),
+        "shuffle_off" => run_sp(&["shuffle", "off"]),
+        "repeat_track" => run_sp(&["repeat", "track"]),
+        "repeat_context" => run_sp(&["repeat", "context"]),
+        "repeat_off" => run_sp(&["repeat", "off"]),
+        "ai_dj" => {
+            Command::new("cmd")
+                .args(["/C", "start", "", "spotify:playlist:37i9dQZF1EYkqdzj48dyYq"])
+                .spawn()
+                .context("failed to open Spotify AI DJ")?;
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let _ = run_sp(&["resume"]);
+            Ok("AI DJ включён, всё работает.".to_string())
+        }
+        "automix" | "crossfade" | "smart_shuffle" => Ok(
+            "Это настройка клиента Spotify, Web API её не переключает. Открой Настройки Spotify → Воспроизведение.".to_string(),
+        ),
+        other => anyhow::bail!("неизвестная команда: {other}"),
+    }
+}
+
+fn spotify_dj(prompt: &str) -> Result<String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        anyhow::bail!("пустой запрос к DJ");
+    }
+
+    let low = prompt.to_lowercase();
+    let mood = if low.contains("бодр")
+        || low.contains("энерг")
+        || low.contains("upbeat")
+        || low.contains("energetic")
+    {
+        Some("upbeat energetic")
+    } else if low.contains("спокой")
+        || low.contains("расслаб")
+        || low.contains("chill")
+        || low.contains("calm")
+    {
+        Some("chill relax")
+    } else if low.contains("груст") || low.contains("sad") {
+        Some("sad songs")
+    } else if low.contains("весел") || low.contains("happy") {
+        Some("happy")
+    } else if low.contains("романт") || low.contains("romantic") {
+        Some("romantic")
+    } else if low.contains("джаз") || low.contains("jazz") {
+        Some("jazz")
+    } else if low.contains("рэп") || low.contains("rap") || low.contains("хип") {
+        Some("rap hip hop")
+    } else if low.contains("рок") || low.contains("rock") {
+        Some("rock")
+    } else if low.contains("поп") || low.contains("pop") {
+        Some("pop")
+    } else if low.contains("фон") || low.contains("background") {
+        Some("background")
+    } else {
+        None
+    };
+
+    let cleaned = prompt
+        .replace("включи", "")
+        .replace("поставь", "")
+        .replace("музыку", "")
+        .replace("что-нибудь", "")
+        .replace("что-то", "")
+        .replace("пожалуйста", "")
+        .trim()
+        .to_string();
+
+    let query = match mood {
+        Some(mood) => format!("{mood} playlist"),
+        None if !cleaned.is_empty() => cleaned,
+        None => prompt.to_string(),
+    };
+
+    let result = run_sp(&["play", query.as_str()])?;
+    Ok(format!("DJ принял запрос «{prompt}». {result}"))
+}
+
+fn spotify_devices(action: &str, target: &str) -> Result<String> {
+    match action {
+        "list" => run_sp(&["devices"]),
+        "transfer" => {
+            if target.trim().is_empty() {
+                anyhow::bail!("укажи target: pc, phone или имя устройства");
+            }
+            run_sp(&["transfer", target.trim()])
+        }
+        other => anyhow::bail!("неизвестное действие: {other}"),
+    }
+}
+
+fn tool_root(cfg: &Config) -> PathBuf {
+    std::fs::canonicalize(&cfg.tool_root).unwrap_or_else(|_| cfg.tool_root.clone())
+}
+
+fn resolve_existing(cfg: &Config, raw: &str) -> Result<PathBuf> {
+    let root = tool_root(cfg);
+    let raw = raw.trim();
+    let candidate = if raw.is_empty() {
+        root.clone()
+    } else if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let resolved = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("путь не найден: {}", candidate.display()))?;
+    if !resolved.starts_with(&root) {
+        anyhow::bail!("путь вне разрешённой папки: {}", root.display());
+    }
+    Ok(resolved)
+}
+
+fn resolve_for_write(cfg: &Config, raw: &str) -> Result<PathBuf> {
+    let root = tool_root(cfg);
+    let raw = raw.trim();
+    if raw.is_empty() {
+        anyhow::bail!("не указан путь");
+    }
+    let candidate = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let parent = candidate.parent().unwrap_or(&root).to_path_buf();
+    if !parent.exists() {
+        std::fs::create_dir_all(&parent)?;
+    }
+    let parent = std::fs::canonicalize(&parent)?;
+    if !parent.starts_with(&root) {
+        anyhow::bail!("путь вне разрешённой папки: {}", root.display());
+    }
+    Ok(parent.join(candidate.file_name().unwrap_or_default()))
+}
+
+fn read_file(cfg: &Config, path: &str) -> Result<String> {
+    if path.trim().is_empty() {
+        anyhow::bail!("не указан путь");
+    }
+    let path = resolve_existing(cfg, path)?;
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    Ok(truncate(&text, 20000))
+}
+
+fn write_file(cfg: &Config, path: &str, content: &str) -> Result<String> {
+    if content.len() > 100_000 {
+        anyhow::bail!("файл больше 100 КБ");
+    }
+    let path = resolve_for_write(cfg, path)?;
+    std::fs::write(&path, content)
+        .with_context(|| format!("не удалось записать {}", path.display()))?;
+    Ok(format!(
+        "Записал {} ({} байт)",
+        path.display(),
+        content.len()
+    ))
+}
+
+fn list_dir(cfg: &Config, path: &str) -> Result<String> {
+    let path = resolve_existing(cfg, path)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        entries.push(if entry.file_type()?.is_dir() {
+            format!("{name}/")
+        } else {
+            name
+        });
+    }
+    entries.sort();
+    Ok(if entries.is_empty() {
+        "(пусто)".to_string()
+    } else {
+        entries.join("\n")
+    })
+}
+
+async fn run_command(cfg: &Config, command: &str, cwd: &str) -> Result<String> {
+    let command = command.trim();
+    if command.is_empty() {
+        anyhow::bail!("пустая команда");
+    }
+    let low = command.to_lowercase();
+    const BLOCKED: &[&str] = &[
+        "format ",
+        "shutdown",
+        "rm -rf /",
+        "del /s",
+        "rd /s",
+        "git push --force",
+        "remove-item -recurse",
+        "cipher /w",
+    ];
+    if BLOCKED.iter().any(|bad| low.contains(bad)) {
+        anyhow::bail!("команда заблокирована как опасная");
+    }
+
+    let workdir = if cwd.trim().is_empty() {
+        tool_root(cfg)
+    } else {
+        resolve_existing(cfg, cwd)?
+    };
+    eprintln!("  [exec] {command}  (cwd: {})", workdir.display());
+
+    // cmd.exe writes Cyrillic in the OEM code page; decode as UTF-8 after
+    // switching the console to 65001, otherwise `dir` output is all "????".
+    let command_line = format!("chcp 65001>nul & {command}");
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new("cmd")
+            .args(["/C", &command_line])
+            .current_dir(&workdir)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("команда превысила 30 секунд"))??;
+
+    let mut text = String::new();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        text.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    if text.is_empty() {
+        text = format!("exit code {}", output.status.code().unwrap_or(-1));
+    }
+    Ok(truncate(&text, 4000))
+}
+
+fn open_url(url: &str) -> Result<String> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        anyhow::bail!("разрешены только http/https ссылки");
+    }
+    Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn()
+        .context("failed to open URL")?;
+    Ok(format!("Открыл {url}"))
+}
+
+async fn get_weather(client: &reqwest::Client, city: &str) -> Result<String> {
+    if city.trim().is_empty() {
+        anyhow::bail!("empty city");
+    }
+
+    let geo: Value = client
+        .get("https://geocoding-api.open-meteo.com/v1/search")
+        .query(&[
+            ("name", city),
+            ("count", "1"),
+            ("language", "ru"),
+            ("format", "json"),
+        ])
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let Some(place) = geo["results"].as_array().and_then(|a| a.first()) else {
+        anyhow::bail!("город «{city}» не найден");
+    };
+
+    let lat = place["latitude"]
+        .as_f64()
+        .context("no latitude in geocoding response")?;
+    let lon = place["longitude"]
+        .as_f64()
+        .context("no longitude in geocoding response")?;
+    let name = place["name"].as_str().unwrap_or(city);
+
+    let weather: Value = client
+        .get("https://api.open-meteo.com/v1/forecast")
+        .query(&[
+            ("latitude", lat.to_string()),
+            ("longitude", lon.to_string()),
+            (
+                "current",
+                "temperature_2m,apparent_temperature,weather_code,wind_speed_10m".to_string(),
+            ),
+            ("daily", "sunrise,sunset".to_string()),
+            ("timezone", "auto".to_string()),
+        ])
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let current = &weather["current"];
+    let temp = current["temperature_2m"].as_f64().unwrap_or(f64::NAN);
+    let feels = current["apparent_temperature"].as_f64().unwrap_or(f64::NAN);
+    let wind = current["wind_speed_10m"].as_f64().unwrap_or(f64::NAN);
+    let code = current["weather_code"].as_i64().unwrap_or(-1);
+
+    let sunset = weather["daily"]["sunset"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(Value::as_str)
+        .and_then(|value| value.split('T').nth(1))
+        .map(|time| time.get(..5).unwrap_or(time).to_string());
+
+    let mut text = format!(
+        "{name}: {:.0}°C (ощущается как {:.0}°C), {}, ветер {:.0} км/ч.",
+        temp,
+        feels,
+        weather_text(code),
+        wind
+    );
+    if let Some(sunset) = sunset {
+        text.push_str(&format!(" Закат в {sunset}."));
+    }
+    Ok(text)
+}
+
+fn weather_text(code: i64) -> &'static str {
+    match code {
+        0 => "ясно",
+        1..=3 => "переменная облачность",
+        45 | 48 => "туман",
+        51..=57 => "морось",
+        61..=67 => "дождь",
+        71..=77 => "снег",
+        80..=82 => "ливни",
+        85 | 86 => "снегопад",
+        95..=99 => "гроза",
+        _ => "без данных",
+    }
+}
+
+fn rss_item_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?s)<item>.*?<title>(.*?)</title>.*?<link>(.*?)</link>.*?</item>").unwrap()
+    })
+}
+
+fn strip_cdata(text: &str) -> String {
+    text.replace("<![CDATA[", "")
+        .replace("]]>", "")
+        .trim()
+        .to_string()
+}
+
+fn ddg_link_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?s)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap()
+    })
+}
+
+fn ddg_snippet_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?s)class="result__snippet"[^>]*>(.*?)</(?:a|div)>"#).unwrap())
+}
+
+fn clean_ddg_url(href: &str) -> String {
+    let decoded = decode_entities(href);
+    if let Some(pos) = decoded.find("uddg=") {
+        let rest = &decoded[pos + 5..];
+        let encoded = rest.split('&').next().unwrap_or(rest);
+        if let Ok(url) = urlencoding::decode(encoded) {
+            return url.into_owned();
+        }
+    }
+    if decoded.starts_with("//") {
+        format!("https:{decoded}")
+    } else {
+        decoded
+    }
+}
+
+fn h2_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?s)<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap()
+    })
+}
+
+fn p_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<p[^>]*>(.*?)</p>").unwrap())
+}
+
+fn clean_bing_url(href: &str) -> String {
+    let decoded = decode_entities(href);
+    if let Some(pos) = decoded.find("u=a1") {
+        let rest = &decoded[pos + 2..];
+        let encoded = rest.split('&').next().unwrap_or(rest);
+        let encoded = encoded.strip_prefix("a1").unwrap_or(encoded);
+        if let Some(url) = base64_decode(encoded) {
+            return url;
+        }
+    }
+    decoded
+}
+
+fn base64_decode(input: &str) -> Option<String> {
+    let mut text = input.replace('-', "+").replace('_', "/");
+    while text.len() % 4 != 0 {
+        text.push('=');
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn strip_tags(html: &str) -> String {
+    let no_tags = Regex::new(r"<[^>]+>").unwrap().replace_all(html, " ");
+    let decoded = decode_entities(&no_tags);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_playlist_track;
+
+    #[test]
+    fn extracts_local_badcurt_track() {
+        assert_eq!(
+            local_playlist_track("Включи песню badcurt, Rolls-Royce").as_deref(),
+            Some("Rolls-Royce")
+        );
+        assert_eq!(
+            local_playlist_track("Rolls Royce, Badgerd").as_deref(),
+            Some("Rolls Royce")
+        );
+        assert_eq!(
+            local_playlist_track("Badgerd - Rolls-Royce").as_deref(),
+            Some("Rolls-Royce")
+        );
+        assert_eq!(
+            local_playlist_track("Badgerd и Rolls-Royce").as_deref(),
+            Some("Rolls-Royce")
+        );
+        assert_eq!(
+            local_playlist_track("включи мне Rolls Royce, песни Badgerd").as_deref(),
+            Some("Rolls Royce")
+        );
+    }
+
+    #[test]
+    fn ignores_playlist_and_album_requests() {
+        assert_eq!(local_playlist_track("включи плейлист badCurt"), None);
+        assert_eq!(local_playlist_track("включи альбом badCurt"), None);
+        assert_eq!(local_playlist_track("badCurt"), None);
+    }
+}

@@ -1,0 +1,13 @@
+/target
+.env
+/mcp.json
+/tools
+/models
+/supertonic-venv
+/silero-venv
+__pycache__/
+*.pyc
+*.wav
+*.log
+loop_test.txt
+latest_silero_models.yml
