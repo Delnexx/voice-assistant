@@ -246,7 +246,6 @@ struct ActiveTurn {
     history_before: Vec<Value>,
     user_text: String,
     interrupted: Arc<AtomicBool>,
-    realtime_barge: Arc<AtomicBool>,
     first_sentence_at: Option<Instant>,
     limiter: TtsLimiter,
     partial: String,
@@ -256,9 +255,61 @@ struct ActiveTurn {
     prompt_memory_ms: u64,
     _duck: Option<windows_media::AudioDuckGuard>,
     barge_signals: Option<mpsc::UnboundedSender<TurnSignal>>,
-    barge_done: Option<Arc<AtomicBool>>,
-    barge_thread: Option<std::thread::JoinHandle<()>>,
+    barge: Option<BargeGuard>,
+    barge_handover: bool,
     outcome: Option<TurnTaskResult>,
+}
+
+/// Owns the barge watcher thread. Disarming prevents the handover path from
+/// calling `wake.stop_barge()`, which would reset the in-progress command mode.
+struct BargeGuard {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    realtime: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl BargeGuard {
+    fn new(
+        done: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+        realtime: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            done,
+            thread: Some(thread),
+            realtime,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    fn should_stop_wake(&self) -> bool {
+        !self.disarmed
+    }
+
+    fn is_realtime(&self) -> bool {
+        self.realtime.load(Ordering::SeqCst)
+    }
+
+    fn shutdown(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for BargeGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 struct TtsWait {
@@ -710,7 +761,6 @@ impl JarvisEngine {
         let generation = self.tts.generation();
 
         let interrupted = Arc::new(AtomicBool::new(false));
-        let realtime_barge = Arc::new(AtomicBool::new(false));
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         // Barge-in starts only when the first sentence actually reaches TTS
         // (see handle_sentence), not while LLM/tool work is still running.
@@ -771,7 +821,6 @@ impl JarvisEngine {
                 history_before,
                 user_text: turn.text,
                 interrupted,
-                realtime_barge,
                 first_sentence_at: None,
                 limiter,
                 partial: String::new(),
@@ -781,8 +830,8 @@ impl JarvisEngine {
                 prompt_memory_ms,
                 _duck: duck,
                 barge_signals,
-                barge_done: None,
-                barge_thread: None,
+                barge: None,
+                barge_handover: false,
                 outcome: None,
             },
             join,
@@ -809,9 +858,15 @@ impl JarvisEngine {
     }
 
     async fn finish_turn(&mut self, mut turn: ActiveTurn) -> NextWork {
-        if turn.realtime_barge.load(Ordering::SeqCst) {
-            // TTS may have been interrupted before the signal was drained;
-            // keep the command window and segmenter intact anyway.
+        if turn.barge.as_ref().is_some_and(BargeGuard::is_realtime) {
+            turn.barge_handover = true;
+        }
+        if turn.barge_handover {
+            // Keep the wake listener in Mode::Command so the interrupting
+            // utterance can finish and arrive as WakeEvent::Command.
+            if let Some(guard) = turn.barge.as_mut() {
+                guard.disarm();
+            }
             self.realtime_barge_pending = true;
         }
         self.stop_barge(&mut turn);
@@ -968,14 +1023,12 @@ impl JarvisEngine {
             turn.spoke_any = true;
             if first {
                 self.set_state(AssistantState::Speaking);
-                if turn.barge_thread.is_none()
+                if turn.barge.is_none()
                     && let Some(signals) = turn.barge_signals.clone()
                 {
                     let interrupted = turn.interrupted.clone();
-                    let (done, thread) =
-                        self.start_barge(&signals, &interrupted, &turn.realtime_barge);
-                    turn.barge_done = done;
-                    turn.barge_thread = thread;
+                    let guard = self.start_barge(&signals, &interrupted);
+                    turn.barge = guard;
                 }
             }
         }
@@ -988,6 +1041,12 @@ impl JarvisEngine {
                 // The barge thread normally does this already; repeating it
                 // here closes the race if the TTS wait completed first.
                 self.request_interrupt(active);
+                if let Some(turn) = active.as_mut() {
+                    turn.barge_handover = true;
+                    if let Some(guard) = turn.barge.as_mut() {
+                        guard.disarm();
+                    }
+                }
                 self.realtime_barge_pending = true;
                 self.listen_after_turn = false;
                 self.set_state(AssistantState::Listening);
@@ -1093,23 +1152,23 @@ impl JarvisEngine {
         &self,
         signals: &mpsc::UnboundedSender<TurnSignal>,
         interrupted: &Arc<AtomicBool>,
-        realtime_barge: &Arc<AtomicBool>,
-    ) -> (Option<Arc<AtomicBool>>, Option<std::thread::JoinHandle<()>>) {
+    ) -> Option<BargeGuard> {
         let Some(wake) = &self.wake else {
-            return (None, None);
+            return None;
         };
         if !self.cfg.barge_in {
-            return (None, None);
+            return None;
         }
 
         wake.start_barge();
         let barge = wake.barge_handle();
         let signals = signals.clone();
         let interrupted = interrupted.clone();
-        let realtime_barge = realtime_barge.clone();
         let tts = self.tts_handle.clone();
         let done = Arc::new(AtomicBool::new(false));
         let done_thread = done.clone();
+        let realtime = Arc::new(AtomicBool::new(false));
+        let realtime_thread = realtime.clone();
 
         let thread = std::thread::spawn(move || {
             while !done_thread.load(Ordering::Relaxed) {
@@ -1121,7 +1180,7 @@ impl JarvisEngine {
                         break;
                     }
                     Some(WakeEvent::BargeSpeechStart) => {
-                        realtime_barge.store(true, Ordering::SeqCst);
+                        realtime_thread.store(true, Ordering::SeqCst);
                         interrupted.store(true, Ordering::SeqCst);
                         tts.interrupt();
                         let _ = signals.send(TurnSignal::Barge(BargeSignal::SpeechStart));
@@ -1140,20 +1199,17 @@ impl JarvisEngine {
             }
         });
 
-        (Some(done), Some(thread))
+        Some(BargeGuard::new(done, thread, realtime))
     }
 
     fn stop_barge(&self, turn: &mut ActiveTurn) {
         turn.barge_signals = None;
-        let realtime = turn.realtime_barge.load(Ordering::SeqCst);
-        if let Some(done) = turn.barge_done.take() {
-            done.store(true, Ordering::Relaxed);
-        }
-        if let Some(thread) = turn.barge_thread.take() {
-            let _ = thread.join();
+        let stop_wake = turn.barge.as_ref().is_none_or(BargeGuard::should_stop_wake);
+        if let Some(mut guard) = turn.barge.take() {
+            guard.shutdown();
         }
         if self.cfg.barge_in
-            && !realtime
+            && stop_wake
             && let Some(wake) = &self.wake
         {
             wake.stop_barge();
@@ -1762,6 +1818,21 @@ mod tests {
         assert_eq!(value["data"]["origin"], "text");
         assert_eq!(value["data"]["total_ms"], 120);
         assert!(value["data"]["tts_engine"].is_null());
+    }
+
+    #[test]
+    fn barge_guard_disarm_blocks_wake_mode_reset() {
+        let done = Arc::new(AtomicBool::new(false));
+        let realtime = Arc::new(AtomicBool::new(false));
+        let mut guard = BargeGuard::new(done, std::thread::spawn(|| {}), realtime);
+        assert!(guard.should_stop_wake());
+        assert!(!guard.is_realtime());
+        guard.disarm();
+        assert!(
+            !guard.should_stop_wake(),
+            "disarmed handover must not reset wake Mode::Command"
+        );
+        guard.shutdown();
     }
 
     #[test]

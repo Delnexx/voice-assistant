@@ -615,7 +615,7 @@ fn run_listener(
                         let extended = arm_realtime_barge_control(&control).unwrap_or_else(|| {
                             Instant::now() + Duration::from_secs(cfg.wake_timeout_secs)
                         });
-                        emit(&event_tx, &barge_tx, WakeEvent::BargeSpeechStart);
+                        let _ = barge_tx.send(WakeEvent::BargeSpeechStart);
                         barge = false;
                         mode = Mode::Command;
                         deadline = Some(extended);
