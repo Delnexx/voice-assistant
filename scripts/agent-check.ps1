@@ -1,8 +1,12 @@
+#Requires -Version 5.1
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Run all build gates from the repository root so the script works no matter
+# where the caller's current directory is. Exits non-zero on the first failure.
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
+$exitCode = 0
 try {
     function Invoke-Checked {
         param(
@@ -15,6 +19,10 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "$Label failed with exit code $LASTEXITCODE"
         }
+    }
+
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "cargo was not found on PATH"
     }
 
     Invoke-Checked "cargo fmt" { cargo fmt --all -- --check }
@@ -33,6 +41,12 @@ try {
     }
 
     Write-Host "agent-check: OK" -ForegroundColor Green
+} catch {
+    Write-Host ""
+    Write-Host "agent-check: FAILED - $($_.Exception.Message)" -ForegroundColor Red
+    $exitCode = 1
 } finally {
     Pop-Location
 }
+
+exit $exitCode
