@@ -378,18 +378,22 @@ impl JarvisEngine {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<EngineCommand>) -> Result<()> {
         self.emit(EngineEvent::StateChanged(self.control.state));
         self.tts.warmup();
-        mcp::init().await;
 
         let stt_cfg = self.cfg.clone();
         tokio::task::spawn_blocking(move || stt::warmup(&stt_cfg));
 
+        if self.cfg.wake_enabled {
+            // MCP server launches and microphone/model startup are independent;
+            // start listening while MCP handshakes are still in flight.
+            let (_, wake_ready) = tokio::join!(mcp::init(), self.ensure_wake());
+            let _ = wake_ready;
+        } else {
+            mcp::init().await;
+        }
+
         let (mut reminder_rx, reminder_task) = spawn_reminder_task(self.store.clone());
         self.reminder_task = Some(reminder_task);
         self.media_task = Some(spawn_media_poll(self.events.clone()));
-
-        if self.cfg.wake_enabled {
-            let _ = self.ensure_wake().await;
-        }
 
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -814,8 +818,7 @@ impl JarvisEngine {
         let stt_ms = wake.as_ref().map(|w| w.stt_ms).unwrap_or_default();
         let aliases_ms = wake.as_ref().map(|w| w.aliases_ms).unwrap_or_default();
         let first_audio_ms = first_audio_from_turn.map(|d| d.as_millis() as u64);
-        let voice_e2e_ms = (turn.origin == TurnOrigin::Voice)
-            .then(|| vad_tail_ms + stt_ms + first_audio_ms.unwrap_or_default());
+        let voice_e2e_ms = voice_e2e_ms(turn.origin, vad_tail_ms, stt_ms, first_audio_ms);
 
         self.emit(EngineEvent::TurnPerf(TurnMetrics {
             origin,
@@ -1100,6 +1103,12 @@ impl JarvisEngine {
                 }
                 WakeEvent::Timeout => {
                     self.set_state(AssistantState::Idle);
+                    if !self.control.muted {
+                        // Defense in depth: the listener now returns to Idle
+                        // itself, but a stale pause must never leave the wake
+                        // word permanently dead.
+                        self.resume_wake();
+                    }
                 }
                 WakeEvent::Command(text) => {
                     if text.trim().is_empty() {
@@ -1317,6 +1326,20 @@ fn interrupted_text(partial: &str) -> String {
     } else {
         partial.to_string()
     }
+}
+
+/// Perceived voice latency from the end of user speech to JARVIS audio. It is
+/// only meaningful when the turn actually produced audio.
+fn voice_e2e_ms(
+    origin: TurnOrigin,
+    vad_tail_ms: u64,
+    stt_ms: u64,
+    first_audio_ms: Option<u64>,
+) -> Option<u64> {
+    if origin != TurnOrigin::Voice {
+        return None;
+    }
+    first_audio_ms.map(|ms| vad_tail_ms + stt_ms + ms)
 }
 
 fn is_stop_phrase(text: &str) -> bool {
@@ -1730,5 +1753,15 @@ mod tests {
         assert!(is_stop_phrase("Stop, please"));
         assert!(is_stop_phrase("хватит"));
         assert!(!is_stop_phrase("включи музыку"));
+    }
+
+    #[test]
+    fn voice_e2e_requires_actual_audio_playback() {
+        assert_eq!(
+            voice_e2e_ms(TurnOrigin::Voice, 450, 300, Some(900)),
+            Some(1_650)
+        );
+        assert_eq!(voice_e2e_ms(TurnOrigin::Voice, 450, 300, None), None);
+        assert_eq!(voice_e2e_ms(TurnOrigin::Text, 450, 300, Some(900)), None);
     }
 }

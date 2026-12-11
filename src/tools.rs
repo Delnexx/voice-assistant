@@ -54,7 +54,8 @@ fn cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
 static BRIGHTDATA_DEAD_UNTIL: AtomicI64 = AtomicI64::new(0);
 
 pub fn schema() -> Value {
-    let mut tools = json!([
+    static BUILTINS: OnceLock<Value> = OnceLock::new();
+    let builtins = BUILTINS.get_or_init(|| json!([
         {
             "type": "function",
             "function": {
@@ -477,10 +478,15 @@ pub fn schema() -> Value {
                 "parameters": {"type": "object", "properties": {}}
             }
         }
-    ]);
+    ]));
 
+    let mcp = crate::mcp::schemas();
+    if mcp.is_empty() {
+        return builtins.clone();
+    }
+    let mut tools = builtins.clone();
     if let Some(list) = tools.as_array_mut() {
-        list.extend(crate::mcp::schemas());
+        list.extend(mcp);
     }
     tools
 }
@@ -521,6 +527,7 @@ pub async fn execute_timed(
 
     if name == "see_screen" {
         let (result, capture_ms, vision_http_ms) = see_screen_timed(
+            client,
             cfg,
             args["target"].as_str().unwrap_or("active_window"),
             args["question"].as_str().unwrap_or(""),
@@ -1802,6 +1809,7 @@ async fn media_control(action: &str) -> Result<String> {
 }
 
 async fn see_screen_timed(
+    client: &reqwest::Client,
     cfg: &Config,
     target: &str,
     question: &str,
@@ -1818,17 +1826,27 @@ async fn see_screen_timed(
     let capture_ms = capture
         .capture_ms
         .max(capture_started.elapsed().as_millis() as u64);
-    let prompt = if question.trim().is_empty() {
-        "Опиши, что видно на экране. Если есть ошибка или непонятный текст, объясни её и подскажи решение."
+    let question = question.trim();
+    let (prompt, max_tokens) = if question.is_empty() {
+        (
+            "Опиши, что видно на экране. Если есть ошибка или непонятный текст, объясни её и подскажи решение."
+                .to_string(),
+            cfg.max_tokens,
+        )
     } else {
-        question.trim()
+        (
+            format!(
+                "{question}\n\nОтветь по-русски кратко: 1–4 коротких факта по существу, без вступлений и лишних пояснений."
+            ),
+            cfg.max_tokens.min(350),
+        )
     };
     let http_started = Instant::now();
-    let answer = llm::analyze_image(cfg, &capture.base64_jpeg, prompt).await;
+    let answer = llm::analyze_image(client, cfg, &capture.base64_jpeg, &prompt, max_tokens).await;
     let vision_http_ms = http_started.elapsed().as_millis() as u64;
     if cfg.debug {
         eprintln!(
-            "[{}] [vision] see_screen {}x{}: capture_ms={capture_ms}ms, vision_http_ms={vision_http_ms}ms",
+            "[{}] [vision] see_screen {}x{}: capture_ms={capture_ms}ms, vision_http_ms={vision_http_ms}ms, max_tokens={max_tokens}",
             crate::config::log_timestamp(),
             capture.width,
             capture.height

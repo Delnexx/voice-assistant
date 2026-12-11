@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -513,18 +513,21 @@ fn vision_body(
 }
 
 /// Send one image to the optional vision endpoint and return the text answer.
-pub async fn analyze_image(cfg: &Config, image_base64: &str, prompt: &str) -> Result<String> {
+pub async fn analyze_image(
+    client: &reqwest::Client,
+    cfg: &Config,
+    image_base64: &str,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<String> {
     let body = vision_body(
         &cfg.vision_model,
         prompt,
         image_base64,
-        cfg.max_tokens,
+        max_tokens,
         cfg.temperature,
         cfg.reasoning_effort.as_deref(),
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
     let url = cfg.vision_chat_url();
     let mut request = client
         .post(&url)

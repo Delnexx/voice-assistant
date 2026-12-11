@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, RgbaImage, imageops::FilterType};
+use image::{RgbImage, RgbaImage, imageops::FilterType};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -186,7 +186,13 @@ fn downscale(image: RgbaImage) -> RgbaImage {
 }
 
 fn encode_jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb = DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+    let (width, height) = image.dimensions();
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for pixel in image.pixels() {
+        let [r, g, b, _] = pixel.0;
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    let rgb = RgbImage::from_raw(width, height, rgb).context("RGB buffer size mismatch")?;
     let mut buffer = Vec::new();
     JpegEncoder::new_with_quality(&mut buffer, quality)
         .encode_image(&rgb)

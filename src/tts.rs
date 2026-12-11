@@ -112,8 +112,12 @@ impl TtsHandle {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Stop);
-        if let Ok(mut slot) = self.current.lock() {
-            let _ = slot.take();
+        if let Ok(mut slot) = self.current.lock()
+            && let Some(player) = slot.take()
+        {
+            // Stop the rodio source immediately instead of waiting for the
+            // playback thread's 20 ms stale-generation poll.
+            player.stop();
         }
     }
 
