@@ -222,28 +222,39 @@ async fn main() -> Result<()> {
     voice_loop(&client, &cfg).await
 }
 
-/// Speak at most two sentences / ~300 characters of each answer. The full
-/// text still goes to the console; only the voice part is capped.
+/// Speak at most the configured number of sentences / characters of each
+/// answer. Detail requests get a larger spoken budget. The full text still goes
+/// to the console; only the voice part is capped.
 struct TtsLimiter {
     chars: usize,
     sentences: usize,
+    max_chars: usize,
+    max_sentences: usize,
     muted: bool,
 }
 
 impl TtsLimiter {
-    fn new() -> Self {
+    fn new(max_sentences: usize, max_chars: usize) -> Self {
         TtsLimiter {
             chars: 0,
             sentences: 0,
+            max_chars,
+            max_sentences,
             muted: false,
         }
+    }
+
+    fn for_request(cfg: &Config, request: &str) -> Self {
+        let (max_sentences, max_chars) =
+            detail_limits(request, cfg.tts_max_sentences, cfg.tts_max_chars);
+        Self::new(max_sentences, max_chars)
     }
 
     fn allow(&mut self, chunk: &str) -> bool {
         if self.muted {
             return false;
         }
-        if self.sentences >= 2 || self.chars >= 300 {
+        if self.sentences >= self.max_sentences || self.chars >= self.max_chars {
             self.muted = true;
             return false;
         }
@@ -252,6 +263,25 @@ impl TtsLimiter {
             self.sentences += 1;
         }
         true
+    }
+}
+
+/// Raise the spoken budget for explicit detail requests, keeping a larger
+/// configured limit if the user already set one.
+fn detail_limits(request: &str, max_sentences: usize, max_chars: usize) -> (usize, usize) {
+    let lower = request.to_lowercase().replace('ё', "е");
+    const DETAIL_WORDS: &[&str] = &[
+        "подробно",
+        "подробнее",
+        "полностью",
+        "целиком",
+        "детально",
+        "перечисли",
+    ];
+    if DETAIL_WORDS.iter().any(|word| lower.contains(word)) {
+        (max_sentences.max(8), max_chars.max(1_200))
+    } else {
+        (max_sentences, max_chars)
     }
 }
 
@@ -735,12 +765,14 @@ async fn run_voice_turn(
     let turn_start = history.len();
     history.push(json!({"role": "user", "content": text}));
 
+    let _ = tts.take_first_audio();
+    let utterance_generation = tts.generation();
     let stop_handle = tts.handle();
     let stop_for_keys = stop_handle.clone();
     let interrupted = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let first_spoken: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let limiter = Arc::new(Mutex::new(TtsLimiter::new()));
+    let limiter = Arc::new(Mutex::new(TtsLimiter::for_request(cfg, text)));
 
     let listener = {
         let interrupted = interrupted.clone();
@@ -754,7 +786,7 @@ async fn run_voice_turn(
                             matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' '));
                         if key.kind == KeyEventKind::Press && stop {
                             interrupted.store(true, Ordering::SeqCst);
-                            stop_for_keys.stop();
+                            stop_for_keys.interrupt();
                             break;
                         }
                     }
@@ -777,7 +809,7 @@ async fn run_voice_turn(
                             *slot = Some(BargeSignal::Wake);
                         }
                         interrupted.store(true, Ordering::SeqCst);
-                        stop.stop();
+                        stop.interrupt();
                         break;
                     }
                     Some(wake::WakeEvent::Command(text)) => {
@@ -785,7 +817,7 @@ async fn run_voice_turn(
                             *slot = Some(BargeSignal::Command(text));
                         }
                         interrupted.store(true, Ordering::SeqCst);
-                        stop.stop();
+                        stop.interrupt();
                         break;
                     }
                     _ => {}
@@ -819,14 +851,20 @@ async fn run_voice_turn(
                     *slot = Some(Instant::now());
                 }
             }
-            tts.say(sentence);
+            tts.say_with_generation(sentence, utterance_generation);
         },
         &interrupted,
     )
     .await;
 
-    tts.wait_idle();
-    tts.reset();
+    // On barge-in/keyboard stop, do not wait for queued synthesis to drain:
+    // interrupt() invalidates the old generation and returns immediately.
+    if interrupted.load(Ordering::Relaxed) {
+        tts.interrupt();
+    } else {
+        tts.wait_idle();
+        tts.reset();
+    }
     done.store(true, Ordering::Relaxed);
     let _ = listener.join();
     if let Some(listener) = barge_listener {
@@ -840,8 +878,28 @@ async fn run_voice_turn(
         .lock()
         .ok()
         .and_then(|mut signal| signal.take());
+    let was_interrupted = interrupted.load(Ordering::Relaxed);
 
-    if interrupted.load(Ordering::Relaxed) {
+    let total = started.elapsed();
+    let llm_ttft = first_spoken
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .map(|at| at.saturating_duration_since(started))
+        .unwrap_or(total);
+    let tts_first = tts
+        .take_first_audio()
+        .map(|at| at.saturating_duration_since(started))
+        .unwrap_or(total);
+    println!(
+        "[perf] llm_ttft={}ms tts_first={}ms total={}ms interrupted={}",
+        llm_ttft.as_millis(),
+        tts_first.as_millis(),
+        total.as_millis(),
+        was_interrupted
+    );
+
+    if was_interrupted {
         // Keep the user's question: if they interrupt and then answer a
         // clarifying question ("Москва."), the model must still see what
         // was asked. Close the turn so the dialog stays user -> assistant.
@@ -859,16 +917,10 @@ async fn run_voice_turn(
 
     match result {
         Ok(answer) => {
-            let total = started.elapsed().as_secs_f32();
-            let ttfa = first_spoken
-                .lock()
-                .ok()
-                .and_then(|slot| *slot)
-                .map(|at| (at - started).as_secs_f32())
-                .unwrap_or(total);
             println!(
                 "Джарвис (ttfa {:.1} s, всего {:.1} s): {answer}\n",
-                ttfa, total
+                llm_ttft.as_secs_f32(),
+                total.as_secs_f32()
             );
         }
         Err(err) => {
@@ -914,14 +966,27 @@ fn with_user_context(mut prompt: String, context: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TtsLimiter, with_user_context};
+    use super::{TtsLimiter, detail_limits, with_user_context};
 
     #[test]
-    fn limiter_speaks_two_sentences() {
-        let mut limiter = TtsLimiter::new();
+    fn limiter_uses_configured_limits() {
+        let mut limiter = TtsLimiter::new(2, 300);
         assert!(limiter.allow("Первое короткое предложение."));
         assert!(limiter.allow("Второе короткое предложение."));
         assert!(!limiter.allow("Третье предложение."));
+    }
+
+    #[test]
+    fn detail_request_expands_spoken_budget() {
+        assert_eq!(detail_limits("расскажи подробно", 2, 300), (8, 1_200));
+        assert_eq!(detail_limits("ПЕРЕЧИСЛИ всё", 2, 300), (8, 1_200));
+        assert_eq!(detail_limits("какая погода", 2, 300), (2, 300));
+        assert_eq!(detail_limits("подробно", 10, 2_000), (10, 2_000));
+
+        let mut limiter = TtsLimiter::new(8, 1_200);
+        for sentence in ["Раз.", "Два.", "Три.", "Четыре."] {
+            assert!(limiter.allow(sentence));
+        }
     }
 
     #[test]
