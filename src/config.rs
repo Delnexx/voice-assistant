@@ -54,6 +54,8 @@ pub struct Config {
     pub piper_length: String,
     pub piper_silence: String,
     pub tts_engine: String,
+    pub tts_max_sentences: usize,
+    pub tts_max_chars: usize,
     pub silero_python: PathBuf,
     pub silero_script: PathBuf,
     pub silero_speaker: String,
@@ -183,6 +185,8 @@ impl Config {
                 .unwrap_or_else(|_| "supertonic".to_string())
                 .trim()
                 .to_lowercase(),
+            tts_max_sentences: env_u64("TTS_MAX_SENTENCES", 2).clamp(1, 32) as usize,
+            tts_max_chars: env_u64("TTS_MAX_CHARS", 300).clamp(50, 5_000) as usize,
             silero_python: env_path("SILERO_PYTHON", "silero-venv/Scripts/python.exe"),
             silero_script: env_path("SILERO_SCRIPT", "silero_worker.py"),
             silero_speaker: std::env::var("SILERO_SPEAKER").unwrap_or_else(|_| "baya".to_string()),
@@ -245,6 +249,8 @@ impl Config {
             ),
             format!("PIPER_LENGTH_SCALE={}", self.piper_length),
             format!("TTS_ENGINE={}", self.tts_engine),
+            format!("TTS_MAX_SENTENCES={}", self.tts_max_sentences),
+            format!("TTS_MAX_CHARS={}", self.tts_max_chars),
             format!("SUPERTONIC_VOICE={}", self.supertonic_voice),
             format!("SUPERTONIC_PYTHON={}", self.supertonic_python.display()),
             format!("BARGE_IN={}", self.barge_in),

@@ -5,11 +5,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rodio::Player;
@@ -65,8 +65,8 @@ impl StderrTail {
 }
 
 enum Cmd {
-    Say(String),
-    Beep,
+    Speak { text: String, generation: u64 },
+    Beep { generation: u64 },
     Stop,
     Reset,
     Warmup,
@@ -77,26 +77,39 @@ enum Cmd {
 /// separate means sentence N+1 is already being synthesized while sentence N
 /// is still playing, which removes the audible gap between sentences.
 enum Play {
-    File(PathBuf),
-    Beep,
+    File { path: PathBuf, generation: u64 },
+    Beep { generation: u64 },
     Marker(Sender<()>),
 }
 
-/// Lets the main thread stop playback from outside the worker.
+/// Lets the main thread stop playback from outside the worker and invalidate
+/// queued / in-flight utterances. `interrupt()` is non-blocking: it stops the
+/// active player, bumps the generation, and lets the worker threads discard
+/// stale speech on their own.
 #[derive(Clone)]
-pub struct StopHandle {
+pub struct TtsHandle {
     tx: Sender<Cmd>,
     current: Arc<Mutex<Option<Arc<Player>>>>,
-    flag: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 
-impl StopHandle {
+impl TtsHandle {
     pub fn stop(&self) {
-        self.flag.store(true, Ordering::SeqCst);
+        self.stopped.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Stop);
         if let Ok(mut slot) = self.current.lock() {
             let _ = slot.take();
         }
+    }
+
+    /// Stop the current sentence and make every queued utterance stale.
+    pub fn interrupt(&self) {
+        self.stop();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        // Reset clears the stop flag for the next turn; stale items are
+        // rejected by their generation before they can play again.
+        let _ = self.tx.send(Cmd::Reset);
     }
 }
 
@@ -104,7 +117,9 @@ pub struct Tts {
     tx: Option<Sender<Cmd>>,
     synth_handle: Option<JoinHandle<()>>,
     play_handle: Option<JoinHandle<()>>,
-    stop_handle: Option<StopHandle>,
+    stop_handle: Option<TtsHandle>,
+    generation: Arc<AtomicU64>,
+    first_audio: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Tts {
@@ -115,27 +130,39 @@ impl Tts {
         let (play_tx, play_rx) = mpsc::sync_channel::<Play>(8);
         let current: Arc<Mutex<Option<Arc<Player>>>> = Arc::new(Mutex::new(None));
         let flag = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let first_audio: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
         let play_handle = {
             let current = current.clone();
             let flag = flag.clone();
-            thread::spawn(move || playback_loop(play_rx, current, flag))
+            let generation = generation.clone();
+            let first_audio = first_audio.clone();
+            thread::spawn(move || playback_loop(play_rx, current, flag, generation, first_audio))
         };
 
         let synth_handle = {
             let flag = flag.clone();
-            thread::spawn(move || synth_loop(cfg, rx, play_tx, flag))
+            let generation = generation.clone();
+            thread::spawn(move || synth_loop(cfg, rx, play_tx, flag, generation))
         };
 
         Tts {
             tx: Some(tx.clone()),
             synth_handle: Some(synth_handle),
             play_handle: Some(play_handle),
-            stop_handle: Some(StopHandle { tx, current, flag }),
+            stop_handle: Some(TtsHandle {
+                tx,
+                current,
+                stopped: flag,
+                generation: generation.clone(),
+            }),
+            generation,
+            first_audio,
         }
     }
 
-    pub fn handle(&self) -> StopHandle {
+    pub fn handle(&self) -> TtsHandle {
         self.stop_handle
             .as_ref()
             .expect("tts already finished")
@@ -143,14 +170,29 @@ impl Tts {
     }
 
     pub fn say(&self, text: &str) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.say_with_generation(text, generation);
+    }
+
+    /// Send an utterance tagged with the turn's generation. If a barge-in
+    /// bumped the generation in the meantime, synthesis drops it as stale.
+    pub fn say_with_generation(&self, text: &str, generation: u64) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Cmd::Say(text.to_string()));
+            let _ = tx.send(Cmd::Speak {
+                text: text.to_string(),
+                generation,
+            });
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub fn beep(&self) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Cmd::Beep);
+            let generation = self.generation.load(Ordering::SeqCst);
+            let _ = tx.send(Cmd::Beep { generation });
         }
     }
 
@@ -164,6 +206,23 @@ impl Tts {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Cmd::Reset);
         }
+    }
+
+    /// Stop playback and invalidate every queued/in-flight utterance without
+    /// waiting for synthesis to drain.
+    pub fn interrupt(&self) {
+        if let Some(handle) = &self.stop_handle {
+            handle.interrupt();
+        }
+    }
+
+    /// Timestamp when the first sentence of the current turn actually started
+    /// playing. `take` clears it so the next turn starts fresh.
+    pub fn take_first_audio(&self) -> Option<Instant> {
+        self.first_audio
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Block until every queued sentence has been played (or stopped).
@@ -190,7 +249,17 @@ impl Tts {
     }
 }
 
-fn synth_loop(cfg: Config, rx: Receiver<Cmd>, play_tx: SyncSender<Play>, flag: Arc<AtomicBool>) {
+fn utterance_is_stale(generation: u64, current: &AtomicU64, stopped: bool) -> bool {
+    stopped || generation != current.load(Ordering::SeqCst)
+}
+
+fn synth_loop(
+    cfg: Config,
+    rx: Receiver<Cmd>,
+    play_tx: SyncSender<Play>,
+    flag: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+) {
     let mut engine = cfg.tts_engine.clone();
     let mut silero: Option<SileroWorker> = None;
     let mut supertonic: Option<SupertonicWorker> = None;
@@ -231,8 +300,18 @@ fn synth_loop(cfg: Config, rx: Receiver<Cmd>, play_tx: SyncSender<Play>, flag: A
                     index += 1;
                 }
             }
-            Cmd::Beep => {
-                if !flag.load(Ordering::SeqCst) && play_tx.send(Play::Beep).is_err() {
+            Cmd::Beep {
+                generation: utterance,
+            } => {
+                if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
+                    continue;
+                }
+                if play_tx
+                    .send(Play::Beep {
+                        generation: utterance,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -245,17 +324,27 @@ fn synth_loop(cfg: Config, rx: Receiver<Cmd>, play_tx: SyncSender<Play>, flag: A
                     break;
                 }
             }
-            Cmd::Say(text) => {
-                if flag.load(Ordering::SeqCst) || text.trim().is_empty() {
+            Cmd::Speak {
+                text,
+                generation: utterance,
+            } => {
+                if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
+                    continue;
+                }
+                let text = sanitize_for_speech(&text);
+                if text.is_empty() {
                     continue;
                 }
                 match synthesize(&cfg, &engine, &mut silero, &mut supertonic, &text, index) {
                     Ok(path) => {
-                        if flag.load(Ordering::SeqCst) {
+                        if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
                             let _ = std::fs::remove_file(&path);
-                        } else if let Err(err) = play_tx.send(Play::File(path)) {
+                        } else if let Err(err) = play_tx.send(Play::File {
+                            path,
+                            generation: utterance,
+                        }) {
                             // Drop the file if playback has already stopped.
-                            if let Play::File(path) = err.0 {
+                            if let Play::File { path, .. } = err.0 {
                                 let _ = std::fs::remove_file(path);
                             }
                         }
@@ -272,6 +361,8 @@ fn playback_loop(
     rx: Receiver<Play>,
     current: Arc<Mutex<Option<Arc<Player>>>>,
     flag: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    first_audio: Arc<Mutex<Option<Instant>>>,
 ) {
     let mut sink = match rodio::DeviceSinkBuilder::open_default_sink() {
         Ok(sink) => sink,
@@ -290,19 +381,31 @@ fn playback_loop(
 
     for item in rx {
         match item {
-            Play::File(path) => {
-                if flag.load(Ordering::SeqCst) {
+            Play::File {
+                path,
+                generation: utterance,
+            } => {
+                if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
                 if let Ok(file) = File::open(&path) {
                     if let Ok(player) = rodio::play(sink.mixer(), BufReader::new(file)) {
                         let player = Arc::new(player);
+                        if let Ok(mut slot) = first_audio.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(Instant::now());
+                        }
                         if let Ok(mut slot) = current.lock() {
                             *slot = Some(player.clone());
                         }
                         while !player.empty() {
-                            if flag.load(Ordering::SeqCst) {
+                            if utterance_is_stale(
+                                utterance,
+                                &generation,
+                                flag.load(Ordering::SeqCst),
+                            ) {
                                 break;
                             }
                             thread::sleep(Duration::from_millis(20));
@@ -315,11 +418,13 @@ fn playback_loop(
                 }
                 let _ = std::fs::remove_file(&path);
             }
-            Play::Beep => {
+            Play::Beep {
+                generation: utterance,
+            } => {
                 // Wake acknowledgement: a short tone is faster than
                 // synthesizing speech and cannot be mistaken for a spoken
                 // command.
-                if flag.load(Ordering::SeqCst) {
+                if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
                     continue;
                 }
                 let player = Player::connect_new(sink.mixer());
@@ -363,6 +468,84 @@ fn ensure_supertonic(cfg: &Config, slot: &mut Option<SupertonicWorker>, engine: 
             eprintln!("supertonic недоступен ({err}), переключаюсь на Silero");
             *engine = "silero".to_string();
         }
+    }
+}
+
+/// Strip Markdown and URL clutter before synthesis. Piper has no Python
+/// normalization pass, so this runs in pure Rust for every engine.
+fn sanitize_for_speech(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut line = line.trim_start();
+        while let Some(rest) = line.strip_prefix('#') {
+            line = rest.trim_start();
+        }
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start();
+        }
+        for marker in ["- ", "* ", "+ "] {
+            if let Some(rest) = line.strip_prefix(marker) {
+                line = rest;
+                break;
+            }
+        }
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && line[digits..].starts_with(". ") {
+            line = &line[digits + 2..];
+        }
+        cleaned.push_str(line);
+        cleaned.push(' ');
+    }
+
+    let cleaned = cleaned
+        .replace("**", " ")
+        .replace("__", " ")
+        .replace('`', "");
+    let cleaned: String = cleaned
+        .chars()
+        .map(|ch| match ch {
+            '*' | '[' | ']' | '(' | ')' => ' ',
+            _ => ch,
+        })
+        .collect();
+
+    let mut words = Vec::new();
+    for word in cleaned.split_whitespace() {
+        let word = shorten_url(word);
+        if word.chars().any(|ch| ch.is_alphanumeric()) {
+            words.push(word);
+        }
+    }
+    words.join(" ")
+}
+
+/// Replace `https://host/path?query` with just `host` for speech.
+fn shorten_url(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    let Some(start) = lower.find("https://").or_else(|| lower.find("http://")) else {
+        return word.to_string();
+    };
+
+    let (prefix, url) = word.split_at(start);
+    let scheme_end = url.find("://").map(|index| index + 3).unwrap_or(0);
+    let authority = url[scheme_end..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_start_matches("www.");
+    let host = host.trim_end_matches(|ch: char| {
+        matches!(
+            ch,
+            ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''
+        )
+    });
+
+    if host.is_empty() {
+        prefix.trim_end().to_string()
+    } else {
+        format!("{}{}", prefix.trim_end(), host)
     }
 }
 
@@ -701,8 +884,63 @@ impl Drop for SupertonicWorker {
 
 #[cfg(test)]
 mod tests {
-    use super::SupertonicWorker;
+    use super::{Cmd, SupertonicWorker, TtsHandle, sanitize_for_speech, utterance_is_stale};
     use crate::config::Config;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn test_handle() -> (
+        TtsHandle,
+        std::sync::mpsc::Receiver<Cmd>,
+        Arc<AtomicU64>,
+        Arc<AtomicBool>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let handle = TtsHandle {
+            tx,
+            current: Arc::new(Mutex::new(None)),
+            stopped: stopped.clone(),
+            generation: generation.clone(),
+        };
+        (handle, rx, generation, stopped)
+    }
+
+    #[test]
+    fn sanitizes_markdown_and_urls_for_speech() {
+        assert_eq!(
+            sanitize_for_speech("Проверка **Markdown** и https://example.com/some/long?query=123"),
+            "Проверка Markdown и example.com"
+        );
+        assert_eq!(
+            sanitize_for_speech("# Заголовок\n- `код` и *курсив*"),
+            "Заголовок код и курсив"
+        );
+        assert_eq!(
+            sanitize_for_speech("Смотри [сайт](https://example.com/a?b=1)."),
+            "Смотри сайт example.com"
+        );
+        assert_eq!(
+            sanitize_for_speech("  много   пробелов  "),
+            "много пробелов"
+        );
+    }
+
+    #[test]
+    fn interrupt_invalidates_queued_generations() {
+        let (handle, rx, generation, stopped) = test_handle();
+        handle.interrupt();
+
+        assert!(stopped.load(Ordering::SeqCst));
+        assert_eq!(generation.load(Ordering::SeqCst), 1);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reset)));
+
+        assert!(utterance_is_stale(0, &generation, false));
+        assert!(!utterance_is_stale(1, &generation, false));
+        assert!(utterance_is_stale(1, &generation, true));
+    }
 
     /// Manual smoke test: `cargo test --release supertonic_worker_smoke -- --ignored --nocapture`
     #[test]

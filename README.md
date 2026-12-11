@@ -151,7 +151,18 @@ GigaAM работает как CLI с mmap-моделью (~0.25 с на выз�
 TTS_ENGINE=supertonic   # Supertonic 3, M3, CPU ~0.5 ГБ RAM
 # TTS_ENGINE=silero     # Silero v5_ru baya, CPU
 # TTS_ENGINE=piper      # Piper ru_RU-irina, самый лёгкий
+TTS_MAX_SENTENCES=2
+TTS_MAX_CHARS=300
 ```
+
+`TTS_MAX_SENTENCES` и `TTS_MAX_CHARS` ограничивают озвучку обычного ответа
+(по умолчанию 2 предложения / 300 символов). Если в запросе есть «подробно»,
+«подробнее», «полностью», «целиком», «детально» или «перечисли», лимит
+автоматически поднимается до 8 предложений / 1200 символов. Markdown и длинные
+URL вычищаются перед синтезом (важно для Piper, у которого нет Python-
+нормализации). Barge-in останавливает текущую фразу и инвалидирует очередь
+синтеза через generation-счётчик, не дожидаясь её. В голосовом режиме каждый
+ход печатает `[perf] llm_ttft=...ms tts_first=...ms total=...ms interrupted=...`.
 
 Настройки Supertonic:
 
@@ -427,6 +438,8 @@ WAKE_TIMEOUT_SECS=8
 WAKE_MIN_RMS=0.01
 WAKE_DEBUG=0
 TTS_ENGINE=supertonic
+TTS_MAX_SENTENCES=2
+TTS_MAX_CHARS=300
 SUPERTONIC_PYTHON=supertonic-venv/Scripts/python.exe
 SUPERTONIC_SCRIPT=supertonic_worker.py
 SUPERTONIC_VOICE=M3
