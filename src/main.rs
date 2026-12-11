@@ -1,3 +1,4 @@
+mod aliases;
 mod android_dj;
 mod audio;
 mod audio_output;
@@ -888,15 +889,32 @@ fn system_message() -> Value {
     let now = chrono::Local::now();
     let stamp = now.format("%d.%m.%Y, %H:%M").to_string();
     let path = config::resolve_runtime_path("system_prompt.txt");
-    let template =
+    let prompt =
         std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string());
-    let prompt = template.replace("{now}", &stamp);
+
+    // Optional personal rules (local playlists, aliases, search habits) live
+    // outside the repository and are appended as their own section.
+    let context_path = config::resolve_runtime_path("user_context.txt");
+    let context = std::fs::read_to_string(&context_path).unwrap_or_default();
+    let prompt = with_user_context(prompt, &context);
+
+    let prompt = prompt.replace("{now}", &stamp);
     json!({"role": "system", "content": prompt})
+}
+
+fn with_user_context(mut prompt: String, context: &str) -> String {
+    let context = context.trim_start_matches('\u{feff}').trim();
+    if context.is_empty() {
+        return prompt;
+    }
+    prompt.push_str("\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n");
+    prompt.push_str(context);
+    prompt
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TtsLimiter;
+    use super::{TtsLimiter, with_user_context};
 
     #[test]
     fn limiter_speaks_two_sentences() {
@@ -904,5 +922,14 @@ mod tests {
         assert!(limiter.allow("Первое короткое предложение."));
         assert!(limiter.allow("Второе короткое предложение."));
         assert!(!limiter.allow("Третье предложение."));
+    }
+
+    #[test]
+    fn appends_optional_user_context() {
+        let prompt = with_user_context("base".to_string(), "  мои правила  ");
+        assert!(prompt.starts_with("base\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n"));
+        assert!(prompt.ends_with("мои правила"));
+
+        assert_eq!(with_user_context("base".to_string(), "  \n"), "base");
     }
 }

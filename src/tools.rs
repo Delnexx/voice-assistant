@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
+use crate::aliases;
 use crate::config::Config;
 
 #[cfg(windows)]
@@ -52,7 +53,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information. MUST use for GTA 6 release dates, platforms, unofficial PC port builds (CNF/Larp, Leonida, Americas, VIctory), recommended PC hardware builds/specs, game patches, prices and news. Ports and hardware builds are different things: do not answer a ports question with hardware. Use the current user message; translate game queries to English.",
+                "description": "Search the web for fresh information: news, prices, patches, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. Distinguish hardware builds from unofficial ports when the user asks about them.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -80,7 +81,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "play_music",
-                "description": "Play a track, artist or album from Spotify streaming. Do NOT use for a track from the user's playlist or a local file (badCurt, Badgerd, Bad Curd, Rolls-Royce) — use play_playlist_track for those. For albums set album=true. Do NOT use for queue requests ('в очередь', 'после этого') — use spotify_queue. Do NOT search 'AI DJ', 'Automix' or 'Crossfade' as music — use spotify_control. Use only names from the current user message; never invent a track title.",
+                "description": "Play a track, artist or album from Spotify streaming. Do NOT use for a track from the user's local playlist — use play_playlist_track for those. For albums set album=true. Do NOT use for queue requests ('в очередь', 'после этого') — use spotify_queue. Do NOT search 'AI DJ', 'Automix' or 'Crossfade' as music — use spotify_control. Use only names from the current user message; never invent a track title.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -109,11 +110,11 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "play_playlist_track",
-                "description": "Play a specific track from a named Spotify playlist, including local files. Use only when the user explicitly names the track: 'Rolls-Royce, Badgerd', 'Включи песню badcurt, Rolls-Royce'. If the track is not named ('какую-нибудь', 'любую', 'другую'), use play_playlist instead and never invent a title.",
+                "description": "Play a specific track from a named Spotify playlist, including local files. Use only when the user explicitly names the track. If the track is not named ('какую-нибудь', 'любую', 'другую'), use play_playlist instead and never invent a title.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "playlist": {"type": "string", "description": "Playlist name, e.g. badCurt"},
+                        "playlist": {"type": "string", "description": "Playlist name as stated by the user or defined in user context"},
                         "track": {"type": "string", "description": "Track name explicitly named by the user"}
                     },
                     "required": ["playlist", "track"]
@@ -999,12 +1000,18 @@ async fn open_app(cfg: &Config, name: &str) -> Result<String> {
     Ok(format!("Открыл {key}."))
 }
 
-/// Deterministic fallback for the user's local `badCurt` playlist. The LLM
-/// sometimes calls `play_music` with "Badgerd Rolls Royce", and Spotify
-/// streaming then returns a completely different artist. If the query names
-/// badCurt (or an alias), route it to the playlist tool and never substitute
-/// a random track.
-fn local_playlist_track(query: &str) -> Option<String> {
+/// Deterministic fallback for a local playlist. The LLM sometimes calls
+/// `play_music` with a track that only exists in the user's local playlist;
+/// Spotify streaming then returns a completely different artist. Playlists and
+/// aliases come from `aliases.json`; an empty config disables this routing.
+fn local_playlist_track(query: &str) -> Option<(String, String)> {
+    local_playlist_track_with(&aliases::load().local_playlists, query)
+}
+
+fn local_playlist_track_with(
+    playlists: &[aliases::LocalPlaylist],
+    query: &str,
+) -> Option<(String, String)> {
     let lower = query.to_lowercase().replace('ё', "е");
     if ["альбом", "album", "плейлист", "playlist"]
         .iter()
@@ -1013,72 +1020,70 @@ fn local_playlist_track(query: &str) -> Option<String> {
         return None;
     }
 
-    let aliases = [
-        "bad curd",
-        "badcurt",
-        "badkurt",
-        "badgerd",
-        "badger",
-        "бэдкёрт",
-        "бэдкерт",
-        "бэдкурт",
-        "бэдгерд",
-        "бэджерд",
-    ];
-    if !aliases.iter().any(|alias| lower.contains(alias)) {
-        return None;
-    }
+    for playlist in playlists {
+        let mut names: Vec<&str> = playlist.aliases.iter().map(String::as_str).collect();
+        names.push(playlist.playlist.as_str());
+        let matches_playlist = names.iter().any(|alias| {
+            let alias = alias.to_lowercase().replace('ё', "е");
+            !alias.is_empty() && lower.contains(&alias)
+        });
+        if !matches_playlist {
+            continue;
+        }
 
-    let mut track = query.to_string();
-    for alias in aliases {
-        if let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(alias))) {
-            track = regex.replace_all(&track, " ").to_string();
+        let mut track = query.to_string();
+        for alias in &names {
+            if alias.trim().is_empty() {
+                continue;
+            }
+            if let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(alias))) {
+                track = regex.replace_all(&track, " ").to_string();
+            }
+        }
+        for word in [
+            "включи",
+            "включай",
+            "включить",
+            "поставь",
+            "поставить",
+            "песню",
+            "песни",
+            "песня",
+            "трек",
+            "трека",
+            "мне",
+            "меня",
+            "пожалуйста",
+            "please",
+            "play",
+            "song",
+            "track",
+        ] {
+            if let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(word))) {
+                track = regex.replace_all(&track, " ").to_string();
+            }
+        }
+
+        let track = Regex::new(r"(?i)^\s*(?:и|and)\s+")
+            .map(|regex| regex.replace(&track, "").to_string())
+            .unwrap_or(track);
+        let track = track
+            .trim_matches(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ',' | ';' | '-' | '—' | '–' | '|' | '/' | '.' | '!' | '?' | '«' | '»' | '"'
+                    )
+            })
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if track.chars().filter(|ch| ch.is_alphanumeric()).count() >= 2 {
+            return Some((playlist.playlist.clone(), track));
         }
     }
-    for word in [
-        "включи",
-        "включай",
-        "включить",
-        "поставь",
-        "поставить",
-        "песню",
-        "песни",
-        "песня",
-        "трек",
-        "трека",
-        "мне",
-        "меня",
-        "пожалуйста",
-        "please",
-        "play",
-        "song",
-        "track",
-    ] {
-        if let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(word))) {
-            track = regex.replace_all(&track, " ").to_string();
-        }
-    }
-
-    let track = Regex::new(r"(?i)^\s*(?:и|and)\s+")
-        .map(|regex| regex.replace(&track, "").to_string())
-        .unwrap_or(track);
-    let track = track
-        .trim_matches(|ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    ',' | ';' | '-' | '—' | '–' | '|' | '/' | '.' | '!' | '?' | '«' | '»' | '"'
-                )
-        })
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    if track.chars().filter(|ch| ch.is_alphanumeric()).count() >= 2 {
-        Some(track)
-    } else {
-        None
-    }
+    None
 }
 
 async fn play_music(query: &str, album: bool) -> Result<String> {
@@ -1088,11 +1093,11 @@ async fn play_music(query: &str, album: bool) -> Result<String> {
     }
 
     if !album {
-        if let Some(track) = local_playlist_track(query) {
-            match play_playlist_track("badCurt", &track).await {
+        if let Some((playlist, track)) = local_playlist_track(query) {
+            match play_playlist_track(&playlist, &track).await {
                 Ok(result) => return Ok(result),
                 Err(err) => anyhow::bail!(
-                    "В плейлисте badCurt не нашёл «{track}»: {}",
+                    "В плейлисте {playlist} не нашёл «{track}»: {}",
                     truncate(&err.to_string(), 160)
                 ),
             }
@@ -1733,36 +1738,74 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::local_playlist_track;
+    use super::local_playlist_track_with;
+    use crate::aliases::LocalPlaylist;
+
+    fn playlists() -> Vec<LocalPlaylist> {
+        vec![LocalPlaylist {
+            playlist: "Local Mix".to_string(),
+            aliases: ["local mix", "localmix", "микс"]
+                .iter()
+                .map(|alias| alias.to_string())
+                .collect(),
+        }]
+    }
 
     #[test]
-    fn extracts_local_badcurt_track() {
+    fn extracts_local_playlist_track_from_config() {
+        let playlists = playlists();
+        let track = |query: &str| local_playlist_track_with(&playlists, query);
+
         assert_eq!(
-            local_playlist_track("Включи песню badcurt, Rolls-Royce").as_deref(),
-            Some("Rolls-Royce")
+            track("Включи песню localmix, Test Title"),
+            Some(("Local Mix".to_string(), "Test Title".to_string()))
         );
         assert_eq!(
-            local_playlist_track("Rolls Royce, Badgerd").as_deref(),
-            Some("Rolls Royce")
+            track("Test Title, Local Mix"),
+            Some(("Local Mix".to_string(), "Test Title".to_string()))
         );
         assert_eq!(
-            local_playlist_track("Badgerd - Rolls-Royce").as_deref(),
-            Some("Rolls-Royce")
+            track("Local Mix - Test Title"),
+            Some(("Local Mix".to_string(), "Test Title".to_string()))
         );
         assert_eq!(
-            local_playlist_track("Badgerd и Rolls-Royce").as_deref(),
-            Some("Rolls-Royce")
+            track("включи мне Test Title, песни Local Mix"),
+            Some(("Local Mix".to_string(), "Test Title".to_string()))
+        );
+    }
+
+    #[test]
+    fn local_playlist_matching_uses_configured_entries_only() {
+        assert_eq!(
+            local_playlist_track_with(&[], "включи localmix, Test Title"),
+            None
+        );
+
+        let playlists = vec![LocalPlaylist {
+            playlist: "Road Trip".to_string(),
+            aliases: vec!["роуд".to_string()],
+        }];
+        assert_eq!(
+            local_playlist_track_with(&playlists, "включи песню роуд, Test Title"),
+            Some(("Road Trip".to_string(), "Test Title".to_string()))
         );
         assert_eq!(
-            local_playlist_track("включи мне Rolls Royce, песни Badgerd").as_deref(),
-            Some("Rolls Royce")
+            local_playlist_track_with(&playlists, "включи песню localmix, Test Title"),
+            None
         );
     }
 
     #[test]
     fn ignores_playlist_and_album_requests() {
-        assert_eq!(local_playlist_track("включи плейлист badCurt"), None);
-        assert_eq!(local_playlist_track("включи альбом badCurt"), None);
-        assert_eq!(local_playlist_track("badCurt"), None);
+        let playlists = playlists();
+        assert_eq!(
+            local_playlist_track_with(&playlists, "включи плейлист Local Mix"),
+            None
+        );
+        assert_eq!(
+            local_playlist_track_with(&playlists, "включи альбом Local Mix"),
+            None
+        );
+        assert_eq!(local_playlist_track_with(&playlists, "Local Mix"), None);
     }
 }

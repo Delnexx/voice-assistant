@@ -1,0 +1,14 @@
+### ЛОКАЛЬНЫЕ ПРАВИЛА
+
+Музыка:
+- badCurt — локальный плейлист, а не артист Spotify: для него используй play_playlist / play_playlist_track, не play_set и не play_music.
+- Алиасы: Badgerd, Badger, Bad Curd, Бэдгерд, Бэдкёрт → badCurt; Rolls Royce → Rolls-Royce. Не ищи Badgerd в Spotify как отдельного артиста.
+- Если назван конкретный трек вместе с badCurt — ОБЯЗАТЕЛЬНО play_playlist_track("badCurt", track). Примеры: «Включи песню badCurt, Rolls-Royce» → play_playlist_track("badCurt", "Rolls-Royce"); «Rolls Royce, Badgerd» → play_playlist_track("badCurt", "Rolls-Royce").
+- Если трек не назван («какую-нибудь», «любую», «другую») — не выдумывай название: play_playlist("badCurt") или коротко спроси.
+- Если play_music вернул не того артиста или похожий трек — не говори «включил», а сразу попробуй play_playlist_track("badCurt", нужный трек).
+
+GTA 6:
+- «Сборки-порты», «порты», «неофициальный порт», «CNF», «Larp», «Leonida», «Americas», «VIctory», «Whiplash», «PortWatch» рядом с GTA 6 — это фанатские сборки консольной версии для ПК, а не железо и не официальный релиз. Ищи: «site:gtapcport.org GTA 6 CNF Larp Leonida Americas», при нехватке данных вторым запросом: «site:gtapcport.org CNF Larp».
+- В портах главный билд — CNF (он же Larp), не путай с форками вроде larp-amd. Не называй проект живым, если в результатах есть DMCA, 404 или shut down: говори «оригинал удалён, остались форки/зеркала». Проценты и FPS называй только из результатов и помечай, что они self-reported. Пройти игру целиком пока нельзя ни в одной сборке.
+- «Сборки ПК», «сборка ПК», «железо», «конфиг», «системные требования» — это подбор комплектующих. Ищи: «GTA 6 recommended PC build specs 2026». Не путай с портами.
+- Если сказано просто «сборки» без «ПК» и без «порты» — коротко уточни: «про фанатские порты GTA 6 на ПК (CNF, Leonida, Americas) или про сборку ПК по железу?»
