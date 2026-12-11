@@ -27,7 +27,7 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 use crate::audio;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::stt;
 
 const TARGET_RATE: u32 = 16_000;
@@ -37,6 +37,15 @@ const PREROLL_MS: u64 = 300;
 const START_SPEECH_FRAMES: usize = 3;
 const MIN_SPEECH_MS: u64 = 200;
 const MAX_SEGMENT_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct WakeMetrics {
+    pub vad_speech_ms: u64,
+    pub vad_tail_ms: u64,
+    pub stt_engine: String,
+    pub stt_ms: u64,
+    pub aliases_ms: u64,
+}
 
 #[derive(Debug, Clone)]
 pub enum WakeEvent {
@@ -85,6 +94,7 @@ impl Control {
 pub struct WakeHandle {
     rx: Receiver<WakeEvent>,
     barge_rx: Arc<Mutex<Receiver<WakeEvent>>>,
+    last_metrics: Arc<Mutex<Option<WakeMetrics>>>,
     control: Arc<Mutex<Control>>,
     alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -95,6 +105,7 @@ pub struct WakeHandle {
 #[derive(Clone)]
 pub struct BargeHandle {
     rx: Arc<Mutex<Receiver<WakeEvent>>>,
+    last_metrics: Arc<Mutex<Option<WakeMetrics>>>,
 }
 
 impl BargeHandle {
@@ -103,6 +114,13 @@ impl BargeHandle {
             .lock()
             .ok()
             .and_then(|rx| rx.recv_timeout(timeout).ok())
+    }
+
+    pub fn take_last_metrics(&self) -> Option<WakeMetrics> {
+        self.last_metrics
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 }
 
@@ -115,15 +133,17 @@ impl WakeHandle {
         let (event_tx, event_rx) = mpsc::channel();
         let (barge_tx, barge_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let last_metrics = Arc::new(Mutex::new(None));
         let control = Arc::new(Mutex::new(Control::new(
             Duration::from_secs(cfg.wake_timeout_secs),
-            cfg.wake_debug,
+            cfg.debug || cfg.wake_debug,
         )));
         let alive = Arc::new(AtomicBool::new(true));
 
         let cfg_thread = cfg.clone();
         let control_thread = control.clone();
         let alive_thread = alive.clone();
+        let metrics_thread = last_metrics.clone();
         let thread = thread::Builder::new()
             .name("jarvis-wake".to_string())
             .spawn(move || {
@@ -131,6 +151,7 @@ impl WakeHandle {
                     cfg_thread,
                     event_tx,
                     barge_tx,
+                    metrics_thread,
                     control_thread,
                     alive_thread.clone(),
                     ready_tx,
@@ -145,6 +166,7 @@ impl WakeHandle {
             Ok(Ok(())) => Ok(WakeHandle {
                 rx: event_rx,
                 barge_rx: Arc::new(Mutex::new(barge_rx)),
+                last_metrics,
                 control,
                 alive,
                 thread: Some(thread),
@@ -187,7 +209,7 @@ impl WakeHandle {
             control.command_deadline = None;
             control.epoch += 1;
             if control.debug {
-                eprintln!("[wake] paused");
+                eprintln!("[{}] [wake] paused", config::log_timestamp());
             }
         });
         self.drain();
@@ -206,7 +228,7 @@ impl WakeHandle {
             control.barge = false;
             control.epoch += 1;
             if control.debug {
-                eprintln!("[wake] resumed idle");
+                eprintln!("[{}] [wake] resumed idle", config::log_timestamp());
             }
         });
         self.drain();
@@ -223,7 +245,7 @@ impl WakeHandle {
             control.barge = true;
             control.epoch += 1;
             if control.debug {
-                eprintln!("[wake] barge-in listening");
+                eprintln!("[{}] [wake] barge-in listening", config::log_timestamp());
             }
         });
         self.drain();
@@ -234,6 +256,9 @@ impl WakeHandle {
         self.update(|control| {
             control.barge = false;
             control.epoch += 1;
+            if control.debug {
+                eprintln!("[{}] [wake] barge-in stopped", config::log_timestamp());
+            }
         });
         self.drain();
         self.drain_barge();
@@ -254,7 +279,7 @@ impl WakeHandle {
             control.barge = false;
             control.epoch += 1;
             if control.debug {
-                eprintln!("[wake] follow-up window");
+                eprintln!("[{}] [wake] follow-up window", config::log_timestamp());
             }
         });
         self.drain();
@@ -265,9 +290,17 @@ impl WakeHandle {
         while self.rx.try_recv().is_ok() {}
     }
 
+    pub fn take_last_metrics(&self) -> Option<WakeMetrics> {
+        self.last_metrics
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
     pub fn barge_handle(&self) -> BargeHandle {
         BargeHandle {
             rx: self.barge_rx.clone(),
+            last_metrics: self.last_metrics.clone(),
         }
     }
 
@@ -314,6 +347,7 @@ fn run_listener(
     cfg: Config,
     event_tx: mpsc::Sender<WakeEvent>,
     barge_tx: mpsc::Sender<WakeEvent>,
+    last_metrics: Arc<Mutex<Option<WakeMetrics>>>,
     control: Arc<Mutex<Control>>,
     alive: Arc<AtomicBool>,
     ready: SyncSender<std::result::Result<(), String>>,
@@ -339,18 +373,28 @@ fn run_listener(
     // Segment collection stays non-blocking: closed VAD segments go through a
     // small bounded queue to a dedicated STT thread. If the transcriber falls
     // behind, new segments are dropped instead of stalling microphone capture.
-    let (segment_tx, segment_rx) = mpsc::sync_channel::<(u64, Vec<f32>)>(4);
+    let (segment_tx, segment_rx) = mpsc::sync_channel::<(u64, ClosedSegment)>(4);
     let pending = Arc::new(AtomicUsize::new(0));
     let stt_worker = {
         let cfg = cfg.clone();
         let control = control.clone();
         let event_tx = event_tx.clone();
         let barge_tx = barge_tx.clone();
+        let last_metrics = last_metrics.clone();
         let pending = pending.clone();
         match thread::Builder::new()
             .name("jarvis-stt".to_string())
-            .spawn(move || stt_worker_loop(cfg, control, event_tx, barge_tx, segment_rx, pending))
-        {
+            .spawn(move || {
+                stt_worker_loop(
+                    cfg,
+                    control,
+                    event_tx,
+                    barge_tx,
+                    last_metrics,
+                    segment_rx,
+                    pending,
+                )
+            }) {
             Ok(worker) => worker,
             Err(err) => {
                 let _ = ready.send(Err(format!("не удалось запустить STT worker: {err}")));
@@ -497,7 +541,8 @@ fn stt_worker_loop(
     control: Arc<Mutex<Control>>,
     event_tx: mpsc::Sender<WakeEvent>,
     barge_tx: mpsc::Sender<WakeEvent>,
-    rx: Receiver<(u64, Vec<f32>)>,
+    last_metrics: Arc<Mutex<Option<WakeMetrics>>>,
+    rx: Receiver<(u64, ClosedSegment)>,
     pending: Arc<AtomicUsize>,
 ) {
     let mut sequence = 0u64;
@@ -519,9 +564,12 @@ fn stt_worker_loop(
             epoch,
             mode,
             sequence,
-            samples: segment,
+            samples: segment.samples,
+            vad_speech_ms: segment.vad_speech_ms,
+            vad_tail_ms: segment.vad_tail_ms,
         };
-        if let Err(err) = process_segment(&cfg, &control, &event_tx, &barge_tx, job) {
+        if let Err(err) = process_segment(&cfg, &control, &event_tx, &barge_tx, &last_metrics, job)
+        {
             eprintln!("wake: сегмент пропущен: {err}");
         }
         pending.fetch_sub(1, Ordering::SeqCst);
@@ -537,7 +585,10 @@ fn timeout(
     let _ = barge_tx.send(WakeEvent::Timeout);
     if let Ok(mut control) = control.lock() {
         if control.debug {
-            eprintln!("[wake] command window timeout");
+            eprintln!(
+                "[{}] [wake] command window timeout",
+                config::log_timestamp()
+            );
         }
         control.enabled = false;
         control.mode = Mode::Idle;
@@ -555,7 +606,10 @@ fn extend_command_control(control: &Arc<Mutex<Control>>) {
         control.mode = Mode::Command;
         control.command_deadline = Some(Instant::now() + timeout);
         if control.debug {
-            eprintln!("[wake] command window extended after filler");
+            eprintln!(
+                "[{}] [wake] command window extended after filler",
+                config::log_timestamp()
+            );
         }
     }
 }
@@ -580,7 +634,7 @@ fn arm_command_control(control: &Arc<Mutex<Control>>) {
         control.command_deadline = Some(Instant::now() + timeout);
         control.epoch += 1;
         if control.debug {
-            eprintln!("[wake] command window armed");
+            eprintln!("[{}] [wake] command window armed", config::log_timestamp());
         }
     }
 }
@@ -590,11 +644,26 @@ fn emit(event_tx: &mpsc::Sender<WakeEvent>, barge_tx: &mpsc::Sender<WakeEvent>, 
     let _ = barge_tx.send(event);
 }
 
+fn emit_command(
+    event_tx: &mpsc::Sender<WakeEvent>,
+    barge_tx: &mpsc::Sender<WakeEvent>,
+    last_metrics: &Arc<Mutex<Option<WakeMetrics>>>,
+    text: String,
+    metrics: WakeMetrics,
+) {
+    if let Ok(mut slot) = last_metrics.lock() {
+        *slot = Some(metrics);
+    }
+    emit(event_tx, barge_tx, WakeEvent::Command(text));
+}
+
 struct SegmentJob {
     epoch: u64,
     mode: Mode,
     sequence: u64,
     samples: Vec<f32>,
+    vad_speech_ms: u64,
+    vad_tail_ms: u64,
 }
 
 fn process_segment(
@@ -602,6 +671,7 @@ fn process_segment(
     control: &Arc<Mutex<Control>>,
     event_tx: &mpsc::Sender<WakeEvent>,
     barge_tx: &mpsc::Sender<WakeEvent>,
+    last_metrics: &Arc<Mutex<Option<WakeMetrics>>>,
     job: SegmentJob,
 ) -> Result<()> {
     let SegmentJob {
@@ -609,7 +679,10 @@ fn process_segment(
         mode,
         sequence,
         samples: segment,
+        vad_speech_ms,
+        vad_tail_ms,
     } = job;
+    let debug = cfg.debug || cfg.wake_debug;
     let min_samples = (TARGET_RATE as usize * MIN_SPEECH_MS as usize) / 1000;
     if segment.len() < min_samples {
         return Ok(());
@@ -632,8 +705,11 @@ fn process_segment(
         / segment.len().max(1) as f32)
         .sqrt();
     if rms < cfg.wake_min_rms * 0.6 {
-        if cfg.wake_debug {
-            eprintln!("[wake] шумовой сегмент отброшен: rms {rms:.4}");
+        if debug {
+            eprintln!(
+                "[{}] [wake] шумовой сегмент отброшен: rms {rms:.4}",
+                config::log_timestamp()
+            );
         }
         return Ok(());
     }
@@ -645,11 +721,26 @@ fn process_segment(
 
     // Transcribe the complete utterance once, after the pause. There is no
     // streaming/partial recognition: STT only sees the closed VAD segment.
-    let heard = match stt::transcribe(cfg, &path) {
-        Ok(text) => clean_transcript(&text),
+    let (heard, stt_engine, stt_ms, aliases_ms) = match stt::transcribe_timed(cfg, &path) {
+        Ok(outcome) => {
+            let clean_started = Instant::now();
+            let cleaned = clean_transcript(&outcome.text);
+            let clean_ms = clean_started.elapsed().as_millis() as u64;
+            (
+                cleaned,
+                outcome.engine.to_string(),
+                outcome.stt_ms,
+                outcome.aliases_ms + clean_ms,
+            )
+        }
         Err(err) => {
             eprintln!("wake: распознавание: {err}");
-            String::new()
+            let fallback_engine = if cfg.stt_engine.starts_with("gigaam") {
+                "gigaam"
+            } else {
+                "qwen"
+            };
+            (String::new(), fallback_engine.to_string(), 0, 0)
         }
     };
 
@@ -664,10 +755,16 @@ fn process_segment(
         return Ok(());
     }
 
-    if cfg.wake_debug {
+    if debug {
         eprintln!(
-            "[wake] {:.2} с, heard: {}",
+            "[{}] [wake] {:.2} с (speech={}ms, tail={}ms, stt={}={}ms, aliases={}ms), heard: {}",
+            config::log_timestamp(),
             segment.len() as f32 / TARGET_RATE as f32,
+            vad_speech_ms,
+            vad_tail_ms,
+            stt_engine,
+            stt_ms,
+            aliases_ms,
             if heard.is_empty() {
                 "(пусто)"
             } else {
@@ -676,10 +773,21 @@ fn process_segment(
         );
     }
 
+    let metrics = WakeMetrics {
+        vad_speech_ms,
+        vad_tail_ms,
+        stt_engine,
+        stt_ms,
+        aliases_ms,
+    };
+
     match mode {
         Mode::Command => {
-            if cfg.wake_debug {
-                eprintln!("[wake] final command: {heard}");
+            if debug {
+                eprintln!(
+                    "[{}] [wake] final command: {heard}",
+                    config::log_timestamp()
+                );
             }
             // The user may repeat the wake word during a follow-up window.
             let text = match match_wake(&heard, &cfg.wake_words) {
@@ -694,8 +802,11 @@ fn process_segment(
             };
             if !text.trim().is_empty() && is_filler_command(&text) {
                 let _ = std::fs::remove_file(&path);
-                if cfg.wake_debug {
-                    eprintln!("[wake] filler ignored: {text:?}");
+                if debug {
+                    eprintln!(
+                        "[{}] [wake] filler ignored: {text:?}",
+                        config::log_timestamp()
+                    );
                 }
                 extend_command_control(control);
                 return Ok(());
@@ -705,10 +816,12 @@ fn process_segment(
                 timeout(control, event_tx, barge_tx);
             } else {
                 pause_control(control);
-                emit(
+                emit_command(
                     event_tx,
                     barge_tx,
-                    WakeEvent::Command(text.trim().to_string()),
+                    last_metrics,
+                    text.trim().to_string(),
+                    metrics,
                 );
             }
         }
@@ -725,23 +838,44 @@ fn process_segment(
             if let Some(remainder) = matched {
                 let _ = std::fs::remove_file(&path);
                 if remainder.trim().is_empty() {
+                    if debug {
+                        eprintln!(
+                            "[{}] [wake] wake word matched (barge={barge})",
+                            config::log_timestamp()
+                        );
+                    }
                     arm_command_control(control);
                     emit(event_tx, barge_tx, WakeEvent::Wake);
                 } else {
+                    let cmd = remainder.trim().to_string();
+                    if debug {
+                        eprintln!(
+                            "[{}] [wake] wake+command matched (barge={barge}): {cmd}",
+                            config::log_timestamp()
+                        );
+                    }
                     pause_control(control);
-                    emit(
-                        event_tx,
-                        barge_tx,
-                        WakeEvent::Command(remainder.trim().to_string()),
-                    );
+                    emit_command(event_tx, barge_tx, last_metrics, cmd, metrics);
                 }
             } else if barge
                 && heard.split_whitespace().count() <= 4
                 && (is_stop_phrase(&heard) || has_stop_word(&heard))
             {
+                if debug {
+                    eprintln!(
+                        "[{}] [wake] barge stop phrase matched: {heard}",
+                        config::log_timestamp()
+                    );
+                }
                 pause_control(control);
                 let _ = std::fs::remove_file(&path);
-                emit(event_tx, barge_tx, WakeEvent::Command("стоп".to_string()));
+                emit_command(
+                    event_tx,
+                    barge_tx,
+                    last_metrics,
+                    "стоп".to_string(),
+                    metrics,
+                );
             } else {
                 let _ = std::fs::remove_file(&path);
             }
@@ -877,6 +1011,12 @@ enum SegmentState {
     },
 }
 
+struct ClosedSegment {
+    samples: Vec<f32>,
+    vad_speech_ms: u64,
+    vad_tail_ms: u64,
+}
+
 struct Segmenter {
     vad: Vad,
     pre_roll: VecDeque<Vec<f32>>,
@@ -902,11 +1042,11 @@ impl Segmenter {
             silence_frames_needed: cfg.wake_silence_ms.div_ceil(FRAME_MS).max(1) as usize,
             min_speech_frames: (MIN_SPEECH_MS / FRAME_MS).max(1) as usize,
             max_frames: (MAX_SEGMENT_MS / FRAME_MS).max(1) as usize,
-            debug: cfg.wake_debug,
+            debug: cfg.debug || cfg.wake_debug,
         }
     }
 
-    fn feed(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+    fn feed(&mut self, frame: &[f32]) -> Option<ClosedSegment> {
         let pcm = frame
             .iter()
             .map(|&sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
@@ -933,7 +1073,8 @@ impl Segmenter {
                         }
                         if self.debug {
                             eprintln!(
-                                "[wake-vad] speech start: rms {:.4}, pre-roll {:.2} с",
+                                "[{}] [wake-vad] speech start: rms {:.4}, pre-roll {:.2} с",
+                                config::log_timestamp(),
                                 rms,
                                 samples.len() as f32 / TARGET_RATE as f32
                             );
@@ -974,7 +1115,8 @@ impl Segmenter {
                 if (enough_silence || too_long) && !enough_speech {
                     if self.debug {
                         eprintln!(
-                            "[wake-vad] blip discarded: speech {:.2} с, total {:.2} с",
+                            "[{}] [wake-vad] blip discarded: speech {:.2} с, total {:.2} с",
+                            config::log_timestamp(),
                             *speech_frames as f32 * FRAME_MS as f32 / 1000.0,
                             samples.len() as f32 / TARGET_RATE as f32
                         );
@@ -987,9 +1129,12 @@ impl Segmenter {
                 }
 
                 if (enough_silence && enough_speech) || too_long {
+                    let vad_speech_ms = (*speech_frames as u64) * FRAME_MS;
+                    let vad_tail_ms = (*silence_frames as u64) * FRAME_MS;
                     if self.debug {
                         eprintln!(
-                            "[wake-vad] segment end: speech {:.2} с, silence {:.2} с, total {:.2} с",
+                            "[{}] [wake-vad] segment end: speech {:.2} с ({vad_speech_ms}ms), silence {:.2} с ({vad_tail_ms}ms), total {:.2} с",
+                            config::log_timestamp(),
                             *speech_frames as f32 * FRAME_MS as f32 / 1000.0,
                             *silence_frames as f32 * FRAME_MS as f32 / 1000.0,
                             samples.len() as f32 / TARGET_RATE as f32
@@ -1002,7 +1147,11 @@ impl Segmenter {
                     self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
-                    Some(finished)
+                    Some(ClosedSegment {
+                        samples: finished,
+                        vad_speech_ms,
+                        vad_tail_ms,
+                    })
                 } else {
                     None
                 }
@@ -1358,14 +1507,16 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
         };
         sequence += 1;
         println!(
-            "\n[{sequence}] сегмент {:.2} с",
-            segment.len() as f32 / TARGET_RATE as f32
+            "\n[{sequence}] сегмент {:.2} с (speech={}ms, tail={}ms)",
+            segment.samples.len() as f32 / TARGET_RATE as f32,
+            segment.vad_speech_ms,
+            segment.vad_tail_ms
         );
 
         let wav = cfg
             .temp_dir
             .join(format!("wake_test_{}_{sequence}.wav", std::process::id()));
-        audio::write_wav(&wav, &segment)?;
+        audio::write_wav(&wav, &segment.samples)?;
         let heard = match stt::transcribe(cfg, &wav) {
             Ok(text) => clean_transcript(&text),
             Err(err) => {
@@ -1443,6 +1594,7 @@ mod tests {
         let handle = WakeHandle {
             rx: event_rx,
             barge_rx: Arc::new(Mutex::new(barge_rx)),
+            last_metrics: Arc::new(Mutex::new(None)),
             control: Arc::new(Mutex::new(Control::new(Duration::from_secs(8), false))),
             alive: Arc::new(AtomicBool::new(true)),
             thread: None,
@@ -1637,6 +1789,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = super::BargeHandle {
             rx: Arc::new(Mutex::new(rx)),
+            last_metrics: Arc::new(Mutex::new(None)),
         };
         tx.send(super::WakeEvent::Wake).unwrap();
         assert!(matches!(

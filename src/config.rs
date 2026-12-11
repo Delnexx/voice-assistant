@@ -36,6 +36,7 @@ pub struct Config {
     pub barge_in: bool,
     pub wake_words: Vec<String>,
     pub wake_beep: bool,
+    pub debug: bool,
     pub wake_debug: bool,
     pub wake_silence_ms: u64,
     pub wake_timeout_secs: u64,
@@ -106,6 +107,11 @@ impl Config {
             wake_words
         };
 
+        let jarvis_debug_env = std::env::var("JARVIS_DEBUG").ok();
+        let wake_debug_env = std::env::var("WAKE_DEBUG").ok();
+        let (debug, wake_debug) =
+            parse_debug_flags(jarvis_debug_env.as_deref(), wake_debug_env.as_deref());
+
         let temp_dir = std::env::temp_dir().join("jarvis-rs");
         std::fs::create_dir_all(&temp_dir)?;
 
@@ -156,7 +162,8 @@ impl Config {
             barge_in: env_bool("BARGE_IN", true),
             wake_words,
             wake_beep: env_bool("WAKE_BEEP", false),
-            wake_debug: env_bool("WAKE_DEBUG", false),
+            debug,
+            wake_debug,
             wake_silence_ms: env_u64("WAKE_SILENCE_MS", 700).clamp(200, 2_000),
             wake_timeout_secs: env_u64("WAKE_TIMEOUT_SECS", 8).clamp(2, 60),
             wake_min_rms: env_f32("WAKE_MIN_RMS", 0.01).clamp(0.0005, 0.05),
@@ -291,6 +298,7 @@ impl Config {
             format!("WAKE_MIN_RMS={}", self.wake_min_rms),
             format!("WAKE_SILENCE_MS={}", self.wake_silence_ms),
             format!("WAKE_TIMEOUT_SECS={}", self.wake_timeout_secs),
+            format!("JARVIS_DEBUG={}", self.debug),
             format!("WAKE_DEBUG={}", self.wake_debug),
             format!("ADB_BIN={}", self.adb_bin),
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
@@ -421,16 +429,43 @@ fn env_path(key: &str, default: &str) -> PathBuf {
     resolve_runtime_path(value)
 }
 
+fn bool_from(raw: Option<&str>, default: bool) -> bool {
+    raw.map(|value| {
+        matches!(
+            value.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "да"
+        )
+    })
+    .unwrap_or(default)
+}
+
+/// `JARVIS_DEBUG` is the primary debug flag. When `JARVIS_DEBUG` is unset,
+/// `WAKE_DEBUG=1` remains a backwards-compatible alias that enables wake debug logs.
+fn parse_debug_flags(jarvis_debug: Option<&str>, wake_debug: Option<&str>) -> (bool, bool) {
+    let debug = bool_from(jarvis_debug, false);
+    let wake_debug = match jarvis_debug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(_) => debug,
+        None => bool_from(wake_debug, false),
+    };
+    (debug, wake_debug)
+}
+
 fn env_bool(key: &str, default: bool) -> bool {
-    std::env::var(key)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "да"
-            )
-        })
-        .unwrap_or(default)
+    bool_from(std::env::var(key).ok().as_deref(), default)
+}
+
+/// Current local time formatted as `HH:MM:SS.mmm` so runtime diagnostics and
+/// `[perf]` lines are aligned in time.
+pub fn log_timestamp() -> String {
+    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
+}
+
+/// True when `JARVIS_DEBUG=1` is active in the published configuration.
+pub fn debug_enabled() -> bool {
+    ACTIVE
+        .get()
+        .map(|cfg| cfg.debug)
+        .unwrap_or_else(|| env_bool("JARVIS_DEBUG", false))
 }
 
 fn env_f32(key: &str, default: f32) -> f32 {
@@ -687,5 +722,30 @@ mod tests {
         let line = secret_line("VISION_API_KEY", Some("vision-secret"));
         assert_eq!(line, "VISION_API_KEY=<set>");
         assert!(!line.contains("vision-secret"));
+    }
+
+    #[test]
+    fn jarvis_debug_parses_and_supports_wake_debug_alias() {
+        assert_eq!(parse_debug_flags(None, None), (false, false));
+        assert_eq!(parse_debug_flags(Some("0"), None), (false, false));
+        assert_eq!(parse_debug_flags(Some("false"), Some("1")), (false, false));
+        assert_eq!(parse_debug_flags(Some("1"), None), (true, true));
+        assert_eq!(parse_debug_flags(Some("true"), Some("0")), (true, true));
+        assert_eq!(parse_debug_flags(Some("yes"), None), (true, true));
+        assert_eq!(parse_debug_flags(Some("on"), None), (true, true));
+        assert_eq!(parse_debug_flags(Some("да"), None), (true, true));
+        // Backwards-compatible alias when JARVIS_DEBUG is unset.
+        assert_eq!(parse_debug_flags(None, Some("1")), (false, true));
+        assert_eq!(parse_debug_flags(Some("   "), Some("true")), (false, true));
+    }
+
+    #[test]
+    fn log_timestamp_has_millisecond_precision() {
+        let stamp = log_timestamp();
+        assert_eq!(stamp.len(), 12, "expected HH:MM:SS.mmm, got {stamp}");
+        let bytes = stamp.as_bytes();
+        assert_eq!(bytes[2], b':');
+        assert_eq!(bytes[5], b':');
+        assert_eq!(bytes[8], b'.');
     }
 }

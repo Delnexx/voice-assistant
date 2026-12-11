@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -11,10 +12,18 @@ use regex::Regex;
 use sherpa_onnx::{OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig, Wave};
 
 use crate::aliases;
-use crate::config::Config;
+use crate::config::{self, Config};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SttOutcome {
+    pub text: String,
+    pub engine: &'static str,
+    pub stt_ms: u64,
+    pub aliases_ms: u64,
+}
 
 fn is_gigaam(cfg: &Config) -> bool {
     matches!(
@@ -26,17 +35,43 @@ fn is_gigaam(cfg: &Config) -> bool {
 /// Transcribe a WAV file. GigaAM-v4 (ru/en) is the primary engine; Qwen3-ASR
 /// is an optional fallback if the GigaAM binary/model is unavailable or fails.
 pub fn transcribe(cfg: &Config, wav: &Path) -> Result<String> {
-    if is_gigaam(cfg) {
-        match transcribe_gigaam(cfg, wav) {
-            Ok(text) => return Ok(text),
+    transcribe_timed(cfg, wav).map(|outcome| outcome.text)
+}
+
+/// Transcribe a WAV file and return engine/timing metrics alongside the text.
+pub fn transcribe_timed(cfg: &Config, wav: &Path) -> Result<SttOutcome> {
+    let engine_started = Instant::now();
+    let (raw, engine) = if is_gigaam(cfg) {
+        match transcribe_gigaam_raw(cfg, wav) {
+            Ok(raw) => (raw, "gigaam"),
             Err(err) if cfg.stt_fallback_qwen => {
                 eprintln!("stt: GigaAM: {err}; fallback Qwen3-ASR");
-                return transcribe_qwen(cfg, wav);
+                (transcribe_qwen_raw(cfg, wav)?, "qwen")
             }
             Err(err) => return Err(err),
         }
+    } else {
+        (transcribe_qwen_raw(cfg, wav)?, "qwen")
+    };
+    let stt_ms = engine_started.elapsed().as_millis() as u64;
+
+    let aliases_started = Instant::now();
+    let text = fix_asr(&filter_hallucinations(&raw));
+    let aliases_ms = aliases_started.elapsed().as_millis() as u64;
+
+    if cfg.debug {
+        eprintln!(
+            "[{}] [stt] engine={engine} stt_ms={stt_ms}ms aliases_ms={aliases_ms}ms text={text:?}",
+            config::log_timestamp()
+        );
     }
-    transcribe_qwen(cfg, wav)
+
+    Ok(SttOutcome {
+        text,
+        engine,
+        stt_ms,
+        aliases_ms,
+    })
 }
 
 /// GigaAM needs no model load in this process: the GGUF is memory-mapped by
@@ -75,7 +110,7 @@ pub fn warmup(cfg: &Config) {
     }
 }
 
-fn transcribe_gigaam(cfg: &Config, wav: &Path) -> Result<String> {
+fn transcribe_gigaam_raw(cfg: &Config, wav: &Path) -> Result<String> {
     if !cfg.gigaam_bin.exists() {
         bail!("audiocpp_cli не найден: {}", cfg.gigaam_bin.display());
     }
@@ -135,7 +170,7 @@ fn transcribe_gigaam(cfg: &Config, wav: &Path) -> Result<String> {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(fix_asr(&filter_hallucinations(&cleaned)))
+    Ok(cleaned)
 }
 
 #[cfg(feature = "qwen-fallback")]
@@ -200,7 +235,7 @@ impl QwenEngine {
 }
 
 #[cfg(feature = "qwen-fallback")]
-fn transcribe_qwen(cfg: &Config, wav: &Path) -> Result<String> {
+fn transcribe_qwen_raw(cfg: &Config, wav: &Path) -> Result<String> {
     let wave_path = wav.to_string_lossy();
     let wave = Wave::read(wave_path.as_ref()).with_context(|| format!("WAV {}", wav.display()))?;
     let engine = qwen_engine(cfg)?;
@@ -216,14 +251,13 @@ fn transcribe_qwen(cfg: &Config, wav: &Path) -> Result<String> {
     let result = stream
         .get_result()
         .context("Qwen3-ASR не вернул результат")?;
-    let text = filter_hallucinations(&clean_qwen_text(&result.text));
-    Ok(fix_asr(&text))
+    Ok(clean_qwen_text(&result.text))
 }
 
 /// Without the `qwen-fallback` feature the binary has no sherpa-onnx at all.
 /// Keep the call site intact and return an actionable error instead.
 #[cfg(not(feature = "qwen-fallback"))]
-fn transcribe_qwen(_cfg: &Config, _wav: &Path) -> Result<String> {
+fn transcribe_qwen_raw(_cfg: &Config, _wav: &Path) -> Result<String> {
     bail!(
         "Qwen3-ASR fallback отключён при сборке. Пересобери с feature `qwen-fallback` \
          (по умолчанию включена) или используй GigaAM."

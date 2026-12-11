@@ -29,6 +29,7 @@ pub struct ScreenCapture {
     pub width: u32,
     pub height: u32,
     pub window_title: String,
+    pub capture_ms: u64,
 }
 
 /// Capture, downscale and JPEG-encode on a blocking thread.
@@ -39,6 +40,7 @@ pub async fn capture(target: CaptureTarget) -> Result<ScreenCapture> {
 }
 
 fn capture_blocking(target: CaptureTarget) -> Result<ScreenCapture> {
+    let started = std::time::Instant::now();
     let (image, window_title) = match target {
         CaptureTarget::ActiveWindow => capture_active_window().or_else(|err| {
             eprintln!("vision: active window capture failed ({err}); using primary screen");
@@ -50,11 +52,13 @@ fn capture_blocking(target: CaptureTarget) -> Result<ScreenCapture> {
     let (width, height) = image.dimensions();
     let jpeg = encode_jpeg(&image, JPEG_QUALITY)?;
     let base64_jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let capture_ms = started.elapsed().as_millis() as u64;
     Ok(ScreenCapture {
         base64_jpeg,
         width,
         height,
         window_title,
+        capture_ms,
     })
 }
 

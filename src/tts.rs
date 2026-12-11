@@ -16,10 +16,24 @@ use rodio::Player;
 use rodio::source::{SineWave, Source};
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::config::{self, Config};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TtsUtteranceMetric {
+    pub engine: String,
+    pub synth_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TtsTurnStats {
+    pub engine: Option<String>,
+    pub synth_first_ms: Option<u64>,
+    pub utterances: Vec<TtsUtteranceMetric>,
+    pub first_audio_at: Option<Instant>,
+}
 
 /// Bounded capture of a worker's stderr. A reader thread drains the pipe so the
 /// child never blocks on a full stderr buffer, and failures can quote the last
@@ -120,6 +134,7 @@ pub struct Tts {
     stop_handle: Option<TtsHandle>,
     generation: Arc<AtomicU64>,
     first_audio: Arc<Mutex<Option<Instant>>>,
+    turn_stats: Arc<Mutex<TtsTurnStats>>,
 }
 
 impl Tts {
@@ -132,19 +147,33 @@ impl Tts {
         let flag = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
         let first_audio: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let turn_stats: Arc<Mutex<TtsTurnStats>> = Arc::new(Mutex::new(TtsTurnStats::default()));
+        let debug = cfg.debug;
 
         let play_handle = {
             let current = current.clone();
             let flag = flag.clone();
             let generation = generation.clone();
             let first_audio = first_audio.clone();
-            thread::spawn(move || playback_loop(play_rx, current, flag, generation, first_audio))
+            let turn_stats = turn_stats.clone();
+            thread::spawn(move || {
+                playback_loop(
+                    play_rx,
+                    current,
+                    flag,
+                    generation,
+                    first_audio,
+                    turn_stats,
+                    debug,
+                )
+            })
         };
 
         let synth_handle = {
             let flag = flag.clone();
             let generation = generation.clone();
-            thread::spawn(move || synth_loop(cfg, rx, play_tx, flag, generation))
+            let turn_stats = turn_stats.clone();
+            thread::spawn(move || synth_loop(cfg, rx, play_tx, flag, generation, turn_stats))
         };
 
         Tts {
@@ -159,6 +188,7 @@ impl Tts {
             }),
             generation,
             first_audio,
+            turn_stats,
         }
     }
 
@@ -225,6 +255,27 @@ impl Tts {
             .and_then(|mut slot| slot.take())
     }
 
+    /// Clear per-turn synthesis metrics before a new turn starts.
+    pub fn reset_turn_stats(&self) {
+        if let Ok(mut stats) = self.turn_stats.lock() {
+            *stats = TtsTurnStats::default();
+        }
+        let _ = self.take_first_audio();
+    }
+
+    /// Take per-turn synthesis/playback metrics, including the real first
+    /// playback timestamp recorded by the playback thread.
+    pub fn take_turn_stats(&self) -> TtsTurnStats {
+        let first_audio_at = self.take_first_audio();
+        let mut stats = self
+            .turn_stats
+            .lock()
+            .map(|mut stats| std::mem::take(&mut *stats))
+            .unwrap_or_default();
+        stats.first_audio_at = first_audio_at;
+        stats
+    }
+
     /// Block until every queued sentence has been played (or stopped).
     pub fn wait_idle(&self) {
         let (tx, rx) = mpsc::channel();
@@ -259,6 +310,7 @@ fn synth_loop(
     play_tx: SyncSender<Play>,
     flag: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    turn_stats: Arc<Mutex<TtsTurnStats>>,
 ) {
     let mut engine = cfg.tts_engine.clone();
     let mut silero: Option<SileroWorker> = None;
@@ -274,6 +326,7 @@ fn synth_loop(
                 flag.store(false, Ordering::SeqCst);
             }
             Cmd::Warmup => {
+                let warmup_started = Instant::now();
                 if engine == "supertonic" {
                     ensure_supertonic(&cfg, &mut supertonic, &mut engine);
                 }
@@ -292,12 +345,19 @@ fn synth_loop(
                         "Проверка голоса.",
                         index,
                     ) {
-                        Ok(path) => {
-                            let _ = std::fs::remove_file(path);
+                        Ok(output) => {
+                            let _ = std::fs::remove_file(output.path);
                         }
                         Err(err) => eprintln!("tts warmup: {err}"),
                     }
                     index += 1;
+                }
+                if cfg.debug {
+                    eprintln!(
+                        "[{}] [tts] warmup engine={engine} tts_warmup_ms={}ms",
+                        config::log_timestamp(),
+                        warmup_started.elapsed().as_millis()
+                    );
                 }
             }
             Cmd::Beep {
@@ -335,12 +395,36 @@ fn synth_loop(
                 if text.is_empty() {
                     continue;
                 }
+                let synth_started = Instant::now();
                 match synthesize(&cfg, &engine, &mut silero, &mut supertonic, &text, index) {
-                    Ok(path) => {
+                    Ok(output) => {
+                        let synth_ms = synth_started.elapsed().as_millis() as u64;
+                        if let Ok(mut stats) = turn_stats.lock() {
+                            if stats.engine.is_none() {
+                                stats.engine = Some(output.engine.clone());
+                            }
+                            if stats.synth_first_ms.is_none() {
+                                stats.synth_first_ms = Some(synth_ms);
+                            }
+                            stats.utterances.push(TtsUtteranceMetric {
+                                engine: output.engine.clone(),
+                                synth_ms,
+                            });
+                        }
+                        if cfg.debug {
+                            eprintln!(
+                                "[{}] [tts] synth #{} engine={} synth_ms={}ms chars={}",
+                                config::log_timestamp(),
+                                index + 1,
+                                output.engine,
+                                synth_ms,
+                                text.chars().count()
+                            );
+                        }
                         if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
-                            let _ = std::fs::remove_file(&path);
+                            let _ = std::fs::remove_file(&output.path);
                         } else if let Err(err) = play_tx.send(Play::File {
-                            path,
+                            path: output.path,
                             generation: utterance,
                         }) {
                             // Drop the file if playback has already stopped.
@@ -363,6 +447,8 @@ fn playback_loop(
     flag: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     first_audio: Arc<Mutex<Option<Instant>>>,
+    turn_stats: Arc<Mutex<TtsTurnStats>>,
+    debug: bool,
 ) {
     let mut sink = match rodio::DeviceSinkBuilder::open_default_sink() {
         Ok(sink) => sink,
@@ -392,10 +478,23 @@ fn playback_loop(
                 if let Ok(file) = File::open(&path) {
                     if let Ok(player) = rodio::play(sink.mixer(), BufReader::new(file)) {
                         let player = Arc::new(player);
+                        let started_at = Instant::now();
                         if let Ok(mut slot) = first_audio.lock()
                             && slot.is_none()
                         {
-                            *slot = Some(Instant::now());
+                            *slot = Some(started_at);
+                        }
+                        if let Ok(mut stats) = turn_stats.lock()
+                            && stats.first_audio_at.is_none()
+                        {
+                            stats.first_audio_at = Some(started_at);
+                        }
+                        if debug {
+                            eprintln!(
+                                "[{}] [tts] play start: {}",
+                                config::log_timestamp(),
+                                path.display()
+                            );
                         }
                         if let Ok(mut slot) = current.lock() {
                             *slot = Some(player.clone());
@@ -564,6 +663,12 @@ fn is_pure_latin(text: &str) -> bool {
     has_latin
 }
 
+#[derive(Debug, Clone)]
+struct SynthOutput {
+    path: PathBuf,
+    engine: String,
+}
+
 fn synthesize(
     cfg: &Config,
     engine: &str,
@@ -571,7 +676,7 @@ fn synthesize(
     supertonic: &mut Option<SupertonicWorker>,
     text: &str,
     index: usize,
-) -> Result<PathBuf> {
+) -> Result<SynthOutput> {
     let path = cfg
         .temp_dir
         .join(format!("tts_{}_{index}.wav", std::process::id()));
@@ -581,7 +686,12 @@ fn synthesize(
         ensure_supertonic(cfg, supertonic, &mut active);
         let failed = if let Some(worker) = supertonic.as_mut() {
             match worker.synth(cfg, text, &path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => {
+                    return Ok(SynthOutput {
+                        path,
+                        engine: "supertonic".to_string(),
+                    });
+                }
                 Err(err) => {
                     eprintln!("supertonic: {err}; fallback to Silero");
                     true
@@ -601,14 +711,22 @@ fn synthesize(
     // is transliterated to Cyrillic. Supertonic handles English natively.
     if active != "supertonic" && is_pure_latin(text) && cfg.piper_voice_en.exists() {
         synthesize_piper(cfg, &cfg.piper_voice_en, text, &path, "1.0", "0.15")?;
-        return Ok(path);
+        return Ok(SynthOutput {
+            path,
+            engine: "piper".to_string(),
+        });
     }
 
     if active == "silero" {
         ensure_silero(cfg, silero, &mut active);
         if let Some(worker) = silero.as_mut() {
             match worker.synth(text, &path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => {
+                    return Ok(SynthOutput {
+                        path,
+                        engine: "silero".to_string(),
+                    });
+                }
                 Err(err) => eprintln!("silero: {err}; fallback to Piper"),
             }
         }
@@ -622,7 +740,10 @@ fn synthesize(
         &cfg.piper_length,
         &cfg.piper_silence,
     )?;
-    Ok(path)
+    Ok(SynthOutput {
+        path,
+        engine: "piper".to_string(),
+    })
 }
 
 fn synthesize_piper(
@@ -970,7 +1091,7 @@ mod tests {
         let cfg = Config::from_env().unwrap();
         let mut silero = None;
         let mut supertonic = None;
-        let path = super::synthesize(
+        let output = super::synthesize(
             &cfg,
             "supertonic",
             &mut silero,
@@ -979,7 +1100,8 @@ mod tests {
             999,
         )
         .unwrap();
-        assert!(std::fs::metadata(&path).unwrap().len() > 10_000);
-        let _ = std::fs::remove_file(path);
+        assert_eq!(output.engine, "supertonic");
+        assert!(std::fs::metadata(&output.path).unwrap().len() > 10_000);
+        let _ = std::fs::remove_file(output.path);
     }
 }

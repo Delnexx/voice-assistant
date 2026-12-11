@@ -96,6 +96,12 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
 - **Spoken budget** — voice output is capped by `TTS_MAX_SENTENCES` and
   `TTS_MAX_CHARS`; explicit detail requests raise the budget to at least 8
   sentences / 1,200 characters. The console always receives the full text.
+- **Latency profile** — every turn emits a one-line `[HH:MM:SS.mmm] [perf]`
+  breakdown: VAD speech/tail, STT engine and transcription time, alias cleanup,
+  duck/prompt setup, per-round LLM TTFT and first-sentence latency, per-tool
+  durations (including `see_screen` capture vs vision HTTP), TTS synthesis and
+  playback lag, `voice_e2e_ms`, and total turn time. `JARVIS_DEBUG=1` adds
+  verbose timestamped VAD/STT/LLM/tool/TTS/MCP diagnostics.
 
 ### LLM, tools, and vision
 
@@ -474,7 +480,8 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `WAKE_SILENCE_MS` | `700` | Silence that closes a segment, clamped to 200–2000 ms. |
 | `WAKE_TIMEOUT_SECS` | `8` | Command/follow-up window, clamped to 2–60 s. |
 | `WAKE_MIN_RMS` | `0.01` | Speech gate, clamped to 0.0005–0.05. |
-| `WAKE_DEBUG` | `0` | Listener state diagnostics. |
+| `JARVIS_DEBUG` | `0` | Verbose timestamped pipeline diagnostics (VAD, STT, LLM rounds, tools, TTS, MCP) and wake debug logs. |
+| `WAKE_DEBUG` | `0` | Backwards-compatible wake-only alias used when `JARVIS_DEBUG` is unset. |
 
 ### TTS
 
@@ -608,7 +615,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 73 tests). Four
+`cargo test --release` runs the unit suite (currently 82 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
