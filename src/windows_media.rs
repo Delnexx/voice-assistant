@@ -421,4 +421,13 @@ mod tests {
         assert_eq!(select_session(&apps, &[false, true], None, false), Some(1));
         assert_eq!(select_session(&[], &[], None, true), None);
     }
+
+    /// Manual check against the real audio stack; skipped in CI.
+    #[test]
+    #[ignore = "manual: exercises WASAPI ducking against live audio sessions"]
+    fn manual_duck_guard_smoke() {
+        let guard = super::AudioDuckGuard::acquire(0.25);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(guard);
+    }
 }
