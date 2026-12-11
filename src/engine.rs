@@ -252,6 +252,7 @@ struct ActiveTurn {
     duck_ms: u64,
     prompt_memory_ms: u64,
     _duck: Option<windows_media::AudioDuckGuard>,
+    barge_signals: Option<mpsc::UnboundedSender<TurnSignal>>,
     barge_done: Option<Arc<AtomicBool>>,
     barge_thread: Option<std::thread::JoinHandle<()>>,
     outcome: Option<TurnTaskResult>,
@@ -602,7 +603,7 @@ impl JarvisEngine {
                     self.listen_after_turn = true;
                     CommandOutcome::Continue(None)
                 } else {
-                    self.arm_listen().await;
+                    self.arm_listen(false).await;
                     CommandOutcome::Continue(None)
                 }
             }
@@ -690,11 +691,9 @@ impl JarvisEngine {
 
         let interrupted = Arc::new(AtomicBool::new(false));
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
-        let (barge_done, barge_thread) = if speak {
-            self.start_barge(&signal_tx, &interrupted)
-        } else {
-            (None, None)
-        };
+        // Barge-in starts only when the first sentence actually reaches TTS
+        // (see handle_sentence), not while LLM/tool work is still running.
+        let barge_signals = speak.then(|| signal_tx.clone());
 
         let client = self.client.clone();
         let cfg = self.cfg.clone();
@@ -759,8 +758,9 @@ impl JarvisEngine {
                 duck_ms,
                 prompt_memory_ms,
                 _duck: duck,
-                barge_done,
-                barge_thread,
+                barge_signals,
+                barge_done: None,
+                barge_thread: None,
                 outcome: None,
             },
             join,
@@ -924,11 +924,17 @@ impl JarvisEngine {
         let first = !turn.spoke_any;
         if speak && allowed {
             self.tts.say_with_generation(&sentence, generation);
-            if let Some(turn) = active.as_mut() {
-                turn.spoke_any = true;
-            }
+            turn.spoke_any = true;
             if first {
                 self.set_state(AssistantState::Speaking);
+                if turn.barge_thread.is_none()
+                    && let Some(signals) = turn.barge_signals.clone()
+                {
+                    let interrupted = turn.interrupted.clone();
+                    let (done, thread) = self.start_barge(&signals, &interrupted);
+                    turn.barge_done = done;
+                    turn.barge_thread = thread;
+                }
             }
         }
     }
@@ -972,7 +978,7 @@ impl JarvisEngine {
 
         if !self.control.muted && (self.listen_after_turn || allow_followup) {
             self.listen_after_turn = false;
-            if self.arm_listen().await {
+            if self.arm_listen(allow_followup).await {
                 return NextWork::None;
             }
         }
@@ -1072,6 +1078,7 @@ impl JarvisEngine {
     }
 
     fn stop_barge(&self, turn: &mut ActiveTurn) {
+        turn.barge_signals = None;
         if let Some(done) = turn.barge_done.take() {
             done.store(true, Ordering::Relaxed);
         }
@@ -1173,7 +1180,7 @@ impl JarvisEngine {
         }
     }
 
-    async fn arm_listen(&mut self) -> bool {
+    async fn arm_listen(&mut self, echo_guard: bool) -> bool {
         if self.control.muted {
             return false;
         }
@@ -1181,7 +1188,7 @@ impl JarvisEngine {
             return false;
         }
         if let Some(wake) = &self.wake {
-            wake.arm_followup();
+            wake.arm_followup_with_guard(echo_guard);
             self.set_state(AssistantState::Listening);
             true
         } else {

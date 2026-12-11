@@ -37,6 +37,9 @@ const PREROLL_MS: u64 = 300;
 const START_SPEECH_FRAMES: usize = 3;
 const MIN_SPEECH_MS: u64 = 200;
 const MAX_SEGMENT_MS: u64 = 15_000;
+/// Ignore microphone input briefly after a spoken reply so the room's echo tail
+/// of the last TTS word does not become a ghost follow-up command.
+const ECHO_TAIL_MS: u64 = 180;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct WakeMetrics {
@@ -73,6 +76,7 @@ struct Control {
     command_timeout: Duration,
     debug: bool,
     barge: bool,
+    ignore_until: Option<Instant>,
 }
 
 impl Control {
@@ -86,6 +90,7 @@ impl Control {
             command_timeout,
             debug,
             barge: false,
+            ignore_until: None,
         }
     }
 }
@@ -208,6 +213,7 @@ impl WakeHandle {
             control.enabled = false;
             control.command_deadline = None;
             control.epoch += 1;
+            control.ignore_until = None;
             if control.debug {
                 eprintln!("[{}] [wake] paused", config::log_timestamp());
             }
@@ -227,6 +233,7 @@ impl WakeHandle {
             control.command_deadline = None;
             control.barge = false;
             control.epoch += 1;
+            control.ignore_until = None;
             if control.debug {
                 eprintln!("[{}] [wake] resumed idle", config::log_timestamp());
             }
@@ -244,6 +251,7 @@ impl WakeHandle {
             control.command_deadline = None;
             control.barge = true;
             control.epoch += 1;
+            control.ignore_until = None;
             if control.debug {
                 eprintln!("[{}] [wake] barge-in listening", config::log_timestamp());
             }
@@ -271,15 +279,28 @@ impl WakeHandle {
     /// Start a follow-up window without requiring the wake word. Used for
     /// ChatGPT-style continuous conversation after an answer.
     pub fn arm_followup(&self) {
+        self.arm_followup_with_guard(true);
+    }
+
+    /// Open a follow-up window. `echo_guard` briefly ignores microphone input
+    /// after natural TTS completion; barge-in wake windows skip it so the
+    /// first syllable of the user's command is not clipped.
+    pub fn arm_followup_with_guard(&self, echo_guard: bool) {
         self.update(|control| {
             let timeout = control.command_timeout;
             control.mode = Mode::Command;
             control.enabled = true;
-            control.command_deadline = Some(Instant::now() + timeout);
+            let now = Instant::now();
+            control.command_deadline = Some(now + timeout);
             control.barge = false;
+            control.ignore_until = echo_guard.then(|| now + Duration::from_millis(ECHO_TAIL_MS));
             control.epoch += 1;
             if control.debug {
-                eprintln!("[{}] [wake] follow-up window", config::log_timestamp());
+                eprintln!(
+                    "[{}] [wake] follow-up window (echo guard {}ms)",
+                    config::log_timestamp(),
+                    if echo_guard { ECHO_TAIL_MS } else { 0 }
+                );
             }
         });
         self.drain();
@@ -414,13 +435,14 @@ fn run_listener(
     let mut segmenter = Segmenter::new(&cfg);
     let mut frame_buf: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
     let mut last_audio = Instant::now();
+    let mut last_deadline_extend: Option<Instant> = None;
     let mut last_epoch = control
         .lock()
         .map(|control| control.epoch)
         .unwrap_or_default();
 
     loop {
-        let (stop, enabled, mode, mut deadline, epoch) = {
+        let (stop, enabled, mode, barge, mut deadline, ignore_until, epoch) = {
             let control = match control.lock() {
                 Ok(control) => control,
                 Err(_) => break,
@@ -429,7 +451,9 @@ fn run_listener(
                 control.stop,
                 control.enabled,
                 control.mode,
+                control.barge,
                 control.command_deadline,
+                control.ignore_until,
                 control.epoch,
             )
         };
@@ -443,6 +467,7 @@ fn run_listener(
             resampler.reset();
             segmenter.reset();
             frame_buf.clear();
+            last_deadline_extend = None;
             // Audio captured while paused/TTS is stale. Drop the whole queue,
             // not just the newest sample, or the next wake word gets mixed
             // with JARVIS's own voice.
@@ -461,6 +486,15 @@ fn run_listener(
             continue;
         }
 
+        // Discard the room's trailing TTS reverb right after a spoken reply.
+        if ignore_until.is_some_and(|until| Instant::now() < until) {
+            while audio_rx.try_recv().is_ok() {
+                last_audio = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
         match audio_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => {
                 last_audio = Instant::now();
@@ -469,8 +503,9 @@ fn run_listener(
                 frame_buf.extend_from_slice(&pcm);
 
                 while frame_buf.len() >= FRAME_SAMPLES {
-                    let frame = frame_buf.drain(..FRAME_SAMPLES).collect::<Vec<_>>();
-                    if let Some(segment) = segmenter.feed(&frame) {
+                    let segment = segmenter.feed(&frame_buf[..FRAME_SAMPLES], barge);
+                    frame_buf.drain(..FRAME_SAMPLES);
+                    if let Some(segment) = segment {
                         pending.fetch_add(1, Ordering::SeqCst);
                         match segment_tx.try_send((epoch, segment)) {
                             Ok(()) => {}
@@ -484,14 +519,20 @@ fn run_listener(
                                 break;
                             }
                         }
-                    } else if mode == Mode::Command && segmenter.is_speech() {
+                    } else if mode == Mode::Command
+                        && segmenter.is_speech()
+                        && last_deadline_extend
+                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(200))
+                    {
                         // The user is still talking. Keep the command window
-                        // open instead of timing out mid-phrase.
+                        // open instead of timing out mid-phrase, but do not
+                        // take the control lock on every 20 ms frame.
                         if let Ok(mut control) = control.lock() {
                             let extended = Instant::now() + control.command_timeout;
                             control.command_deadline = Some(extended);
                             deadline = Some(extended);
                         }
+                        last_deadline_extend = Some(Instant::now());
                     }
                 }
             }
@@ -567,6 +608,7 @@ fn stt_worker_loop(
             samples: segment.samples,
             vad_speech_ms: segment.vad_speech_ms,
             vad_tail_ms: segment.vad_tail_ms,
+            speech_rms: segment.speech_rms,
         };
         if let Err(err) = process_segment(&cfg, &control, &event_tx, &barge_tx, &last_metrics, job)
         {
@@ -595,6 +637,7 @@ fn timeout(
         control.mode = Mode::Idle;
         control.command_deadline = None;
         control.barge = false;
+        control.ignore_until = None;
         control.epoch += 1;
     }
 }
@@ -607,6 +650,7 @@ fn extend_command_control(control: &Arc<Mutex<Control>>) {
         control.enabled = true;
         control.mode = Mode::Command;
         control.command_deadline = Some(Instant::now() + timeout);
+        control.ignore_until = None;
         if control.debug {
             eprintln!(
                 "[{}] [wake] command window extended after filler",
@@ -621,6 +665,7 @@ fn pause_control(control: &Arc<Mutex<Control>>) {
         control.enabled = false;
         control.mode = Mode::Idle;
         control.command_deadline = None;
+        control.ignore_until = None;
         control.epoch += 1;
     }
 }
@@ -634,6 +679,7 @@ fn arm_command_control(control: &Arc<Mutex<Control>>) {
         control.enabled = true;
         control.mode = Mode::Command;
         control.command_deadline = Some(Instant::now() + timeout);
+        control.ignore_until = None;
         control.epoch += 1;
         if control.debug {
             eprintln!("[{}] [wake] command window armed", config::log_timestamp());
@@ -666,6 +712,7 @@ struct SegmentJob {
     samples: Vec<f32>,
     vad_speech_ms: u64,
     vad_tail_ms: u64,
+    speech_rms: f32,
 }
 
 fn process_segment(
@@ -683,6 +730,7 @@ fn process_segment(
         samples: segment,
         vad_speech_ms,
         vad_tail_ms,
+        speech_rms,
     } = job;
     let debug = cfg.debug || cfg.wake_debug;
     let min_samples = (TARGET_RATE as usize * MIN_SPEECH_MS as usize) / 1000;
@@ -692,24 +740,26 @@ fn process_segment(
 
     // The segment may have been waiting behind a previous transcription. Drop
     // it if pause/resume/barge-in changed the epoch while it was queued.
-    if !control
+    let (active, barge) = control
         .lock()
-        .map(|control| segment_is_active(&control, epoch))
-        .unwrap_or(false)
-    {
+        .map(|control| (segment_is_active(&control, epoch), control.barge))
+        .unwrap_or((false, false));
+    if !active {
         return Ok(());
     }
 
     // Quiet music/noise used to be transcribed as "Редактор субтитров..."
-    // and could even trigger playback. Gate by energy before spending an STT
-    // pass on a segment that contains no real voice.
-    let rms = (segment.iter().map(|sample| sample * sample).sum::<f32>()
-        / segment.len().max(1) as f32)
-        .sqrt();
-    if rms < cfg.wake_min_rms * 0.6 {
+    // and could even trigger playback. Gate by the energy of voiced frames
+    // only: pre-roll and trailing silence must not dilute a short quiet word.
+    let gate_rms = if barge {
+        cfg.barge_in_min_rms
+    } else {
+        cfg.wake_min_rms * 0.6
+    };
+    if speech_rms < gate_rms {
         if debug {
             eprintln!(
-                "[{}] [wake] шумовой сегмент отброшен: rms {rms:.4}",
+                "[{}] [wake] шумовой сегмент отброшен: speech_rms {speech_rms:.4} < {gate_rms:.4} (barge={barge})",
                 config::log_timestamp()
             );
         }
@@ -759,7 +809,7 @@ fn process_segment(
 
     if debug {
         eprintln!(
-            "[{}] [wake] {:.2} с (speech={}ms, tail={}ms, stt={}={}ms, aliases={}ms), heard: {}",
+            "[{}] [wake] {:.2} с (speech={}ms, tail={}ms, speech_rms={speech_rms:.4}, stt={}={}ms, aliases={}ms), heard: {}",
             config::log_timestamp(),
             segment.len() as f32 / TARGET_RATE as f32,
             vad_speech_ms,
@@ -859,10 +909,7 @@ fn process_segment(
                     pause_control(control);
                     emit_command(event_tx, barge_tx, last_metrics, cmd, metrics);
                 }
-            } else if barge
-                && heard.split_whitespace().count() <= 4
-                && (is_stop_phrase(&heard) || has_stop_word(&heard))
-            {
+            } else if barge && heard.split_whitespace().count() <= 4 && is_stop_phrase(&heard) {
                 if debug {
                     eprintln!(
                         "[{}] [wake] barge stop phrase matched: {heard}",
@@ -1004,12 +1051,36 @@ fn send_mono(samples: impl Iterator<Item = f32>, channels: usize, tx: &SyncSende
     }
 }
 
+#[derive(Default)]
+struct SpeechEnergy {
+    sum_squares: f64,
+    samples: usize,
+}
+
+impl SpeechEnergy {
+    fn add_frame(&mut self, frame: &[f32]) {
+        for &sample in frame {
+            self.sum_squares += f64::from(sample) * f64::from(sample);
+        }
+        self.samples += frame.len();
+    }
+
+    fn rms(&self) -> f32 {
+        if self.samples == 0 {
+            0.0
+        } else {
+            (self.sum_squares / self.samples as f64).sqrt() as f32
+        }
+    }
+}
+
 enum SegmentState {
     Idle,
     Speech {
         samples: Vec<f32>,
         speech_frames: usize,
         silence_frames: usize,
+        energy: SpeechEnergy,
     },
 }
 
@@ -1017,15 +1088,18 @@ struct ClosedSegment {
     samples: Vec<f32>,
     vad_speech_ms: u64,
     vad_tail_ms: u64,
+    speech_rms: f32,
 }
 
 struct Segmenter {
     vad: Vad,
-    pre_roll: VecDeque<Vec<f32>>,
+    pre_roll: VecDeque<[f32; FRAME_SAMPLES]>,
     pre_roll_max: usize,
     state: SegmentState,
     speech_run: usize,
+    trigger_energy: SpeechEnergy,
     min_rms: f32,
+    barge_min_rms: f32,
     silence_frames_needed: usize,
     min_speech_frames: usize,
     max_frames: usize,
@@ -1034,44 +1108,72 @@ struct Segmenter {
 
 impl Segmenter {
     fn new(cfg: &Config) -> Self {
+        Self::from_settings(
+            cfg.wake_min_rms,
+            cfg.barge_in_min_rms,
+            cfg.wake_silence_ms,
+            cfg.debug || cfg.wake_debug,
+        )
+    }
+
+    fn from_settings(min_rms: f32, barge_min_rms: f32, silence_ms: u64, debug: bool) -> Self {
         Segmenter {
             vad: new_vad(),
             pre_roll: VecDeque::new(),
             pre_roll_max: (PREROLL_MS / FRAME_MS).max(1) as usize,
             state: SegmentState::Idle,
             speech_run: 0,
-            min_rms: cfg.wake_min_rms,
-            silence_frames_needed: cfg.wake_silence_ms.div_ceil(FRAME_MS).max(1) as usize,
+            trigger_energy: SpeechEnergy::default(),
+            min_rms,
+            barge_min_rms,
+            silence_frames_needed: silence_ms.div_ceil(FRAME_MS).max(1) as usize,
             min_speech_frames: (MIN_SPEECH_MS / FRAME_MS).max(1) as usize,
             max_frames: (MAX_SEGMENT_MS / FRAME_MS).max(1) as usize,
-            debug: cfg.debug || cfg.wake_debug,
+            debug,
         }
     }
 
-    fn feed(&mut self, frame: &[f32]) -> Option<ClosedSegment> {
-        let pcm = frame
-            .iter()
-            .map(|&sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
-            .collect::<Vec<_>>();
-        let voiced = self.vad.is_voice_segment(&pcm).unwrap_or(false);
+    fn feed(&mut self, frame: &[f32], barge: bool) -> Option<ClosedSegment> {
+        let mut pcm = [0i16; FRAME_SAMPLES];
+        for (destination, &sample) in pcm.iter_mut().zip(frame.iter()) {
+            *destination = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+        let sample_count = frame.len().min(FRAME_SAMPLES);
+        let voiced = self
+            .vad
+            .is_voice_segment(&pcm[..sample_count])
+            .unwrap_or(false);
+        self.feed_frame(frame, voiced, barge)
+    }
+
+    fn feed_frame(&mut self, frame: &[f32], voiced: bool, barge: bool) -> Option<ClosedSegment> {
         let rms = (frame.iter().map(|sample| sample * sample).sum::<f32>()
             / frame.len().max(1) as f32)
             .sqrt();
-        let speech = voiced && rms >= self.min_rms;
+        let active_min_rms = if barge {
+            self.barge_min_rms
+        } else {
+            self.min_rms
+        };
+        let speech = voiced && rms >= active_min_rms;
 
         match &mut self.state {
             SegmentState::Idle => {
-                self.pre_roll.push_back(frame.to_vec());
+                let mut snapshot = [0.0f32; FRAME_SAMPLES];
+                let sample_count = frame.len().min(FRAME_SAMPLES);
+                snapshot[..sample_count].copy_from_slice(&frame[..sample_count]);
+                self.pre_roll.push_back(snapshot);
                 while self.pre_roll.len() > self.pre_roll_max {
                     self.pre_roll.pop_front();
                 }
 
                 if speech {
                     self.speech_run += 1;
+                    self.trigger_energy.add_frame(frame);
                     if self.speech_run >= START_SPEECH_FRAMES {
                         let mut samples = Vec::new();
                         for chunk in self.pre_roll.drain(..) {
-                            samples.extend(chunk);
+                            samples.extend_from_slice(&chunk);
                         }
                         if self.debug {
                             eprintln!(
@@ -1085,11 +1187,13 @@ impl Segmenter {
                             samples,
                             speech_frames: self.speech_run,
                             silence_frames: 0,
+                            energy: std::mem::take(&mut self.trigger_energy),
                         };
                         self.speech_run = 0;
                     }
                 } else {
                     self.speech_run = 0;
+                    self.trigger_energy = SpeechEnergy::default();
                 }
                 None
             }
@@ -1097,11 +1201,13 @@ impl Segmenter {
                 samples,
                 speech_frames,
                 silence_frames,
+                energy,
             } => {
                 samples.extend_from_slice(frame);
                 if speech {
                     *speech_frames += 1;
                     *silence_frames = 0;
+                    energy.add_frame(frame);
                 } else {
                     *silence_frames += 1;
                 }
@@ -1127,19 +1233,22 @@ impl Segmenter {
                     self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
+                    self.trigger_energy = SpeechEnergy::default();
                     return None;
                 }
 
                 if (enough_silence && enough_speech) || too_long {
                     let vad_speech_ms = (*speech_frames as u64) * FRAME_MS;
                     let vad_tail_ms = (*silence_frames as u64) * FRAME_MS;
+                    let speech_rms = energy.rms();
                     if self.debug {
                         eprintln!(
-                            "[{}] [wake-vad] segment end: speech {:.2} с ({vad_speech_ms}ms), silence {:.2} с ({vad_tail_ms}ms), total {:.2} с",
+                            "[{}] [wake-vad] segment end: speech {:.2} с ({vad_speech_ms}ms), silence {:.2} с ({vad_tail_ms}ms), total {:.2} с, speech_rms {:.4}",
                             config::log_timestamp(),
                             *speech_frames as f32 * FRAME_MS as f32 / 1000.0,
                             *silence_frames as f32 * FRAME_MS as f32 / 1000.0,
-                            samples.len() as f32 / TARGET_RATE as f32
+                            samples.len() as f32 / TARGET_RATE as f32,
+                            speech_rms
                         );
                     }
                     let finished = match std::mem::replace(&mut self.state, SegmentState::Idle) {
@@ -1149,10 +1258,12 @@ impl Segmenter {
                     self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
+                    self.trigger_energy = SpeechEnergy::default();
                     Some(ClosedSegment {
                         samples: finished,
                         vad_speech_ms,
                         vad_tail_ms,
+                        speech_rms,
                     })
                 } else {
                     None
@@ -1169,6 +1280,7 @@ impl Segmenter {
         self.reset_vad();
         self.pre_roll.clear();
         self.speech_run = 0;
+        self.trigger_energy = SpeechEnergy::default();
         self.state = SegmentState::Idle;
     }
 
@@ -1209,32 +1321,6 @@ fn is_stop_phrase(text: &str) -> bool {
             | "quiet"
             | "enough"
     )
-}
-
-fn has_stop_word(text: &str) -> bool {
-    let normalized = text
-        .to_lowercase()
-        .replace('ё', "е")
-        .chars()
-        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
-        .collect::<String>();
-    normalized.split_whitespace().any(|word| {
-        matches!(
-            word,
-            "стоп"
-                | "стой"
-                | "хватит"
-                | "замолчи"
-                | "заткнись"
-                | "тихо"
-                | "отмена"
-                | "перестань"
-                | "stop"
-                | "shut"
-                | "quiet"
-                | "enough"
-        )
-    })
 }
 
 fn is_filler(token: &str) -> bool {
@@ -1504,7 +1590,7 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
         if chunk.len() < FRAME_SAMPLES {
             break;
         }
-        let Some(segment) = segmenter.feed(chunk) else {
+        let Some(segment) = segmenter.feed(chunk, false) else {
             continue;
         };
         sequence += 1;
@@ -1574,8 +1660,8 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, FRAME_SAMPLES, Mode, WakeEvent, WakeHandle, is_filler_command, levenshtein,
-        match_wake, match_wake_anywhere, new_vad, segment_is_active, transliterate,
+        Control, FRAME_SAMPLES, Mode, Segmenter, WakeEvent, WakeHandle, is_filler_command,
+        levenshtein, match_wake, match_wake_anywhere, new_vad, segment_is_active, transliterate,
     };
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
@@ -1715,6 +1801,71 @@ mod tests {
         vad.set_sample_rate(SampleRate::Rate16kHz);
         vad.set_mode(VadMode::Quality);
         assert!(vad.is_voice_segment(&silence).is_ok());
+    }
+
+    fn frame(amplitude: f32) -> Vec<f32> {
+        vec![amplitude; FRAME_SAMPLES]
+    }
+
+    #[test]
+    fn speech_only_rms_ignores_preroll_and_tail() {
+        let mut segmenter = Segmenter::from_settings(0.01, 0.015, 450, false);
+        for _ in 0..15 {
+            assert!(segmenter.feed_frame(&frame(0.0), false, false).is_none());
+        }
+        for _ in 0..10 {
+            assert!(segmenter.feed_frame(&frame(0.012), true, false).is_none());
+        }
+        let mut closed = None;
+        for _ in 0..23 {
+            closed = segmenter.feed_frame(&frame(0.0), false, false);
+            if closed.is_some() {
+                break;
+            }
+        }
+        let segment = closed.expect("segment should close after 450 ms of silence");
+        assert_eq!(segment.vad_speech_ms, 200);
+        assert!(
+            (segment.speech_rms - 0.012).abs() < 0.0005,
+            "voiced-frame RMS should stay near 0.012, got {}",
+            segment.speech_rms
+        );
+
+        let full_rms = (segment
+            .samples
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>()
+            / segment.samples.len() as f32)
+            .sqrt();
+        assert!(
+            full_rms < 0.006,
+            "whole-buffer RMS would have been diluted below the old gate, got {full_rms}"
+        );
+    }
+
+    #[test]
+    fn barge_gate_rejects_frames_below_barge_min_rms() {
+        let mut wake = Segmenter::from_settings(0.01, 0.015, 450, false);
+        for _ in 0..3 {
+            wake.feed_frame(&frame(0.012), true, false);
+        }
+        assert!(wake.is_speech());
+
+        let mut barge = Segmenter::from_settings(0.01, 0.015, 450, false);
+        for _ in 0..3 {
+            barge.feed_frame(&frame(0.012), true, true);
+        }
+        assert!(!barge.is_speech());
+    }
+
+    #[test]
+    fn followup_arms_echo_tail_guard() {
+        let (handle, _, _) = test_handle();
+        handle.arm_followup();
+        let control = handle.control.lock().unwrap();
+        assert_eq!(control.mode, Mode::Command);
+        assert!(control.ignore_until.is_some());
     }
 
     #[test]
