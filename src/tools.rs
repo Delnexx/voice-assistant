@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::aliases;
 use crate::config::Config;
+use crate::windows_media;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -312,6 +313,20 @@ pub fn schema() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "media_control",
+                "description": "Control whatever media is playing on this PC via Windows SMTC: Spotify, browser/YouTube, or a desktop player. Use now_playing to see the current track and app; play/pause/toggle/next/previous control the active session instantly without Spotify CLI.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["now_playing", "play", "pause", "toggle", "next", "previous"]}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "get_weather",
                 "description": "Current weather in a city. Precise and fast, prefer it over web_search for weather.",
                 "parameters": {
@@ -451,6 +466,7 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
             )
             .await
         }
+        "media_control" => media_control(args["action"].as_str().unwrap_or("now_playing")).await,
         "get_weather" => get_weather(client, args["city"].as_str().unwrap_or("")).await,
         "get_time" => Ok(get_time()),
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
@@ -1284,11 +1300,42 @@ async fn spotify_queue(action: &str, query: &str) -> Result<String> {
 
 async fn spotify_control(command: &str, value: Option<i64>) -> Result<String> {
     match command {
-        "pause" => run_sp(&["pause"]).await,
-        "resume" => run_sp(&["resume"]).await,
-        "next" => run_sp(&["next"]).await,
-        "prev" => run_sp(&["prev"]).await,
-        "current" => run_sp(&["current"]).await,
+        "pause" => {
+            if let Some(message) = spotify_smtc("pause").await {
+                Ok(message)
+            } else {
+                run_sp(&["pause"]).await
+            }
+        }
+        "resume" => {
+            if let Some(message) = spotify_smtc("resume").await {
+                Ok(message)
+            } else {
+                run_sp(&["resume"]).await
+            }
+        }
+        "next" => {
+            if let Some(message) = spotify_smtc("next").await {
+                Ok(message)
+            } else {
+                run_sp(&["next"]).await
+            }
+        }
+        "prev" => {
+            if let Some(message) = spotify_smtc("prev").await {
+                Ok(message)
+            } else {
+                run_sp(&["prev"]).await
+            }
+        }
+        "current" => {
+            if let Ok(Some(now)) = crate::windows_media::now_playing(true).await
+                && now.is_spotify()
+            {
+                return Ok(describe_now_playing(&now));
+            }
+            run_sp(&["current"]).await
+        }
         "volume" => {
             let volume = value.ok_or_else(|| anyhow::anyhow!("volume требует value 0..100"))?;
             if !(0..=100).contains(&volume) {
@@ -1318,6 +1365,87 @@ async fn spotify_control(command: &str, value: Option<i64>) -> Result<String> {
             "Это настройка клиента Spotify, Web API её не переключает. Открой Настройки Spotify → Воспроизведение.".to_string(),
         ),
         other => anyhow::bail!("неизвестная команда: {other}"),
+    }
+}
+
+async fn spotify_smtc(command: &str) -> Option<String> {
+    let now = windows_media::now_playing(true).await.ok().flatten()?;
+    if !now.is_spotify() {
+        return None;
+    }
+    let action = match command {
+        "pause" => "pause",
+        "resume" => "play",
+        "next" => "next",
+        "prev" => "previous",
+        _ => return None,
+    };
+    match windows_media::control(action, true).await {
+        Ok(true) => Some(
+            match command {
+                "pause" => "Пауза.",
+                "resume" => "Играет.",
+                "next" => "Следующий трек.",
+                "prev" => "Предыдущий трек.",
+                _ => "Готово.",
+            }
+            .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+fn describe_now_playing(now: &windows_media::NowPlaying) -> String {
+    let app = if now.is_spotify() {
+        "Spotify".to_string()
+    } else if !now.app_id.trim().is_empty() {
+        now.app_id.clone()
+    } else {
+        "медиаплеер".to_string()
+    };
+    let status = match now.status.as_str() {
+        "playing" => "играет",
+        "paused" => "на паузе",
+        "stopped" => "остановлено",
+        "changing" => "переключается",
+        _ => "статус неизвестен",
+    };
+    let title = now.title.trim();
+    let artist = now.artist.trim();
+    let album = now.album.trim();
+    if title.is_empty() && artist.is_empty() {
+        format!("{app}: сейчас ничего не играет ({status}).")
+    } else if artist.is_empty() {
+        format!("{app}: «{title}» ({status}).")
+    } else if album.is_empty() {
+        format!("{app}: {artist} — «{title}» ({status}).")
+    } else {
+        format!("{app}: {artist} — «{title}», альбом «{album}» ({status}).")
+    }
+}
+
+async fn media_control(action: &str) -> Result<String> {
+    match action {
+        "now_playing" => match windows_media::now_playing(false).await? {
+            Some(now) => Ok(describe_now_playing(&now)),
+            None => Ok("Сейчас нет активного медиаплеера.".to_string()),
+        },
+        "play" | "pause" | "toggle" | "next" | "previous" => {
+            if windows_media::control(action, false).await? {
+                Ok(match action {
+                    "play" => "Воспроизведение.",
+                    "pause" => "Пауза.",
+                    "toggle" => "Переключил воспроизведение.",
+                    "next" => "Следующий трек.",
+                    "previous" => "Предыдущий трек.",
+                    _ => "Готово.",
+                }
+                .to_string())
+            } else {
+                Ok("Активный медиаплеер не найден или не принял команду.".to_string())
+            }
+        }
+        other => anyhow::bail!("неизвестное действие media_control: {other}"),
     }
 }
 

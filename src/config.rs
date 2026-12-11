@@ -56,6 +56,8 @@ pub struct Config {
     pub tts_engine: String,
     pub tts_max_sentences: usize,
     pub tts_max_chars: usize,
+    pub audio_duck_enabled: bool,
+    pub audio_duck_level: f32,
     pub silero_python: PathBuf,
     pub silero_script: PathBuf,
     pub silero_speaker: String,
@@ -187,6 +189,8 @@ impl Config {
                 .to_lowercase(),
             tts_max_sentences: env_u64("TTS_MAX_SENTENCES", 2).clamp(1, 32) as usize,
             tts_max_chars: env_u64("TTS_MAX_CHARS", 300).clamp(50, 5_000) as usize,
+            audio_duck_enabled: env_bool("AUDIO_DUCK_ENABLED", true),
+            audio_duck_level: duck_level_from(std::env::var("AUDIO_DUCK_LEVEL").ok().as_deref()),
             silero_python: env_path("SILERO_PYTHON", "silero-venv/Scripts/python.exe"),
             silero_script: env_path("SILERO_SCRIPT", "silero_worker.py"),
             silero_speaker: std::env::var("SILERO_SPEAKER").unwrap_or_else(|_| "baya".to_string()),
@@ -251,6 +255,8 @@ impl Config {
             format!("TTS_ENGINE={}", self.tts_engine),
             format!("TTS_MAX_SENTENCES={}", self.tts_max_sentences),
             format!("TTS_MAX_CHARS={}", self.tts_max_chars),
+            format!("AUDIO_DUCK_ENABLED={}", self.audio_duck_enabled),
+            format!("AUDIO_DUCK_LEVEL={}", self.audio_duck_level),
             format!("SUPERTONIC_VOICE={}", self.supertonic_voice),
             format!("SUPERTONIC_PYTHON={}", self.supertonic_python.display()),
             format!("BARGE_IN={}", self.barge_in),
@@ -404,6 +410,20 @@ fn env_f64(key: &str, default: f64) -> f64 {
         .ok()
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(default)
+}
+
+pub(crate) fn clamp_duck_level(level: f32) -> f32 {
+    if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.25
+    }
+}
+
+fn duck_level_from(raw: Option<&str>) -> f32 {
+    raw.and_then(|value| value.trim().parse::<f32>().ok())
+        .map(clamp_duck_level)
+        .unwrap_or(0.25)
 }
 
 fn env_i32(key: &str, default: i32) -> i32 {
@@ -600,5 +620,15 @@ mod tests {
             build_chat_url("http://localhost:1234/v1"),
             "http://localhost:1234/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn duck_level_defaults_and_clamps() {
+        assert_eq!(duck_level_from(None), 0.25);
+        assert_eq!(duck_level_from(Some("0.4")), 0.4);
+        assert_eq!(duck_level_from(Some("bad")), 0.25);
+        assert_eq!(duck_level_from(Some("5")), 1.0);
+        assert_eq!(duck_level_from(Some("-1")), 0.0);
+        assert_eq!(clamp_duck_level(f32::NAN), 0.25);
     }
 }

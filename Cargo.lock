@@ -1100,6 +1100,7 @@ dependencies = [
  "tokio",
  "urlencoding",
  "webrtc-vad",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
