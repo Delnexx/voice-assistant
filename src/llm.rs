@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -48,6 +48,13 @@ pub struct LlmTurnMetrics {
 enum ToolMode {
     Auto,
     None,
+}
+
+#[derive(Clone, Copy)]
+struct StreamSettings {
+    mode: ToolMode,
+    round: usize,
+    gate_claims: bool,
 }
 
 #[derive(Default)]
@@ -286,6 +293,247 @@ fn call_starts_media(name: &str, raw_args: &str) -> bool {
     }
 }
 
+/// A short status sentence that claims an action already happened (or is
+/// happening) without a tool result behind it. Long narrative sentences and
+/// normal answers deliberately do not match.
+fn looks_like_unbacked_action_claim(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('ё', "е");
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 10 {
+        return false;
+    }
+
+    let mut start = 0;
+    while start < tokens.len()
+        && matches!(
+            tokens[start],
+            "я" | "уже"
+                | "все"
+                | "готово"
+                | "так"
+                | "вот"
+                | "ну"
+                | "да"
+                | "ок"
+                | "окей"
+                | "конечно"
+                | "хорошо"
+                | "ладно"
+                | "понял"
+                | "принял"
+        )
+    {
+        start += 1;
+    }
+    let Some(first) = tokens.get(start) else {
+        return false;
+    };
+
+    const ACTION_STEMS: &[&str] = &[
+        "открыл",
+        "закрыл",
+        "свернул",
+        "развернул",
+        "перенес",
+        "перевел",
+        "поставил",
+        "включил",
+        "выключил",
+        "врубил",
+        "перемотал",
+        "записал",
+        "поменял",
+        "сделал",
+        "нажал",
+        "переключил",
+        "запустил",
+        "перезапустил",
+        "убавил",
+        "прибавил",
+        "увеличил",
+        "уменьшил",
+        "отправил",
+        "сохранил",
+        "проверил",
+        "посмотрел",
+        "глянул",
+        "скачал",
+        "удалил",
+        "создал",
+        "добавил",
+        "убрал",
+        "сменил",
+        "настроил",
+        "загрузил",
+        "вывел",
+        "написал",
+        "почистил",
+        "исправил",
+        "установил",
+        // Present/future promises are just as unbacked as past-tense claims.
+        "открыва",
+        "открою",
+        "закрыва",
+        "закрою",
+        "сверну",
+        "разверну",
+        "включа",
+        "включу",
+        "выключа",
+        "выключу",
+        "врублю",
+        "перемот",
+        "запишу",
+        "записыва",
+        "поменяю",
+        "сделаю",
+        "нажму",
+        "переключу",
+        "запущу",
+        "переведу",
+        "поставлю",
+        "ставлю",
+        "проверя",
+        "проверю",
+        "посмотрю",
+        "гляну",
+    ];
+    if ACTION_STEMS.iter().any(|stem| first.starts_with(stem)) {
+        return true;
+    }
+
+    // Promises such as "Сейчас проверю" only count when they lead the
+    // sentence; a mention of checking later in a longer answer is fine.
+    if matches!(*first, "сейчас" | "секунду" | "секундочку" | "минуту")
+    {
+        return tokens[start + 1..].iter().take(2).any(|token| {
+            ["провер", "глян", "посмотр", "откро", "запущ"]
+                .iter()
+                .any(|stem| token.starts_with(stem))
+        });
+    }
+
+    if first.starts_with("громкост") && tokens.get(start + 1) == Some(&"на") {
+        return true;
+    }
+
+    let has = |stem: &str| tokens.iter().any(|token| token.starts_with(stem));
+    (has("поменял") && has("местами")) || (has("записал") && has("буфер"))
+}
+
+/// The gate is only useful when the user actually asked for an action. A story
+/// can legitimately start with "Я открыл дверь..." and must not be delayed.
+fn looks_like_action_request(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('ё', "е");
+    const ACTION_ROOTS: &[&str] = &[
+        "откр",
+        "закр",
+        "сверн",
+        "разверн",
+        "перенес",
+        "перевед",
+        "перемот",
+        "запиш",
+        "запис",
+        "постав",
+        "включ",
+        "выключ",
+        "вруб",
+        "запуст",
+        "сдела",
+        "поменя",
+        "найд",
+        "покаж",
+        "провер",
+        "глян",
+        "посмотр",
+        "скача",
+        "удал",
+        "созда",
+        "переключ",
+        "настро",
+        "добав",
+        "убер",
+        "увелич",
+        "убав",
+        "прибав",
+        "смен",
+        "перезапуст",
+        "загруз",
+        "вывед",
+        "отправ",
+        "напиш",
+        "сохран",
+        "почист",
+        "исправ",
+    ];
+    lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .take(6)
+        .any(|token| ACTION_ROOTS.iter().any(|root| token.starts_with(root)))
+}
+
+fn last_user_text(history: &[Value]) -> &str {
+    history
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or("")
+}
+
+fn corrective_instruction(held: &[String]) -> String {
+    let claim = held.join(" ");
+    format!(
+        "[ПРОВЕРКА ДЕЙСТВИЯ] Ты ответил: «{}». Но tool_calls = 0: ни один инструмент \
+         не вызывался, действие НЕ выполнено. Немедленно вызови настоящий инструмент \
+         (open_url для сайтов и страниц, spotify_control для Spotify, window_control, \
+         clipboard и т.д.) с корректными аргументами. Не пиши вступительных фраз и не \
+         повторяй обещание. Если выполнить невозможно — честно скажи, что не можешь.",
+        truncate(&claim, 300)
+    )
+}
+
+#[derive(Default)]
+struct SentenceGate {
+    decided: bool,
+    hold: bool,
+    held: Vec<String>,
+}
+
+impl SentenceGate {
+    fn feed(&mut self, sentence: &str, check_claim: bool, say: &dyn Fn(&str)) {
+        if !self.decided {
+            self.decided = true;
+            self.hold = check_claim && looks_like_unbacked_action_claim(sentence);
+        }
+        if self.hold {
+            self.held.push(sentence.to_string());
+        } else {
+            say(sentence);
+        }
+    }
+
+    fn finish(self) -> Option<Vec<String>> {
+        if self.held.is_empty() {
+            None
+        } else {
+            Some(self.held)
+        }
+    }
+}
+
+struct StreamOutcome {
+    content: String,
+    calls: Vec<Call>,
+    metrics: LlmRoundMetrics,
+    held: Option<Vec<String>>,
+}
+
 pub async fn run_turn_with_metrics(
     client: &reqwest::Client,
     cfg: &Config,
@@ -296,6 +544,9 @@ pub async fn run_turn_with_metrics(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tool_notes: Vec<String> = Vec::new();
     let mut metrics = LlmTurnMetrics::default();
+    let action_request = looks_like_action_request(last_user_text(history));
+    let mut corrective_pending = false;
+    let mut corrective_used = false;
 
     // Let the model pick and chain tools. Only the final safety round forbids
     // calls so the turn always ends with a spoken answer.
@@ -314,26 +565,68 @@ pub async fn run_turn_with_metrics(
             }));
         }
 
+        // Gate only the first answer to an action request. Ordinary answers
+        // and stories stream with no added latency.
+        let gate_claims = action_request && (round == 0 || corrective_pending);
         let streamed = stream_once(
             client,
             cfg,
             history,
             callbacks.on_sentence,
             interrupted,
-            mode,
-            round + 1,
+            StreamSettings {
+                mode,
+                round: round + 1,
+                gate_claims,
+            },
         )
         .await;
         if final_round {
             history.pop();
         }
-        let (content, calls, round_metrics) = match streamed {
-            Ok(tuple) => tuple,
+        if corrective_pending {
+            history.pop();
+            corrective_pending = false;
+        }
+        let StreamOutcome {
+            content,
+            calls,
+            metrics: round_metrics,
+            held,
+        } = match streamed {
+            Ok(outcome) => outcome,
             Err(err) => return (Err(err), metrics),
         };
         metrics.rounds.push(round_metrics);
+        let held_claim = held.is_some();
+        if held_claim && cfg.debug {
+            let claim = held.as_deref().unwrap_or(&[]).join(" ");
+            eprintln!(
+                "[{}] [llm] held unbacked action claim: {}",
+                config::log_timestamp(),
+                truncate(&claim, 160)
+            );
+        }
 
         if calls.is_empty() || final_round {
+            // A claim that never reached TTS because no tool backed it must
+            // not be stored as the assistant answer either.
+            if held_claim && !final_round {
+                if !corrective_used {
+                    corrective_used = true;
+                    corrective_pending = true;
+                    history.push(json!({
+                        "role": "user",
+                        "content": corrective_instruction(held.as_deref().unwrap_or(&[]))
+                    }));
+                    continue;
+                }
+                let final_text =
+                    "Не получилось выполнить действие — инструмент не был вызван.".to_string();
+                history.push(json!({"role": "assistant", "content": final_text}));
+                compact_history(history, &tool_notes);
+                return (Ok(final_text), metrics);
+            }
             let final_text = if content.trim().is_empty() {
                 "Не удалось получить ответ по найденным данным.".to_string()
             } else {
@@ -355,9 +648,10 @@ pub async fn run_turn_with_metrics(
             })
             .collect();
 
+        // Never feed discarded pre-tool filler back to the model.
         history.push(json!({
             "role": "assistant",
-            "content": if content.is_empty() { Value::Null } else { json!(content) },
+            "content": if held_claim || content.is_empty() { Value::Null } else { json!(content) },
             "tool_calls": calls_json
         }));
 
@@ -666,9 +960,8 @@ async fn stream_once(
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
-    mode: ToolMode,
-    round_num: usize,
-) -> Result<(String, Vec<Call>, LlmRoundMetrics)> {
+    settings: StreamSettings,
+) -> Result<StreamOutcome> {
     let round_started = Instant::now();
     let mut body = request_body(
         &cfg.model,
@@ -678,7 +971,7 @@ async fn stream_once(
         cfg.reasoning_effort.as_deref(),
     );
 
-    match mode {
+    match settings.mode {
         ToolMode::Auto => {
             body["tools"] = tools::schema();
             body["tool_choice"] = json!("auto");
@@ -720,9 +1013,11 @@ async fn stream_once(
     let mut splitter = Splitter::new();
     let mut ttft_ms: Option<u64> = None;
     let first_sentence_ms: OnceLock<u64> = OnceLock::new();
+    let gate = Mutex::new(SentenceGate::default());
     let say_timed = |sentence: &str| {
         let _ = first_sentence_ms.get_or_init(|| round_started.elapsed().as_millis() as u64);
-        say(sentence);
+        let mut gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.feed(sentence, settings.gate_claims, say);
     };
 
     while let Some(chunk) = match cancellable(interrupted, stream.next()).await {
@@ -817,10 +1112,14 @@ async fn stream_once(
     }
 
     splitter.flush(&say_timed);
+    let held = gate
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .finish();
 
     let total_ms = round_started.elapsed().as_millis() as u64;
     let round_metrics = LlmRoundMetrics {
-        round: round_num,
+        round: settings.round,
         ttft_ms: ttft_ms.unwrap_or(total_ms),
         first_sentence_ms: first_sentence_ms.get().copied(),
         total_ms,
@@ -841,7 +1140,12 @@ async fn stream_once(
         );
     }
 
-    Ok((content, calls, round_metrics))
+    Ok(StreamOutcome {
+        content,
+        calls,
+        metrics: round_metrics,
+        held,
+    })
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -857,7 +1161,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        MAX_TOOL_ROUNDS, Splitter, ToolMode, api_key_header, compact_history, parse_dsml_calls,
+        MAX_TOOL_ROUNDS, SentenceGate, Splitter, ToolMode, api_key_header, compact_history,
+        looks_like_action_request, looks_like_unbacked_action_claim, parse_dsml_calls,
         request_body, round_mode, strip_dsml, vision_body, wants_opencode_session,
     };
 
@@ -905,6 +1210,95 @@ mod tests {
         let parts = parts.into_inner();
         assert_eq!(parts, ["Сейчас полдень."]);
         assert!(parts.iter().all(|part| !part.contains("DSML")));
+    }
+
+    #[test]
+    fn detects_unbacked_action_claims() {
+        for claim in [
+            "Открыл YouTube.",
+            "Закрыл.",
+            "Свернул окно.",
+            "Развернул.",
+            "Перенёс окно на второй монитор.",
+            "Перевёл на другой экран.",
+            "Поставил на паузу.",
+            "Включил музыку.",
+            "Врубил.",
+            "Перемотал.",
+            "Записал в буфер.",
+            "Громкость на 20.",
+            "Поменял местами.",
+            "Сейчас проверю.",
+            "Секунду, проверю.",
+            "Проверяю погоду.",
+            "Я уже открыл Spotify.",
+            "Конечно, открываю YouTube.",
+            "Сейчас открою YouTube.",
+            "Ставлю на паузу.",
+        ] {
+            assert!(
+                looks_like_unbacked_action_claim(claim),
+                "claim not detected: {claim}"
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_flag_normal_answers_as_action_claims() {
+        for text in [
+            "Сегодня в Москве переменная облачность, к вечеру дождь.",
+            "Однажды я открыл дверь и увидел старый сад.",
+            "Ответ — сорок два.",
+            "Чтобы открыть файл, нажми Control и O.",
+        ] {
+            assert!(
+                !looks_like_unbacked_action_claim(text),
+                "false positive: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_request_guard_keeps_stories_fast() {
+        assert!(looks_like_action_request("открой ютуб"));
+        assert!(looks_like_action_request("сделай громкость 20 в спотифай"));
+        assert!(looks_like_action_request("закрой это окно"));
+        assert!(!looks_like_action_request("расскажи длинную историю"));
+        assert!(!looks_like_action_request("как дела?"));
+    }
+
+    #[test]
+    fn corrective_retry_spells_out_zero_tool_calls() {
+        let text = super::corrective_instruction(&["Открыл YouTube.".to_string()]);
+        assert!(text.contains("tool_calls = 0"));
+        assert!(text.contains("open_url"));
+        assert!(text.contains("Открыл YouTube."));
+    }
+
+    #[test]
+    fn sentence_gate_holds_claims_but_streams_normal_answers() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut normal = SentenceGate::default();
+        normal.feed("Сегодня ясно.", true, &say);
+        assert_eq!(said.into_inner(), ["Сегодня ясно."]);
+
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut claim = SentenceGate::default();
+        claim.feed("Открыл YouTube.", true, &say);
+        claim.feed("Что-нибудь ещё?", true, &say);
+        assert!(said.borrow().is_empty());
+        assert_eq!(
+            claim.finish().unwrap(),
+            ["Открыл YouTube.", "Что-нибудь ещё?"]
+        );
+
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut ungated = SentenceGate::default();
+        ungated.feed("Открыл YouTube.", false, &say);
+        assert_eq!(said.into_inner(), ["Открыл YouTube."]);
     }
 
     #[test]
