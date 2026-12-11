@@ -1,6 +1,6 @@
 //! Windows audio ducking (WASAPI) and media control (SMTC).
 
-use std::future::Future;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -241,90 +241,185 @@ pub(crate) fn select_session(
     Some(0)
 }
 
-async fn run_smtc<T, F, Fut>(operation: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T>>,
-{
-    tokio::task::spawn_blocking(move || {
-        let apartment = ComApartment::init_mta()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| anyhow!("SMTC runtime: {err}"))?;
-        let result = runtime.block_on(operation());
-        drop(apartment);
-        result
-    })
-    .await
-    .map_err(|err| anyhow!("SMTC worker: {err}"))?
+enum SmtcRequest {
+    NowPlaying {
+        prefer_spotify: bool,
+        reply: tokio::sync::oneshot::Sender<Result<Option<NowPlaying>>>,
+    },
+    Control {
+        action: String,
+        prefer_spotify: bool,
+        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+    },
+}
+
+impl SmtcRequest {
+    fn fail(self, message: &str) {
+        match self {
+            SmtcRequest::NowPlaying { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{message}")));
+            }
+            SmtcRequest::Control { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{message}")));
+            }
+        }
+    }
+}
+
+static SMTC_WORKER: OnceLock<Option<Sender<SmtcRequest>>> = OnceLock::new();
+
+fn smtc_sender() -> Result<&'static Sender<SmtcRequest>> {
+    SMTC_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            match thread::Builder::new()
+                .name("jarvis-smtc".to_string())
+                .spawn(move || smtc_worker(rx))
+            {
+                Ok(_) => Some(tx),
+                Err(err) => {
+                    eprintln!("SMTC worker: failed to spawn: {err}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+        .ok_or_else(|| anyhow!("SMTC worker unavailable"))
+}
+
+/// Dedicated MTA thread with one current-thread Tokio runtime for the whole
+/// process. COM/SMTC calls are serialized through this channel instead of
+/// spawning a blocking task and rebuilding an apartment/runtime per request.
+fn smtc_worker(rx: Receiver<SmtcRequest>) {
+    let _apartment = match ComApartment::init_mta() {
+        Ok(apartment) => apartment,
+        Err(err) => {
+            let message = format!("SMTC COM init: {err:#}");
+            eprintln!("{message}");
+            for request in rx {
+                request.fail(&message);
+            }
+            return;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let message = format!("SMTC runtime: {err}");
+            eprintln!("{message}");
+            for request in rx {
+                request.fail(&message);
+            }
+            return;
+        }
+    };
+
+    while let Ok(request) = rx.recv() {
+        match request {
+            SmtcRequest::NowPlaying {
+                prefer_spotify,
+                reply,
+            } => {
+                let _ = reply.send(runtime.block_on(now_playing_inner(prefer_spotify)));
+            }
+            SmtcRequest::Control {
+                action,
+                prefer_spotify,
+                reply,
+            } => {
+                let _ = reply.send(runtime.block_on(control_inner(&action, prefer_spotify)));
+            }
+        }
+    }
 }
 
 pub async fn now_playing(prefer_spotify: bool) -> Result<Option<NowPlaying>> {
-    run_smtc(move || async move {
-        let Some(session) = selected_session(prefer_spotify).await? else {
-            return Ok(None);
-        };
-        let app_id = session
-            .SourceAppUserModelId()
-            .map(|value| value.to_string_lossy())
-            .unwrap_or_default();
-        let status = session
-            .GetPlaybackInfo()
-            .ok()
-            .and_then(|info| info.PlaybackStatus().ok())
-            .map(status_label)
-            .unwrap_or("unknown")
-            .to_string();
-        let (title, artist, album) = match session.TryGetMediaPropertiesAsync() {
-            Ok(operation) => match operation.await {
-                Ok(properties) => (
-                    properties
-                        .Title()
-                        .map(|value| value.to_string_lossy())
-                        .unwrap_or_default(),
-                    properties
-                        .Artist()
-                        .map(|value| value.to_string_lossy())
-                        .unwrap_or_default(),
-                    properties
-                        .AlbumTitle()
-                        .map(|value| value.to_string_lossy())
-                        .unwrap_or_default(),
-                ),
-                Err(_) => (String::new(), String::new(), String::new()),
-            },
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    smtc_sender()?
+        .send(SmtcRequest::NowPlaying {
+            prefer_spotify,
+            reply,
+        })
+        .map_err(|_| anyhow!("SMTC worker stopped"))?;
+    reply_rx
+        .await
+        .map_err(|_| anyhow!("SMTC worker dropped request"))?
+}
+
+async fn now_playing_inner(prefer_spotify: bool) -> Result<Option<NowPlaying>> {
+    let Some(session) = selected_session(prefer_spotify).await? else {
+        return Ok(None);
+    };
+    let app_id = session
+        .SourceAppUserModelId()
+        .map(|value| value.to_string_lossy())
+        .unwrap_or_default();
+    let status = session
+        .GetPlaybackInfo()
+        .ok()
+        .and_then(|info| info.PlaybackStatus().ok())
+        .map(status_label)
+        .unwrap_or("unknown")
+        .to_string();
+    let (title, artist, album) = match session.TryGetMediaPropertiesAsync() {
+        Ok(operation) => match operation.await {
+            Ok(properties) => (
+                properties
+                    .Title()
+                    .map(|value| value.to_string_lossy())
+                    .unwrap_or_default(),
+                properties
+                    .Artist()
+                    .map(|value| value.to_string_lossy())
+                    .unwrap_or_default(),
+                properties
+                    .AlbumTitle()
+                    .map(|value| value.to_string_lossy())
+                    .unwrap_or_default(),
+            ),
             Err(_) => (String::new(), String::new(), String::new()),
-        };
-        Ok(Some(NowPlaying {
-            app_id,
-            title,
-            artist,
-            album,
-            status,
-        }))
-    })
-    .await
+        },
+        Err(_) => (String::new(), String::new(), String::new()),
+    };
+    Ok(Some(NowPlaying {
+        app_id,
+        title,
+        artist,
+        album,
+        status,
+    }))
 }
 
 pub async fn control(action: &str, prefer_spotify: bool) -> Result<bool> {
-    let action = action.to_string();
-    run_smtc(move || async move {
-        let Some(session) = selected_session(prefer_spotify).await? else {
-            return Ok(false);
-        };
-        let accepted = match action.as_str() {
-            "play" => session.TryPlayAsync()?.await?,
-            "pause" => session.TryPauseAsync()?.await?,
-            "toggle" => session.TryTogglePlayPauseAsync()?.await?,
-            "next" => session.TrySkipNextAsync()?.await?,
-            "previous" => session.TrySkipPreviousAsync()?.await?,
-            other => bail!("unknown SMTC action: {other}"),
-        };
-        Ok(accepted)
-    })
-    .await
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    smtc_sender()?
+        .send(SmtcRequest::Control {
+            action: action.to_string(),
+            prefer_spotify,
+            reply,
+        })
+        .map_err(|_| anyhow!("SMTC worker stopped"))?;
+    reply_rx
+        .await
+        .map_err(|_| anyhow!("SMTC worker dropped request"))?
+}
+
+async fn control_inner(action: &str, prefer_spotify: bool) -> Result<bool> {
+    let Some(session) = selected_session(prefer_spotify).await? else {
+        return Ok(false);
+    };
+    let accepted = match action {
+        "play" => session.TryPlayAsync()?.await?,
+        "pause" => session.TryPauseAsync()?.await?,
+        "toggle" => session.TryTogglePlayPauseAsync()?.await?,
+        "next" => session.TrySkipNextAsync()?.await?,
+        "previous" => session.TrySkipPreviousAsync()?.await?,
+        other => bail!("unknown SMTC action: {other}"),
+    };
+    Ok(accepted)
 }
 
 async fn selected_session(

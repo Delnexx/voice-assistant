@@ -164,7 +164,7 @@ impl Config {
             wake_beep: env_bool("WAKE_BEEP", false),
             debug,
             wake_debug,
-            wake_silence_ms: env_u64("WAKE_SILENCE_MS", 700).clamp(200, 2_000),
+            wake_silence_ms: wake_silence_ms_from(std::env::var("WAKE_SILENCE_MS").ok().as_deref()),
             wake_timeout_secs: env_u64("WAKE_TIMEOUT_SECS", 8).clamp(2, 60),
             wake_min_rms: env_f32("WAKE_MIN_RMS", 0.01).clamp(0.0005, 0.05),
             piper_bin: env_path("PIPER_BIN", "tools/piper/piper/piper.exe"),
@@ -496,6 +496,12 @@ fn duck_level_from(raw: Option<&str>) -> f32 {
         .unwrap_or(0.25)
 }
 
+fn wake_silence_ms_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(450)
+        .clamp(200, 2_000)
+}
+
 fn env_i32(key: &str, default: i32) -> i32 {
     std::env::var(key)
         .ok()
@@ -700,6 +706,15 @@ mod tests {
         assert_eq!(duck_level_from(Some("5")), 1.0);
         assert_eq!(duck_level_from(Some("-1")), 0.0);
         assert_eq!(clamp_duck_level(f32::NAN), 0.25);
+    }
+
+    #[test]
+    fn wake_silence_defaults_to_450_and_clamps() {
+        assert_eq!(wake_silence_ms_from(None), 450);
+        assert_eq!(wake_silence_ms_from(Some("450")), 450);
+        assert_eq!(wake_silence_ms_from(Some("bad")), 450);
+        assert_eq!(wake_silence_ms_from(Some("100")), 200);
+        assert_eq!(wake_silence_ms_from(Some("5000")), 2_000);
     }
 
     #[test]

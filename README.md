@@ -477,7 +477,7 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
 | `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
 | `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
-| `WAKE_SILENCE_MS` | `700` | Silence that closes a segment, clamped to 200–2000 ms. |
+| `WAKE_SILENCE_MS` | `450` | Silence that closes a segment, clamped to 200–2000 ms. |
 | `WAKE_TIMEOUT_SECS` | `8` | Command/follow-up window, clamped to 2–60 s. |
 | `WAKE_MIN_RMS` | `0.01` | Speech gate, clamped to 0.0005–0.05. |
 | `JARVIS_DEBUG` | `0` | Verbose timestamped pipeline diagnostics (VAD, STT, LLM rounds, tools, TTS, MCP) and wake debug logs. |
@@ -615,7 +615,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 82 tests). Four
+`cargo test --release` runs the unit suite (currently 85 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

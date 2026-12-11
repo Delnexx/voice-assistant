@@ -590,9 +590,11 @@ fn timeout(
                 config::log_timestamp()
             );
         }
-        control.enabled = false;
+        // Return to idle wake-word listening. Clearing `enabled` here would
+        // permanently freeze the listener until an external resume().
         control.mode = Mode::Idle;
         control.command_deadline = None;
+        control.barge = false;
         control.epoch += 1;
     }
 }
@@ -1600,6 +1602,30 @@ mod tests {
             thread: None,
         };
         (handle, event_tx, barge_tx)
+    }
+
+    #[test]
+    fn timeout_returns_to_enabled_idle_listening() {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (barge_tx, barge_rx) = std::sync::mpsc::channel();
+        let control = Arc::new(Mutex::new(Control::new(Duration::from_secs(8), false)));
+        {
+            let mut guard = control.lock().unwrap();
+            guard.mode = Mode::Command;
+            guard.enabled = true;
+            guard.barge = true;
+            guard.command_deadline = Some(std::time::Instant::now());
+        }
+
+        super::timeout(&control, &event_tx, &barge_tx);
+
+        let guard = control.lock().unwrap();
+        assert!(guard.enabled, "timeout must keep the listener enabled");
+        assert_eq!(guard.mode, Mode::Idle);
+        assert!(!guard.barge);
+        assert!(guard.command_deadline.is_none());
+        assert!(matches!(event_rx.try_recv(), Ok(WakeEvent::Timeout)));
+        assert!(matches!(barge_rx.try_recv(), Ok(WakeEvent::Timeout)));
     }
 
     #[test]
