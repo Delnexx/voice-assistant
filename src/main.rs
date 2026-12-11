@@ -9,6 +9,7 @@ mod memory;
 mod stt;
 mod tools;
 mod tts;
+mod vision;
 mod wake;
 mod windows_media;
 

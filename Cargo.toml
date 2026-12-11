@@ -17,6 +17,7 @@ csv = "1.4.0"
 dotenvy = "0.15.7"
 futures-util = "0.3.34"
 hound = "3.5.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 rand = "0.10.4"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json", "query", "stream"] }
@@ -37,9 +38,11 @@ windows = { version = "0.62.2", features = [
     "Foundation_Collections",
     "Media_Control",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

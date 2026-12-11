@@ -13,6 +13,9 @@ pub struct Config {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
+    pub vision_url: String,
+    pub vision_api_key: String,
+    pub vision_model: String,
     pub max_tokens: u32,
     pub temperature: f64,
     pub reasoning_effort: Option<String>,
@@ -79,10 +82,21 @@ impl Config {
         let llm_key = std::env::var("LLM_API_KEY").ok();
         let opencode_key = std::env::var("OPENCODE_API_KEY").ok();
         let api_key = pick_api_key(llm_key.as_deref(), opencode_key.as_deref());
-        let base_url = std::env::var("OPENCODE_BASE_URL")
-            .unwrap_or_else(|_| "https://opencode.ai/inference/go".to_string());
+        let llm_url = std::env::var("LLM_URL").ok();
+        let opencode_url = std::env::var("OPENCODE_BASE_URL").ok();
+        let base_url = pick_string(
+            llm_url.as_deref(),
+            opencode_url.as_deref(),
+            "https://opencode.ai/inference/go",
+        );
         let model =
             std::env::var("JARVIS_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".to_string());
+        let vision_url_env = std::env::var("VISION_URL").ok();
+        let vision_key_env = std::env::var("VISION_API_KEY").ok();
+        let vision_model_env = std::env::var("VISION_MODEL").ok();
+        let vision_url = pick_string(vision_url_env.as_deref(), llm_url.as_deref(), &base_url);
+        let vision_api_key = pick_string(vision_key_env.as_deref(), Some(api_key.as_str()), "");
+        let vision_model = pick_string(vision_model_env.as_deref(), Some(model.as_str()), "");
         let wake_words = parse_wake_words(
             &std::env::var("WAKE_WORDS").unwrap_or_else(|_| "джарвис,jarvis".to_string()),
         );
@@ -99,6 +113,9 @@ impl Config {
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
+            vision_url: vision_url.trim_end_matches('/').to_string(),
+            vision_api_key,
+            vision_model,
             max_tokens: env_u64("JARVIS_MAX_TOKENS", 800).clamp(1, 32_768) as u32,
             temperature: env_f64("LLM_TEMPERATURE", 0.7).clamp(0.0, 2.0),
             reasoning_effort: match std::env::var("LLM_REASONING_EFFORT") {
@@ -217,6 +234,10 @@ impl Config {
         build_chat_url(&self.base_url)
     }
 
+    pub fn vision_chat_url(&self) -> String {
+        build_chat_url(&self.vision_url)
+    }
+
     /// Publish the active config so components built without a `&Config`
     /// handle (the Android DJ bridge) can read the same settings.
     pub fn publish(&self) {
@@ -234,6 +255,8 @@ impl Config {
             format!("JARVIS_MODEL={}", self.model),
             format!("JARVIS_MAX_TOKENS={}", self.max_tokens),
             format!("JARVIS_DB_PATH={}", self.db_path.display()),
+            format!("VISION_URL={}", self.vision_url),
+            format!("VISION_MODEL={}", self.vision_model),
             format!("LLM_TEMPERATURE={}", self.temperature),
             format!(
                 "LLM_REASONING_EFFORT={}",
@@ -272,6 +295,7 @@ impl Config {
             format!("ADB_BIN={}", self.adb_bin),
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
             secret_line("LLM_API_KEY", Some(self.api_key.as_str())),
+            secret_line("VISION_API_KEY", Some(self.vision_api_key.as_str())),
             secret_line("BRIGHTDATA_API_KEY", self.brightdata_api_key.as_deref()),
         ]
     }
@@ -295,6 +319,14 @@ fn pick_api_key(llm_key: Option<&str>, opencode_key: Option<&str>) -> String {
         Some(value) => value.trim().to_string(),
         None => opencode_key.unwrap_or_default().trim().to_string(),
     }
+}
+
+fn pick_string(primary: Option<&str>, fallback: Option<&str>, default: &str) -> String {
+    primary
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| fallback.filter(|value| !value.trim().is_empty()))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_else(|| default.trim().to_string())
 }
 
 /// Accept both OpenCode's prefixed endpoint and standard OpenAI-compatible
@@ -633,5 +665,27 @@ mod tests {
         assert_eq!(duck_level_from(Some("5")), 1.0);
         assert_eq!(duck_level_from(Some("-1")), 0.0);
         assert_eq!(clamp_duck_level(f32::NAN), 0.25);
+    }
+
+    #[test]
+    fn vision_settings_fall_back_and_mask_key() {
+        assert_eq!(
+            pick_string(Some("https://vision"), Some("https://llm"), "base"),
+            "https://vision"
+        );
+        assert_eq!(
+            pick_string(Some("   "), Some("https://llm"), "base"),
+            "https://llm"
+        );
+        assert_eq!(pick_string(None, None, "base"), "base");
+        assert_eq!(
+            pick_string(Some("vision-model"), Some("llm-model"), ""),
+            "vision-model"
+        );
+        assert_eq!(pick_string(None, Some("llm-model"), ""), "llm-model");
+
+        let line = secret_line("VISION_API_KEY", Some("vision-secret"));
+        assert_eq!(line, "VISION_API_KEY=<set>");
+        assert!(!line.contains("vision-secret"));
     }
 }

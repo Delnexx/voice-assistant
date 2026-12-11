@@ -7,13 +7,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine;
+use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use crate::aliases;
 use crate::config::Config;
+use crate::llm;
 use crate::memory;
+use crate::vision;
 use crate::windows_media;
 
 #[cfg(windows)]
@@ -328,6 +331,35 @@ pub fn schema() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "see_screen",
+                "description": "Look at the active window or the whole screen and answer a question about what is visible. Use ONLY when the user asks what is on the screen/window, asks for help with a visible error, or asks to read something on screen.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "enum": ["active_window", "screen"], "description": "active_window (default) or the whole primary screen"},
+                        "question": {"type": "string", "description": "What to inspect or explain; empty for a general description"}
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fetch_page",
+                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when search snippets are not enough and the user needs the actual page content.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "http:// or https:// URL"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "memory",
                 "description": "Long-term user memory that survives restarts: save durable facts, search/list them, or delete by id. Do not store passwords, API keys or one-off trivia.",
                 "parameters": {
@@ -521,6 +553,15 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
             .await
         }
         "media_control" => media_control(args["action"].as_str().unwrap_or("now_playing")).await,
+        "see_screen" => {
+            see_screen(
+                cfg,
+                args["target"].as_str().unwrap_or("active_window"),
+                args["question"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "fetch_page" => fetch_page(args["url"].as_str().unwrap_or("")).await,
         "memory" => memory_tool(&args),
         "notes" => notes_tool(&args),
         "timers" => timers_tool(&args),
@@ -1506,6 +1547,89 @@ async fn media_control(action: &str) -> Result<String> {
     }
 }
 
+async fn see_screen(cfg: &Config, target: &str, question: &str) -> Result<String> {
+    let target = match target {
+        "screen" => vision::CaptureTarget::Screen,
+        _ => vision::CaptureTarget::ActiveWindow,
+    };
+    let capture = vision::capture(target).await?;
+    let prompt = if question.trim().is_empty() {
+        "Опиши, что видно на экране. Если есть ошибка или непонятный текст, объясни её и подскажи решение."
+    } else {
+        question.trim()
+    };
+    let answer = llm::analyze_image(cfg, &capture.base64_jpeg, prompt).await?;
+    let title = capture.window_title.trim();
+    let title = if title.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", truncate(title, 80))
+    };
+    Ok(format!(
+        "Экран {}x{}{}:\n{answer}",
+        capture.width, capture.height, title
+    ))
+}
+
+const MAX_PAGE_BYTES: usize = 512 * 1024;
+
+async fn fetch_page(url: &str) -> Result<String> {
+    let url = validate_http_url(url)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let response = client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        anyhow::bail!("HTTP {}", response.status());
+    }
+
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let remaining = MAX_PAGE_BYTES.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if body.len() >= MAX_PAGE_BYTES {
+            break;
+        }
+    }
+
+    let text = html_to_text(&String::from_utf8_lossy(&body));
+    if text.is_empty() {
+        anyhow::bail!("страница не содержит читаемого текста");
+    }
+    Ok(format!("{url}\n{text}"))
+}
+
+fn validate_http_url(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let parsed = reqwest::Url::parse(raw).with_context(|| format!("неверный URL: {raw}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("разрешены только http/https ссылки");
+    }
+    Ok(parsed.to_string())
+}
+
+fn html_to_text(html: &str) -> String {
+    let script = Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap();
+    let style = Regex::new(r"(?is)<style\b[^>]*>.*?</style>").unwrap();
+    let noscript = Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript>").unwrap();
+    let comments = Regex::new(r"(?s)<!--.*?-->").unwrap();
+
+    let text = script.replace_all(html, " ");
+    let text = style.replace_all(&text, " ");
+    let text = noscript.replace_all(&text, " ");
+    let text = comments.replace_all(&text, " ");
+    truncate(&strip_tags(&text), 6_000)
+}
+
 fn memory_store() -> Result<&'static memory::MemoryStore> {
     memory::global().context("память не инициализирована")
 }
@@ -2098,7 +2222,7 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::local_playlist_track_with;
+    use super::{html_to_text, local_playlist_track_with, validate_http_url};
     use crate::aliases::LocalPlaylist;
 
     fn playlists() -> Vec<LocalPlaylist> {
@@ -2167,5 +2291,28 @@ mod tests {
             None
         );
         assert_eq!(local_playlist_track_with(&playlists, "Local Mix"), None);
+    }
+
+    #[test]
+    fn strips_scripts_styles_and_tags() {
+        let html = "<html><head><title>T</title><style>.x { color: red }</style>\
+                    <script>alert('x')</script></head><body>\
+                    <h1>Заголовок</h1><p>Текст &amp; ещё <b>жирный</b>.</p></body></html>";
+        let text = html_to_text(html);
+        assert!(text.contains("Заголовок"));
+        assert!(text.contains("Текст & ещё жирный"));
+        assert!(!text.contains("alert"));
+        assert!(!text.contains("color: red"));
+        assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn validates_http_urls() {
+        assert!(validate_http_url("https://example.com/a?b=1").is_ok());
+        assert!(validate_http_url("http://localhost:11434").is_ok());
+        assert!(validate_http_url("ftp://example.com").is_err());
+        assert!(validate_http_url("file:///C:/x").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("not a url").is_err());
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -367,6 +367,72 @@ fn request_body(
     body
 }
 
+fn vision_body(
+    model: &str,
+    prompt: &str,
+    image_base64: &str,
+    max_tokens: u32,
+    temperature: f64,
+    reasoning_effort: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {
+                    "url": format!("data:image/jpeg;base64,{image_base64}")
+                }}
+            ]
+        }],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    });
+    if let Some(effort) = reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    body
+}
+
+/// Send one image to the optional vision endpoint and return the text answer.
+pub async fn analyze_image(cfg: &Config, image_base64: &str, prompt: &str) -> Result<String> {
+    let body = vision_body(
+        &cfg.vision_model,
+        prompt,
+        image_base64,
+        cfg.max_tokens,
+        cfg.temperature,
+        cfg.reasoning_effort.as_deref(),
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let url = cfg.vision_chat_url();
+    let mut request = client
+        .post(&url)
+        .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1");
+    if let Some(authorization) = api_key_header(&cfg.vision_api_key) {
+        request = request.header(reqwest::header::AUTHORIZATION, authorization);
+    }
+    if wants_opencode_session(&url) {
+        request = request.header("x-opencode-session", "jarvis-voice");
+    }
+    let response = request.json(&body).send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        bail!("vision HTTP {status}: {text}");
+    }
+    let value: Value = response.json().await?;
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("vision: пустой ответ модели"))
+}
+
 fn api_key_header(api_key: &str) -> Option<String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
@@ -530,7 +596,7 @@ mod tests {
 
     use super::{
         MAX_TOOL_ROUNDS, Splitter, ToolMode, api_key_header, compact_history, parse_dsml_calls,
-        request_body, round_mode, strip_dsml, wants_opencode_session,
+        request_body, round_mode, strip_dsml, vision_body, wants_opencode_session,
     };
 
     #[test]
@@ -583,6 +649,21 @@ mod tests {
         assert_eq!(without["stream"], true);
 
         let with = request_body("test-model", &history, 800, 0.7, Some("none"));
+        assert_eq!(with["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn vision_payload_formats_image_url_and_optional_effort() {
+        let without = vision_body("vision-model", "Опиши экран", "abc123", 800, 0.7, None);
+        assert_eq!(without["model"], "vision-model");
+        assert_eq!(without["messages"][0]["content"][0]["text"], "Опиши экран");
+        assert_eq!(
+            without["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,abc123"
+        );
+        assert!(without.get("reasoning_effort").is_none());
+
+        let with = vision_body("vision-model", "Опиши", "abc", 800, 0.7, Some("none"));
         assert_eq!(with["reasoning_effort"], "none");
     }
 
