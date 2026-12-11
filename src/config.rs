@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 /// Process-wide config, published by `main`. The Android DJ bridge is built
 /// from a tool call site that has no `&Config`, so it reads this instead of
@@ -13,6 +13,9 @@ pub struct Config {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
+    pub max_tokens: u32,
+    pub temperature: f64,
+    pub reasoning_effort: Option<String>,
     pub stt_engine: String,
     pub stt_fallback_qwen: bool,
     pub gigaam_bin: PathBuf,
@@ -64,8 +67,13 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let api_key = std::env::var("OPENCODE_API_KEY")
-            .context("OPENCODE_API_KEY is not set (put it in .env)")?;
+        // LLM_API_KEY is the provider-neutral name. Older .env files keep
+        // working through OPENCODE_API_KEY. An explicitly present but empty
+        // LLM_API_KEY means "no auth" (Ollama/LM Studio), so presence wins
+        // over the legacy fallback.
+        let llm_key = std::env::var("LLM_API_KEY").ok();
+        let opencode_key = std::env::var("OPENCODE_API_KEY").ok();
+        let api_key = pick_api_key(llm_key.as_deref(), opencode_key.as_deref());
         let base_url = std::env::var("OPENCODE_BASE_URL")
             .unwrap_or_else(|_| "https://opencode.ai/inference/go".to_string());
         let model =
@@ -86,6 +94,13 @@ impl Config {
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
+            max_tokens: env_u64("JARVIS_MAX_TOKENS", 800).clamp(1, 32_768) as u32,
+            temperature: env_f64("LLM_TEMPERATURE", 0.7).clamp(0.0, 2.0),
+            reasoning_effort: match std::env::var("LLM_REASONING_EFFORT") {
+                Ok(value) if value.trim().is_empty() => None,
+                Ok(value) => Some(value.trim().to_string()),
+                Err(_) => Some("none".to_string()),
+            },
             stt_engine: std::env::var("STT_ENGINE")
                 .unwrap_or_else(|_| "gigaam".to_string())
                 .trim()
@@ -189,7 +204,7 @@ impl Config {
     }
 
     pub fn chat_url(&self) -> String {
-        format!("{}/openai/v1/chat/completions", self.base_url)
+        build_chat_url(&self.base_url)
     }
 
     /// Publish the active config so components built without a `&Config`
@@ -207,6 +222,12 @@ impl Config {
     pub fn config_report(&self) -> Vec<String> {
         vec![
             format!("JARVIS_MODEL={}", self.model),
+            format!("JARVIS_MAX_TOKENS={}", self.max_tokens),
+            format!("LLM_TEMPERATURE={}", self.temperature),
+            format!(
+                "LLM_REASONING_EFFORT={}",
+                self.reasoning_effort.as_deref().unwrap_or("<omitted>")
+            ),
             format!("STT_ENGINE={}", self.stt_engine),
             format!("STT_FALLBACK_QWEN={}", self.stt_fallback_qwen),
             format!("GIGAAM_BIN={}", self.gigaam_bin.display()),
@@ -235,7 +256,7 @@ impl Config {
             format!("WAKE_DEBUG={}", self.wake_debug),
             format!("ADB_BIN={}", self.adb_bin),
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
-            secret_line("OPENCODE_API_KEY", Some(self.api_key.as_str())),
+            secret_line("LLM_API_KEY", Some(self.api_key.as_str())),
             secret_line("BRIGHTDATA_API_KEY", self.brightdata_api_key.as_deref()),
         ]
     }
@@ -249,6 +270,28 @@ fn mask_secret(value: Option<&str>) -> &'static str {
     match value {
         Some(value) if !value.trim().is_empty() => "<set>",
         _ => "<unset>",
+    }
+}
+
+/// LLM_API_KEY wins when the variable is present (even when empty, for local
+/// endpoints); otherwise fall back to the legacy OPENCODE_API_KEY.
+fn pick_api_key(llm_key: Option<&str>, opencode_key: Option<&str>) -> String {
+    match llm_key {
+        Some(value) => value.trim().to_string(),
+        None => opencode_key.unwrap_or_default().trim().to_string(),
+    }
+}
+
+/// Accept both OpenCode's prefixed endpoint and standard OpenAI-compatible
+/// bases used by OpenAI, DeepSeek, OpenRouter, Ollama and LM Studio.
+fn build_chat_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else if base.to_ascii_lowercase().contains("opencode") {
+        format!("{base}/openai/v1/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
     }
 }
 
@@ -344,6 +387,13 @@ fn env_bool(key: &str, default: bool) -> bool {
 }
 
 fn env_f32(key: &str, default: f32) -> f32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_f64(key: &str, default: f64) -> f64 {
     std::env::var(key)
         .ok()
         .and_then(|value| value.trim().parse().ok())
@@ -496,13 +546,53 @@ mod tests {
         assert_eq!(mask_secret(Some("   ")), "<unset>");
         assert_eq!(mask_secret(None), "<unset>");
 
-        let line = secret_line("OPENCODE_API_KEY", Some("sk-live-secret"));
-        assert_eq!(line, "OPENCODE_API_KEY=<set>");
+        let line = secret_line("LLM_API_KEY", Some("sk-live-secret"));
+        assert_eq!(line, "LLM_API_KEY=<set>");
         assert!(!line.contains("sk-live-secret"));
 
         assert_eq!(
             secret_line("BRIGHTDATA_API_KEY", None),
             "BRIGHTDATA_API_KEY=<unset>"
+        );
+    }
+
+    #[test]
+    fn llm_api_key_falls_back_only_when_unset() {
+        assert_eq!(pick_api_key(Some("llm-key"), Some("old-key")), "llm-key");
+        assert_eq!(
+            pick_api_key(None, Some(" old-key ")),
+            "old-key",
+            "legacy OPENCODE_API_KEY is trimmed"
+        );
+        assert_eq!(
+            pick_api_key(Some(""), Some("old-key")),
+            "",
+            "explicit empty LLM_API_KEY disables auth for local endpoints"
+        );
+        assert_eq!(pick_api_key(None, None), "");
+    }
+
+    #[test]
+    fn chat_url_supports_cloud_and_local_bases() {
+        assert_eq!(
+            build_chat_url("https://opencode.ai/inference/go"),
+            "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_url("https://openrouter.ai/api/v1/"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_url("http://localhost:11434"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_url("http://localhost:1234/v1"),
+            "http://localhost:1234/v1/chat/completions"
         );
     }
 }
