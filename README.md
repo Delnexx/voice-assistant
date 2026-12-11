@@ -84,13 +84,15 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
   match the same configured word.
 - **Complete-utterance STT** — the wake listener cuts speech on VAD silence and
   transcribes the whole segment. There is no partial recognition.
-- **Continuous chat** — after an answer, a follow-up window opens without the
-  wake word for `WAKE_TIMEOUT_SECS`; silence returns to wake-word listening.
+- **Continuous chat** — after a spoken voice answer, a follow-up window opens
+  without the wake word for `WAKE_TIMEOUT_SECS`; silence returns to wake-word
+  listening.
 - **Barge-in** — while JARVIS is speaking, the wake listener stays active.
   The wake phrase or a stop phrase interrupts playback; a different command is
   queued as the next user turn.
-- **Manual mode** — `Enter` records from the microphone until `Enter`; at the
-  main prompt, `q`/`Q`/`Esc` quits. `Enter`/`Esc`/`Space` interrupts an answer.
+- **Keyboard controls** — `Enter` arms the command listening window without the
+  wake word, `M` toggles mute, `Space`/`Esc` interrupts speech, and `Q` quits.
+  The wake word and barge-in phrases remain available while unmuted.
 - **Spoken budget** — voice output is capped by `TTS_MAX_SENTENCES` and
   `TTS_MAX_CHARS`; explicit detail requests raise the budget to at least 8
   sentences / 1,200 characters. The console always receives the full text.
@@ -240,7 +242,9 @@ The repository keeps personal data out of source:
 ```text
 jarvis-rs/
 ├── src/
-│   ├── main.rs             # CLI, voice loop, wake/continuous/barge-in, prompt assembly
+│   ├── main.rs             # thin CLI: flags, console renderer, key forwarding
+│   ├── lib.rs              # library facade exposing the runtime modules
+│   ├── engine.rs           # headless engine: commands, events, voice loop, reminders
 │   ├── config.rs           # env loading, runtime path resolution, masked config report
 │   ├── audio.rs            # cpal capture, anti-aliased resampler, WAV I/O, diagnostics
 │   ├── wake.rs             # always-on VAD listener, STT worker, wake phrase matching
@@ -273,7 +277,9 @@ jarvis-rs/
 
 | Module | Responsibility |
 | --- | --- |
-| `main` | Hand-rolled CLI, voice state machine, TTS limiter, reminder loop, system prompt assembly. |
+| `main` | Thin CLI entry point: flags, console event renderer, crossterm key forwarding, one-shot diagnostics. |
+| `lib` | Library facade re-exporting `config`, `engine`, audio, STT/TTS, tools, MCP, memory, vision, and Windows modules. |
+| `engine` | `JarvisEngine`: typed `EngineCommand` / `EngineEvent` channels, voice loop, turn orchestration, mute/listen/interrupt/shutdown, reminders, media polling. |
 | `config` | Clamps and defaults for every environment variable; resolves relative runtime files; masks secrets for `--config`. |
 | `audio` | Captures F32/I16/U16 devices, downmixes, resamples with a second-order Butterworth low-pass, writes/reads 16 kHz WAVs. |
 | `wake` | Owns the cpal stream, VAD segmenter, bounded STT job queue, wake/filler/stop matching, barge-in event channel. |
@@ -364,30 +370,31 @@ argument list.
 | `--stt-bench` | `<wav...>` | Warm up STT, transcribe each file, print latency and text. |
 | `--stt` | `[path]` (default `test.wav`) | Transcribe one WAV. |
 | `--wake-test` | `[path]` (default `test.wav`) | Segment a WAV and print wake/command matches. |
+| `--wake-sim` | `[path]` (default `test.wav`) | Alias for `--wake-test`. |
 | `--tts-bench` | `<sentence...>` | Warm up TTS, synthesize each argument as a separate sentence, print total time. |
 | `--tts-test` | none | Warm up, speak a long test phrase, stop mid-playback, print stop latency. |
 | `--say` | `<text...>` | Speak the text and exit. |
 | `--monitor` | `[seconds]` (default `10`) | Live microphone level meter. |
+| `--mic` | `[seconds]` (default `10`) | Alias for `--monitor`. |
 | `--scan` | `[seconds]` (default `1`) | Record each input device briefly and report peak/RMS. |
+| `--list-devices` | none | List input devices without recording. |
 | `--record` | `[seconds] [path]` (defaults `3`, `rec.wav`) | Write a diagnostic WAV from the selected microphone. |
 | `--tool-search` | `<query...>` | Call `web_search` directly and print the tool result. |
+| `--mcp-test` | none | Initialize MCP servers, print exposed tool count and schemas, then exit. |
 | `--http-test` | `[url]` | Send a GET request with the browser user agent and print the status. |
 
-There is no separate `--mcp-test` flag in the current code. Use `--ask` or
-`--wav` to initialize MCP servers and watch stderr for `MCP <name>: N tools`
-or `MCP <name>: <error>`.
+There is no separate MCP socket or daemon; `--mcp-test` initializes the
+configured stdio servers and prints their exposed schemas. `--ask` and `--wav`
+also initialize MCP for the turn.
 
 ### Interactive controls
 
-| Context | Keys | Action |
-| --- | --- | --- |
-| Main prompt | `Enter` | Record manually until the next `Enter`. |
-| Main prompt | `q`, `Q`, `Esc` | Quit. |
-| Manual recording | `Enter` | Stop recording and transcribe. |
-| Manual recording | `q`, `Q`, `Esc` | Cancel recording. |
-| Waiting for a wake command | `Enter`, `Esc` | Cancel the command window. |
-| Waiting for a wake command | `q`, `Q` | Quit. |
-| Answer playback | `Enter`, `Esc`, `Space` | Interrupt the answer. |
+| Keys | Action |
+| --- | --- |
+| `Enter` | Arm or refresh the command listening window without the wake word. |
+| `Space`, `Esc` | Interrupt speech and cancel the current listening window. |
+| `M` | Toggle mute. Muting pauses the wake listener and stops active TTS. |
+| `q`, `Q` | Shut down the engine and quit. |
 
 ### Examples
 
