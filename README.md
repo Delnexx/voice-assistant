@@ -310,6 +310,7 @@ jarvis-rs --tool-search "запрос"  # проверить веб-поиск
 | Погода | Open-Meteo (без ключа, точные данные) |
 | Инструменты | до 2 поисков на вопрос, повторные запросы отсекаются, финальный ответ генерируется всегда |
 | История | только реплики диалога; дампы поиска не переносятся в следующие ходы |
+| Память | SQLite (`JARVIS_DB_PATH`): долговременные факты, заметки, таймеры/напоминания; WAL, база в `.gitignore` |
 | Программы | `apps.json` — белый список приложений |
 | Музыка | `sp.cmd`: play, очередь, плейлисты (свои/публичные), треки из плейлиста (включая локальные), альбомы с порогом уверенности, пауза/next/volume/shuffle/repeat/seek, устройства. Подборки: `play_set` → `sp build-set` (кандидаты проверяются, artist-сеты по альбомам). AI DJ: реальные промпты через `spotify_ai_dj_prompt` (ADB + Android-эмулятор/телефон), fallback — `spotify_dj` |
 | Агент | `read_file`, `write_file`, `list_dir`, `run_command` (30 с, блок-лист опасных), `open_url`; корень — `JARVIS_TOOL_ROOT` |
@@ -453,6 +454,7 @@ PIPER_LENGTH_SCALE=0.85
 PIPER_SENTENCE_SILENCE=0.05
 JARVIS_INPUT_DEVICE=your_microphone
 JARVIS_TOOL_ROOT=C:/Users/YourName
+JARVIS_DB_PATH=data/jarvis.db
 ADB_BIN=adb
 ADB_SERIAL=
 SOUNDVOLUMEVIEW_BIN=tools/soundvolumeview/SoundVolumeView.exe
@@ -484,6 +486,15 @@ BRIGHTDATA_ZONE=serp_api1
 next/prev/current и общий инструмент `media_control` используют Windows SMTC,
 поэтому срабатывают мгновенно; если Spotify-сессии нет, Spotify-команды
 откатываются на `sp.cmd`.
+
+Долговременная память, заметки и напоминания хранятся в SQLite по
+`JARVIS_DB_PATH` (по умолчанию `data/jarvis.db`, WAL). Папка `data/` и файлы
+`*.db`, `*.db-wal`, `*.db-shm` добавлены в `.gitignore` — личные записи не
+попадают в репозиторий. Инструменты `memory`, `notes`, `timers` доступны и в
+`--ask`. Фоновый планировщик напоминаний работает только в голосовом режиме:
+раз в секунду он забирает наступившие напоминания и озвучивает
+`Напоминание: <label>`, приглушая фон и временно останавливая wake-listener.
+Одноразовый `--ask` завершается сразу, не дожидаясь таймеров.
 
 `.env`, `system_prompt.txt`, `apps.json`, `mcp.json`, `aliases.json` и
 `user_context.txt` ищутся сначала в текущем каталоге, затем рядом с
@@ -596,10 +607,13 @@ jarvis-rs/
 │   ├── tts.rs       # Supertonic/Silero/Piper + префетч и очередь воспроизведения
 │   ├── llm.rs       # стриминг, tool calls, разбиение на фразы
 │   ├── mcp.rs       # MCP-клиент (rmcp)
+│   ├── memory.rs    # SQLite: память, заметки, таймеры
+│   ├── windows_media.rs # WASAPI ducking + SMTC
 │   ├── android_dj.rs # ADB-мост к AI DJ
 │   ├── audio_output.rs # смена устройства вывода (SoundVolumeView)
 │   ├── wake.rs      # фоновый wake word (VAD + GigaAM-v4)
 │   └── tools.rs     # поиск, погода, программы, музыка
+├── data/            # jarvis.db и WAL (gitignored)
 ├── tools/audio-cpp/ # audiocpp_cli + DLL для GigaAM
 ├── tools/piper/     # Piper + espeak-ng-data
 ├── tools/soundvolumeview/ # SoundVolumeView.exe

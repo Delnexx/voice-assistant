@@ -5,6 +5,7 @@ mod audio_output;
 mod config;
 mod llm;
 mod mcp;
+mod memory;
 mod stt;
 mod tools;
 mod tts;
@@ -48,6 +49,8 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+
+    memory::init_global(&cfg.db_path)?;
 
     if args.first().map(String::as_str) == Some("--tts-test") {
         let tts = Tts::spawn(cfg.clone());
@@ -367,6 +370,7 @@ async fn voice_loop(client: &reqwest::Client, cfg: &Config) -> Result<()> {
         Instant::now()
     };
     let mut pending_text: Option<String> = None;
+    let reminder_rx = spawn_reminder_loop();
 
     loop {
         history[0] = system_message();
@@ -396,12 +400,27 @@ async fn voice_loop(client: &reqwest::Client, cfg: &Config) -> Result<()> {
                 None
             };
 
-            match wait_for_input(wake.as_ref(), retry)? {
+            match wait_for_input(wake.as_ref(), retry, reminder_rx.as_ref())? {
                 Input::Quit => {
                     println!("\nПока.");
                     break;
                 }
                 Input::Retry => continue,
+                Input::Reminder(label) => {
+                    println!("Напоминание: {label}");
+                    if let Some(handle) = &wake {
+                        handle.pause();
+                    }
+                    let _duck = acquire_duck_guard(cfg).await;
+                    tts.say(&format!("Напоминание: {label}"));
+                    tts.wait_idle();
+                    tts.reset();
+                    drop(_duck);
+                    if let Some(handle) = &wake {
+                        handle.resume();
+                    }
+                    continue;
+                }
                 Input::WakeDead => {
                     if let Some(mut old) = wake.take() {
                         old.stop();
@@ -591,6 +610,7 @@ enum Input {
     Enter,
     Wake,
     Command(String),
+    Reminder(String),
     Quit,
     WakeDead,
     Retry,
@@ -614,9 +634,19 @@ enum TurnOutcome {
     BargeCommand(String),
 }
 
-fn wait_for_input(wake: Option<&wake::WakeHandle>, retry_after: Option<Instant>) -> Result<Input> {
+fn wait_for_input(
+    wake: Option<&wake::WakeHandle>,
+    retry_after: Option<Instant>,
+    reminders: Option<&std::sync::mpsc::Receiver<String>>,
+) -> Result<Input> {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind};
     loop {
+        if let Some(rx) = reminders
+            && let Ok(label) = rx.try_recv()
+        {
+            return Ok(Input::Reminder(label));
+        }
+
         if event::poll(std::time::Duration::from_millis(80))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
@@ -768,15 +798,7 @@ async fn run_voice_turn(
 
     // Duck background playback while JARVIS runs this turn. The guard owns no
     // COM pointers; a dedicated MTA thread restores exact volumes on drop.
-    let _duck = if cfg.audio_duck_enabled {
-        let level = cfg.audio_duck_level;
-        tokio::task::spawn_blocking(move || windows_media::AudioDuckGuard::acquire(level))
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    let _duck = acquire_duck_guard(cfg).await;
 
     let _ = tts.take_first_audio();
     let utterance_generation = tts.generation();
@@ -961,7 +983,12 @@ fn system_message() -> Value {
     // outside the repository and are appended as their own section.
     let context_path = config::resolve_runtime_path("user_context.txt");
     let context = std::fs::read_to_string(&context_path).unwrap_or_default();
-    let prompt = with_user_context(prompt, &context);
+    let mut prompt = with_user_context(prompt, &context);
+
+    if let Some(section) = memory_prompt_section() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
 
     let prompt = prompt.replace("{now}", &stamp);
     json!({"role": "system", "content": prompt})
@@ -975,6 +1002,63 @@ fn with_user_context(mut prompt: String, context: &str) -> String {
     prompt.push_str("\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n");
     prompt.push_str(context);
     prompt
+}
+
+async fn acquire_duck_guard(cfg: &Config) -> Option<windows_media::AudioDuckGuard> {
+    if !cfg.audio_duck_enabled {
+        return None;
+    }
+    let level = cfg.audio_duck_level;
+    tokio::task::spawn_blocking(move || windows_media::AudioDuckGuard::acquire(level))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Compact persisted-memory section for the system prompt.
+fn memory_prompt_section() -> Option<String> {
+    let store = memory::global()?;
+    let items = store.list_memories(12).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut section = String::from("### ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ\n");
+    for item in items {
+        let content = item.content.replace(['\n', '\r'], " ");
+        let category = item.category.replace(['\n', '\r'], " ");
+        section.push_str(&format!("- [{category}] {}\n", clip(&content, 200)));
+    }
+    Some(section.trim_end().to_string())
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(max).collect::<String>())
+}
+
+/// Voice-mode only: poll due reminders and send their labels to the main loop.
+fn spawn_reminder_loop() -> Option<std::sync::mpsc::Receiver<String>> {
+    let store = memory::global()?.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = chrono::Local::now().timestamp();
+            match store.due_reminders(now) {
+                Ok(reminders) => {
+                    for reminder in reminders {
+                        let _ = tx.send(reminder.label);
+                    }
+                }
+                Err(err) => eprintln!("timers: {err}"),
+            }
+        }
+    });
+    Some(rx)
 }
 
 #[cfg(test)]

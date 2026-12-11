@@ -41,6 +41,7 @@ pub struct Config {
     pub piper_voice: PathBuf,
     pub piper_voice_en: PathBuf,
     pub apps_file: PathBuf,
+    pub db_path: PathBuf,
     pub temp_dir: PathBuf,
     pub tool_root: PathBuf,
     pub soundvolumeview_bin: PathBuf,
@@ -146,6 +147,7 @@ impl Config {
             piper_voice: env_path("PIPER_VOICE", "models/ru_RU-irina-medium.onnx"),
             piper_voice_en: env_path("PIPER_VOICE_EN", "models/en_US-lessac-medium.onnx"),
             apps_file: env_path("JARVIS_APPS", "apps.json"),
+            db_path: env_path("JARVIS_DB_PATH", "data/jarvis.db"),
             tool_root: std::env::var("JARVIS_TOOL_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| {
@@ -231,6 +233,7 @@ impl Config {
         vec![
             format!("JARVIS_MODEL={}", self.model),
             format!("JARVIS_MAX_TOKENS={}", self.max_tokens),
+            format!("JARVIS_DB_PATH={}", self.db_path.display()),
             format!("LLM_TEMPERATURE={}", self.temperature),
             format!(
                 "LLM_REASONING_EFFORT={}",
