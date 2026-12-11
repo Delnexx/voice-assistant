@@ -317,6 +317,8 @@ jarvis-rs --tool-search "запрос"  # проверить веб-поиск
 | Звук | `audio_output`: список устройств, `system` или отдельное приложение → наушники/колонки через SoundVolumeView |
 | Ducking | WASAPI: активные сессии приложения (кроме JARVIS и system sounds) приглушаются на время голосового хода и восстанавливаются до точных исходных значений |
 | Медиа | Windows SMTC: `media_control` (`now_playing`, play/pause/toggle/next/previous); Spotify-команды сначала идут через SMTC, при отсутствии Spotify-сессии — через `sp.cmd` |
+| Зрение | `see_screen`: захват активного окна/экрана, downscale до 1280 px, JPEG → vision LLM (`VISION_*`, fallback на LLM); только по просьбе пользователя |
+| Веб-страницы | `fetch_page`: полный текст http/https-страницы (10 с, 512 КБ, без script/style) вместо одних сниппетов |
 | MCP | официальный `rmcp 3.x`, stdio-серверы из локального `mcp.json` (пример — `mcp.example.json`); инструменты `mcp__server__tool` |
 
 AI DJ — клиентская фича Spotify: публичного API для текстовых промптов нет.
@@ -390,7 +392,9 @@ Thinking у модели отключён по умолчанию: `LLM_REASONIN
 ### Провайдеры LLM
 
 JARVIS говорит с любым OpenAI-совместимым endpoint. `OPENCODE_BASE_URL` — это
-базовый URL без `/chat/completions`; итоговый путь собирается автоматически:
+базовый URL без `/chat/completions`; итоговый путь собирается автоматически.
+`LLM_URL` — алиас с приоритетом, если он задан (удобно для не-OpenCode
+провайдеров); `VISION_URL` при отсутствии наследует его.
 
 - OpenCode Go: `https://opencode.ai/inference/go` → `/openai/v1/chat/completions`
 - DeepSeek: `https://api.deepseek.com` → `/v1/chat/completions`
@@ -410,6 +414,14 @@ JARVIS говорит с любым OpenAI-совместимым endpoint. `OPE
 локальных серверов, которые не знают такой параметр. Заголовок
 `x-opencode-session` отправляется только на URL, содержащий `opencode`.
 
+Multimodal-модель для `see_screen` настраивается отдельно:
+`VISION_URL` (иначе `LLM_URL`/`OPENCODE_BASE_URL`), `VISION_MODEL` (иначе
+`JARVIS_MODEL`) и `VISION_API_KEY` (иначе основной LLM-ключ; в `--config`
+показывается только `<set>`/`<unset>`). `see_screen` вызывается только по
+просьбе «что на экране/в окне»; снимок уходит на указанный vision-endpoint.
+`fetch_page` читает полный текст http/https-страницы (10 с, до 512 КБ, без
+script/style) для случаев, когда сниппетов поиска мало.
+
 `.env`:
 
 ```ini
@@ -419,6 +431,9 @@ JARVIS_MODEL=deepseek-v4.1-flash
 JARVIS_MAX_TOKENS=800
 LLM_TEMPERATURE=0.7
 LLM_REASONING_EFFORT=none
+VISION_URL=
+VISION_MODEL=
+VISION_API_KEY=
 STT_ENGINE=gigaam
 STT_FALLBACK_QWEN=1
 GIGAAM_BIN=tools/audio-cpp/audiocpp_cli.exe
@@ -608,6 +623,7 @@ jarvis-rs/
 │   ├── llm.rs       # стриминг, tool calls, разбиение на фразы
 │   ├── mcp.rs       # MCP-клиент (rmcp)
 │   ├── memory.rs    # SQLite: память, заметки, таймеры
+│   ├── vision.rs    # захват окна/экрана + JPEG для vision LLM
 │   ├── windows_media.rs # WASAPI ducking + SMTC
 │   ├── android_dj.rs # ADB-мост к AI DJ
 │   ├── audio_output.rs # смена устройства вывода (SoundVolumeView)
