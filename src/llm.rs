@@ -40,6 +40,8 @@ pub struct ToolCallMetrics {
 pub struct LlmTurnMetrics {
     pub rounds: Vec<LlmRoundMetrics>,
     pub tools: Vec<ToolCallMetrics>,
+    #[serde(default)]
+    pub started_media: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,9 +145,19 @@ impl Splitter {
             let long = self.buf.chars().count() > 240;
             // Do not end a phrase on the dot inside "7.42" or "18.11.2026".
             let decimal_dot = ch == '.' && prev.is_some_and(|c| c.is_ascii_digit());
-            // One synthesis per sentence: splitting on every comma made the
-            // voice pause between clauses while the next WAV was generated.
-            if (matches!(ch, '.' | '!' | '?' | '…' | '\n') && !decimal_dot) || long {
+            // Long clauses are split at a punctuation mark followed by
+            // whitespace so TTS can start before a huge sentence completes.
+            let clause_end = ch.is_whitespace()
+                && self.buf.chars().count() >= 95
+                && self
+                    .buf
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, ',' | ';' | ':' | '—'));
+            if clause_end && self.buf.trim().chars().count() >= 20 {
+                self.emit(say);
+            } else if (matches!(ch, '.' | '!' | '?' | '…' | '\n') && !decimal_dot) || long {
                 if self.buf.trim().chars().count() >= 8 {
                     self.emit(say);
                 }
@@ -261,6 +273,17 @@ pub async fn run_turn_with_callbacks(
     run_turn_with_metrics(client, cfg, history, callbacks, interrupted)
         .await
         .0
+}
+
+fn call_starts_media(name: &str, raw_args: &str) -> bool {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+    match name {
+        "play_music" | "play_playlist" | "play_playlist_track" => true,
+        "play_set" => !args["queue_only"].as_bool().unwrap_or(false),
+        "spotify_control" => matches!(args["command"].as_str(), Some("resume" | "play")),
+        "media_control" => matches!(args["action"].as_str(), Some("play")),
+        _ => false,
+    }
 }
 
 pub async fn run_turn_with_metrics(
@@ -390,6 +413,11 @@ pub async fn run_turn_with_metrics(
                     capture_ms: outcome.capture_ms,
                     vision_http_ms: outcome.vision_http_ms,
                 });
+                if !outcome.output.starts_with("Ошибка инструмента")
+                    && call_starts_media(&call.name, &call.args)
+                {
+                    metrics.started_media = true;
+                }
                 outcome.output
             } else {
                 "Этот запрос уже выполнялся в текущем ходе. Используй уже полученные данные и ответь пользователю.".to_string()
@@ -847,6 +875,21 @@ mod tests {
     }
 
     #[test]
+    fn splitter_splits_long_clauses_at_punctuation() {
+        let mut splitter = Splitter::new();
+        let parts = std::cell::RefCell::new(Vec::new());
+        let text = "Это довольно длинная фраза, которая должна разбиться на части, чтобы синтез речи начался раньше, и голос не ждал конца всего предложения.";
+        for chunk in text.chars() {
+            splitter.push(&chunk.to_string(), &|part| {
+                parts.borrow_mut().push(part.to_string())
+            });
+        }
+        splitter.flush(&|part| parts.borrow_mut().push(part.to_string()));
+        let parts = parts.into_inner();
+        assert!(parts.len() >= 2, "long clause should split, got {parts:?}");
+    }
+
+    #[test]
     fn splitter_never_speaks_partial_dsml_tags() {
         let mut splitter = Splitter::new();
         let parts = std::cell::RefCell::new(Vec::new());
@@ -1041,6 +1084,34 @@ mod tests {
         assert_eq!(calls[0].name, "play_playlist");
         assert!(calls[0].args.contains("Local Mix"));
         assert_eq!(strip_dsml(&text), "");
+    }
+
+    #[test]
+    fn call_starts_media_detection() {
+        assert!(super::call_starts_media("play_music", "{}"));
+        assert!(super::call_starts_media("play_playlist", "{}"));
+        assert!(super::call_starts_media("play_playlist_track", "{}"));
+        assert!(super::call_starts_media("play_set", "{}"));
+        assert!(!super::call_starts_media(
+            "play_set",
+            r#"{"queue_only":true}"#
+        ));
+        assert!(super::call_starts_media(
+            "spotify_control",
+            r#"{"command":"resume"}"#
+        ));
+        assert!(!super::call_starts_media(
+            "spotify_control",
+            r#"{"command":"pause"}"#
+        ));
+        assert!(super::call_starts_media(
+            "media_control",
+            r#"{"action":"play"}"#
+        ));
+        assert!(!super::call_starts_media(
+            "media_control",
+            r#"{"action":"pause"}"#
+        ));
     }
 
     #[tokio::test]

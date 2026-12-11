@@ -146,16 +146,17 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
   (`блокнот` -> `notepad`, `хром` -> `chrome`, `телега` -> `telegram`, and
   similar), and discovery is cached for 120 seconds. An empty name or `list`
   returns available apps.
-- **`window_control`** — `active`, `list`, `list_monitors`,
-  `focus`, `minimize`, `minimize_all`, `maximize`, `restore`, `close`, and
-  `move_to_monitor` by title or process substring. Windows carry a monitor
-  index; `move_to_monitor` fits a window into the target monitor's `rcWork`
-  and can maximize it. Visible secondary windows of the same process are
-  minimized/closed together when appropriate. `close` posts `WM_CLOSE` and is
-  only used on an explicit user request.
-- **`pc_map`** — fast local map: environment passport, live windows with
+- **`window_control`** - `active`, `list`, `list_monitors`,
+  `focus`, `minimize`, `minimize_all`, `maximize`, `restore`, `close`,
+  `move_to_monitor`, and `tile`/`snap` by title or process substring.
+  Windows carry a monitor index and measured bounds; DPI/DWM-aware tiling
+  supports `full`, halves, and quarters on any monitor. Visible secondary
+  windows of the same process are minimized/closed together when appropriate.
+  `close` posts `WM_CLOSE` and is only used on an explicit user request.
+- **`pc_map`** - fast local map: environment passport, live windows with
   monitor index, monitors, installed apps, configured folders, and personal
-  macros.
+  macros. `action=rescan` regenerates `pc_map.json`; the file is also
+  auto-generated on first startup when missing.
 - **`clipboard`** — read or write text through `arboard`.
 - **`system_info`** — CPU usage and core count, RAM used/total, free/total
   space per volume, and top-5 processes by memory and CPU through `sysinfo`.
@@ -185,8 +186,10 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
 - File tools are confined to `JARVIS_TOOL_ROOT` (default `%USERPROFILE%`):
   `read_file` returns up to 20,000 characters, `write_file` is capped at
   100 KB, and `list_dir` lists only inside the root.
-- `run_command` runs through `cmd.exe` with UTF-8 code page, a 30 s timeout,
-  and a small dangerous-command block list. `open_url` accepts only HTTP/HTTPS.
+- `run_command` defaults to PowerShell (`powershell.exe -NoProfile
+  -NonInteractive -EncodedCommand`, UTF-16LE) with `shell=cmd` available for
+  batch syntax. Commands have a 30 s timeout and a small dangerous-command
+  block list. `-NoExit` is rejected. `open_url` accepts only HTTP/HTTPS.
 
 ### MCP
 
@@ -201,6 +204,9 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
   `allowedTools`, and `disabled`.
 - Startup diagnostics go to stderr: `MCP <name>: N tools` on success,
   `MCP <name>: <error>` on failure.
+- `mcp.example.json` includes an optional Spotify MCP server driven by `uvx`
+  (`--from spotify-mcp spotify-mcp`). Set `SPOTIFY_CLIENT_ID` and
+  `SPOTIFY_CLIENT_SECRET` in `.env` or the shell before enabling it.
 
 ### Personal overrides
 
@@ -216,7 +222,8 @@ The repository keeps personal data out of source:
 
 `system_prompt.txt` is tracked and can be edited while JARVIS runs.
 `apps.json` is a tracked alias template and can be replaced locally.
-`pc_map.example.json` is tracked; copy it to `pc_map.json` for a personal map.
+`pc_map.json` is auto-generated on first startup when missing and can be
+refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 
 ### Built-in tool reference
 
@@ -456,7 +463,7 @@ Relative runtime paths are resolved in this order:
 | `OPENCODE_BASE_URL` | `https://opencode.ai/inference/go` | Base URL when `LLM_URL` is unset. |
 | `JARVIS_MODEL` | `deepseek-v4.1-flash` | Chat model. |
 | `JARVIS_MAX_TOKENS` | `800` | Max output tokens, clamped to 1–32768. |
-| `LLM_TEMPERATURE` | `0.7` | Clamped to 0–2. |
+| `LLM_TEMPERATURE` | `0.2` | Clamped to 0.0–1.5. |
 | `LLM_REASONING_EFFORT` | `none` | Empty value omits the field entirely. |
 | `VISION_URL` | LLM URL | Optional vision base URL. |
 | `VISION_API_KEY` | LLM key | Optional vision key. |
@@ -490,10 +497,12 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `WAKE_ENABLED` | `1` | Always-on wake listener. |
 | `CONTINUOUS_CHAT` | `1` | Follow-up window without the wake word. |
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
-| `BARGE_IN_MIN_RMS` | `0.015` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
+| `BARGE_IN_MIN_RMS` | `0.09` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
 | `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
 | `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
 | `WAKE_SILENCE_MS` | `450` | Silence that closes a segment, clamped to 200–2000 ms. |
+| `WAKE_MAX_SEGMENT_SECS` | `0` | Maximum VAD segment length; `0` means unlimited, otherwise up to 600 s. |
+| `WAKE_VAD_MODE` | `aggressive` | `quality`, `low_bitrate`, `aggressive`, or `very_aggressive`. |
 | `WAKE_TIMEOUT_SECS` | `8` | Command/follow-up window, clamped to 2–60 s. |
 | `WAKE_MIN_RMS` | `0.01` | Speech gate, clamped to 0.0005–0.05. |
 | `JARVIS_DEBUG` | `0` | Verbose timestamped pipeline diagnostics (VAD, STT, LLM rounds, tools, TTS, MCP) and wake debug logs. |
@@ -579,6 +588,14 @@ Example `mcp.json`:
       "callTimeoutSecs": 30,
       "allowedTools": ["read_file", "list_directory"],
       "disabled": false
+    },
+    "spotify": {
+      "command": "uvx",
+      "args": ["--from", "spotify-mcp", "spotify-mcp"],
+      "env": {
+        "SPOTIFY_CLIENT_ID": "${SPOTIFY_CLIENT_ID}",
+        "SPOTIFY_CLIENT_SECRET": "${SPOTIFY_CLIENT_SECRET}"
+      }
     }
   }
 }
@@ -633,7 +650,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 99 tests). Four
+`cargo test --release` runs the unit suite (currently 106 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

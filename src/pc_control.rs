@@ -2,15 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, System};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
@@ -20,6 +21,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
@@ -62,6 +66,8 @@ pub struct WindowInfo {
     pub process: String,
     /// 1-based monitor index from `list_monitors`, or 0 when unknown.
     pub monitor: u32,
+    /// Last measured window rectangle (left, top, right, bottom), if known.
+    pub bounds: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +102,7 @@ impl MonitorInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct PcMacro {
     pub name: String,
     #[serde(default)]
@@ -104,7 +110,7 @@ pub struct PcMacro {
     pub command: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct PcMap {
     #[serde(default)]
     pub folders: HashMap<String, String>,
@@ -125,6 +131,9 @@ pub enum WindowActionOutcome {
     Ambiguous(Vec<WindowInfo>),
     NotFound,
 }
+
+static PC_MAP: OnceLock<RwLock<&'static PcMap>> = OnceLock::new();
+static PC_PASSPORT: OnceLock<RwLock<&'static str>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct DiskInfo {
@@ -173,24 +182,247 @@ fn normalize_app_name(name: &str) -> String {
 
 /// Optional personal PC map. Missing or invalid files fall back to an empty map.
 pub fn pc_map() -> &'static PcMap {
-    static MAP: OnceLock<PcMap> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let path = crate::config::resolve_runtime_path("pc_map.json");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return PcMap::default();
-        };
-        match parse_pc_map(&raw) {
-            Ok(map) => map,
-            Err(err) => {
-                eprintln!("pc_map.json: {err}; personal PC map disabled");
-                PcMap::default()
-            }
+    let lock = PC_MAP.get_or_init(|| RwLock::new(Box::leak(Box::new(load_pc_map()))));
+    lock.read()
+        .map(|map| *map)
+        .unwrap_or_else(|poisoned| *poisoned.into_inner())
+}
+
+fn load_pc_map() -> PcMap {
+    let path = crate::config::resolve_runtime_path("pc_map.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return PcMap::default();
+    };
+    match parse_pc_map(&raw) {
+        Ok(map) => map,
+        Err(err) => {
+            eprintln!("pc_map.json: {err}; personal PC map disabled");
+            PcMap::default()
         }
-    })
+    }
+}
+
+fn publish_pc_map(map: PcMap) {
+    let lock = PC_MAP.get_or_init(|| RwLock::new(Box::leak(Box::new(PcMap::default()))));
+    // Rescans are rare; leaking the previous map keeps `pc_map()` call sites
+    // borrowing a stable static reference without locking on every read.
+    if let Ok(mut slot) = lock.write() {
+        *slot = Box::leak(Box::new(map));
+    }
 }
 
 fn parse_pc_map(raw: &str) -> Result<PcMap, serde_json::Error> {
     serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+}
+
+fn playlist_hints_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        let Some(position) = lower.find("плейлист").or_else(|| lower.find("playlist"))
+        else {
+            continue;
+        };
+        let rest = line[position..]
+            .split_once(':')
+            .or_else(|| line[position..].split_once('—'))
+            .or_else(|| line[position..].split_once('='))
+            .map(|(_, value)| value)
+            .unwrap_or("");
+        for item in rest.split([',', ';']) {
+            let name = item.trim().trim_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '«' | '»' | '“' | '”')
+            });
+            if (2..=80).contains(&name.chars().count()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn standard_folders() -> Vec<(String, PathBuf)> {
+    let home = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\user"));
+    [
+        ("Desktop", "Desktop"),
+        ("Downloads", "Downloads"),
+        ("Documents", "Documents"),
+    ]
+    .into_iter()
+    .map(|(label, folder)| (label.to_string(), home.join(folder)))
+    .collect()
+}
+
+fn top_level_folders() -> Vec<(String, PathBuf)> {
+    let home = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\user"));
+    let skip = [
+        "AppData",
+        "Desktop",
+        "Downloads",
+        "Documents",
+        "Music",
+        "Pictures",
+        "Videos",
+        "OneDrive",
+        "Application Data",
+        "Cookies",
+        "Local Settings",
+        "My Documents",
+        "NetHood",
+        "PrintHood",
+        "Recent",
+        "SendTo",
+        "Start Menu",
+        "Templates",
+    ];
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&home) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || skip.iter().any(|item| item.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.push((name.to_lowercase(), path));
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn detected_pc_map() -> PcMap {
+    let mut folders = HashMap::new();
+    for (name, path) in standard_folders().into_iter().chain(top_level_folders()) {
+        folders.insert(name, path.to_string_lossy().to_string());
+    }
+
+    let mut apps = HashMap::new();
+    for app in discover_apps(Vec::new()).into_iter().take(80) {
+        if !app.name.trim().is_empty() && !app.target.trim().is_empty() {
+            apps.insert(app.name, app.target);
+        }
+    }
+
+    let mut playlists = Vec::new();
+    for playlist in &crate::aliases::load().local_playlists {
+        if !playlist.playlist.trim().is_empty() {
+            playlists.push(playlist.playlist.clone());
+        }
+    }
+    if let Ok(context) =
+        std::fs::read_to_string(crate::config::resolve_runtime_path("user_context.txt"))
+    {
+        playlists.extend(playlist_hints_from_text(&context));
+    }
+    playlists.sort();
+    playlists.dedup();
+
+    let mut notes = Vec::new();
+    if let Ok(monitors) = monitors_blocking() {
+        for monitor in monitors {
+            notes.push(format!(
+                "Monitor #{}: {}x{} work={}x{} primary={}",
+                monitor.index,
+                monitor.width(),
+                monitor.height(),
+                monitor.work_width(),
+                monitor.work_height(),
+                monitor.primary
+            ));
+        }
+    }
+
+    PcMap {
+        folders,
+        apps,
+        playlists,
+        macros: Vec::new(),
+        notes,
+    }
+}
+
+fn merge_maps(mut existing: PcMap, detected: PcMap) -> PcMap {
+    for (name, path) in detected.folders {
+        existing.folders.entry(name).or_insert(path);
+    }
+    for (name, target) in detected.apps {
+        existing.apps.entry(name).or_insert(target);
+    }
+    for playlist in detected.playlists {
+        if !existing
+            .playlists
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&playlist))
+        {
+            existing.playlists.push(playlist);
+        }
+    }
+    // Generated monitor notes are refreshed; user notes are preserved.
+    existing.notes.retain(|note| !note.starts_with("Monitor #"));
+    for note in detected.notes {
+        if !existing.notes.contains(&note) {
+            existing.notes.push(note);
+        }
+    }
+    existing
+}
+
+fn write_pc_map_at(path: &Path, force: bool, detected: PcMap) -> Result<PcMap> {
+    if path.exists() && !force {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        return Ok(parse_pc_map(&raw).unwrap_or_default());
+    }
+    let map = if path.exists() {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        match parse_pc_map(&raw) {
+            Ok(existing) => merge_maps(existing, detected),
+            Err(err) => {
+                eprintln!("pc_map.json: {err}; regenerating");
+                detected
+            }
+        }
+    } else {
+        detected
+    };
+    let json = serde_json::to_string_pretty(&map)?;
+    std::fs::write(path, json)
+        .with_context(|| format!("не удалось сохранить {}", path.display()))?;
+    Ok(map)
+}
+
+fn generate_pc_map(force: bool) -> Result<PathBuf> {
+    let path = crate::config::resolve_runtime_path("pc_map.json");
+    if path.exists() && !force {
+        return Ok(path);
+    }
+    let map = write_pc_map_at(&path, force, detected_pc_map())?;
+    publish_pc_map(map);
+    refresh_environment_passport();
+    Ok(path)
+}
+
+/// Create `pc_map.json` on first startup when it does not exist yet.
+pub fn auto_generate_pc_map() -> Result<PathBuf> {
+    generate_pc_map(false)
+}
+
+/// Regenerate/merge `pc_map.json` with fresh folders, apps, monitors and
+/// playlists. Existing user macros/notes are preserved.
+pub fn rescan_pc_map() -> Result<PathBuf> {
+    generate_pc_map(true)
 }
 
 /// Russian-to-Latin transliteration used for STT names. It is intentionally
@@ -759,7 +991,15 @@ unsafe extern "system" fn enum_monitor(
     BOOL(1)
 }
 
+fn ensure_dpi_aware() {
+    static DPI: OnceLock<()> = OnceLock::new();
+    DPI.get_or_init(|| unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
+}
+
 fn monitors_blocking() -> Result<Vec<MonitorInfo>> {
+    ensure_dpi_aware();
     let mut monitors = Vec::new();
     let ok = unsafe {
         EnumDisplayMonitors(
@@ -842,6 +1082,8 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
                         title,
                         process: window_process(hwnd),
                         monitor,
+                        bounds: window_rect(hwnd)
+                            .map(|rect| (rect.left, rect.top, rect.right, rect.bottom)),
                     },
                 ));
             }
@@ -851,6 +1093,7 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 fn enumerate_windows() -> Result<Vec<(HWND, WindowInfo)>> {
+    ensure_dpi_aware();
     let mut context = EnumWindowContext {
         windows: Vec::new(),
         monitors: monitors_blocking()?,
@@ -875,6 +1118,7 @@ fn active_window_blocking() -> Result<WindowInfo> {
     let monitor = window_rect(hwnd)
         .map(|rect| monitor_index_for_rect(&monitors, &rect))
         .unwrap_or(0);
+    let bounds = window_rect(hwnd).map(|rect| (rect.left, rect.top, rect.right, rect.bottom));
     Ok(WindowInfo {
         title: if title.trim().is_empty() {
             "(без заголовка)".to_string()
@@ -883,6 +1127,7 @@ fn active_window_blocking() -> Result<WindowInfo> {
         },
         process,
         monitor,
+        bounds,
     })
 }
 
@@ -988,14 +1233,15 @@ pub async fn minimize_all_windows() -> Result<Vec<WindowInfo>> {
     .map_err(|err| anyhow!("minimize all task: {err}"))?
 }
 
-/// Move the best matching window to a 1-based monitor and fit it to that
-/// monitor's work area (optionally maximizing).
+/// Move the best matching window to a 1-based monitor and apply a layout.
 pub async fn move_window_to_monitor(
     query: &str,
     monitor: u32,
+    layout: &str,
     maximize: bool,
 ) -> Result<WindowActionOutcome> {
     let query = query.trim().to_string();
+    let layout = layout.to_string();
     tokio::task::spawn_blocking(move || {
         if query.is_empty() {
             bail!("нужен query: часть заголовка или имени процесса");
@@ -1008,63 +1254,204 @@ pub async fn move_window_to_monitor(
             bail!("монитор {monitor} не найден (всего {})", monitors.len());
         };
         let windows = enumerate_windows()?;
-        let mut matches: Vec<(HWND, WindowInfo)> = windows
+        let matches: Vec<(HWND, WindowInfo)> = windows
             .into_iter()
             .filter(|(_, info)| window_matches(&query, info))
             .collect();
-        if matches.is_empty() {
-            return Ok(WindowActionOutcome::NotFound);
-        }
-        let exact_query = normalize_for_match(&query);
-        if let Some(index) = matches
-            .iter()
-            .position(|(_, info)| normalize_for_match(&info.title) == exact_query)
-        {
-            let (hwnd, info) = matches.remove(index);
-            return place_window_on_monitor(hwnd, info, target, maximize);
-        }
-        if matches.len() > 1 {
-            let same_process = matches.iter().all(|(_, info)| {
-                !info.process.is_empty()
-                    && normalize_for_match(&info.process)
-                        == normalize_for_match(&matches[0].1.process)
-            });
-            if !same_process {
-                matches.truncate(10);
-                return Ok(WindowActionOutcome::Ambiguous(
-                    matches.into_iter().map(|(_, info)| info).collect(),
-                ));
-            }
-        }
-        let (hwnd, info) = matches.remove(0);
-        place_window_on_monitor(hwnd, info, target, maximize)
+        let (hwnd, info) = match pick_window(&query, matches) {
+            Ok(found) => found,
+            Err(outcome) => return Ok(outcome),
+        };
+        tile_window_on_monitor(hwnd, info, target, &layout, maximize)
     })
     .await
     .map_err(|err| anyhow!("move to monitor task: {err}"))?
 }
 
-fn place_window_on_monitor(
+/// Tile the best matching window using a layout. Without a monitor index the
+/// window stays on its current monitor.
+pub async fn tile_window(
+    query: &str,
+    layout: &str,
+    monitor: Option<u32>,
+) -> Result<WindowActionOutcome> {
+    let query = query.trim().to_string();
+    let layout = layout.to_string();
+    tokio::task::spawn_blocking(move || {
+        if query.is_empty() {
+            bail!("нужен query: часть заголовка или имени процесса");
+        }
+        let monitors = monitors_blocking()?;
+        let windows = enumerate_windows()?;
+        let matches: Vec<(HWND, WindowInfo)> = windows
+            .into_iter()
+            .filter(|(_, info)| window_matches(&query, info))
+            .collect();
+        let (hwnd, info) = match pick_window(&query, matches) {
+            Ok(found) => found,
+            Err(outcome) => return Ok(outcome),
+        };
+        let wanted = monitor.unwrap_or(info.monitor);
+        let target = monitors
+            .iter()
+            .find(|item| item.index == wanted)
+            .or_else(|| monitors.iter().find(|item| item.primary))
+            .or_else(|| monitors.first())
+            .context("мониторы не найдены")?;
+        tile_window_on_monitor(hwnd, info, target, &layout, false)
+    })
+    .await
+    .map_err(|err| anyhow!("tile window task: {err}"))?
+}
+
+fn pick_window(
+    query: &str,
+    mut matches: Vec<(HWND, WindowInfo)>,
+) -> std::result::Result<(HWND, WindowInfo), WindowActionOutcome> {
+    if matches.is_empty() {
+        return Err(WindowActionOutcome::NotFound);
+    }
+    let exact_query = normalize_for_match(query);
+    if let Some(index) = matches
+        .iter()
+        .position(|(_, info)| normalize_for_match(&info.title) == exact_query)
+    {
+        return Ok(matches.remove(index));
+    }
+    if matches.len() > 1 {
+        let same_process = matches.iter().all(|(_, info)| {
+            !info.process.is_empty()
+                && normalize_for_match(&info.process) == normalize_for_match(&matches[0].1.process)
+        });
+        if !same_process {
+            matches.truncate(10);
+            return Err(WindowActionOutcome::Ambiguous(
+                matches.into_iter().map(|(_, info)| info).collect(),
+            ));
+        }
+    }
+    Ok(matches.remove(0))
+}
+
+fn tiling_rect(work: RECT, layout: &str) -> Result<RECT> {
+    let width = work.right - work.left;
+    let height = work.bottom - work.top;
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let rect = match layout {
+        "full" => RECT {
+            left: work.left,
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
+        },
+        "left_half" => RECT {
+            left: work.left,
+            top: work.top,
+            right: work.left + half_w,
+            bottom: work.bottom,
+        },
+        "right_half" => RECT {
+            left: work.left + half_w,
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
+        },
+        "top_left" => RECT {
+            left: work.left,
+            top: work.top,
+            right: work.left + half_w,
+            bottom: work.top + half_h,
+        },
+        "top_right" => RECT {
+            left: work.left + half_w,
+            top: work.top,
+            right: work.right,
+            bottom: work.top + half_h,
+        },
+        "bottom_left" => RECT {
+            left: work.left,
+            top: work.top + half_h,
+            right: work.left + half_w,
+            bottom: work.bottom,
+        },
+        "bottom_right" => RECT {
+            left: work.left + half_w,
+            top: work.top + half_h,
+            right: work.right,
+            bottom: work.bottom,
+        },
+        other => bail!("неизвестный layout: {other}"),
+    };
+    Ok(rect)
+}
+
+fn compensate_dwm_borders(window_rect: RECT, visible_rect: RECT, target: RECT) -> RECT {
+    let left_border = visible_rect.left - window_rect.left;
+    let top_border = visible_rect.top - window_rect.top;
+    let right_border = window_rect.right - visible_rect.right;
+    let bottom_border = window_rect.bottom - visible_rect.bottom;
+    RECT {
+        left: target.left - left_border,
+        top: target.top - top_border,
+        right: target.right + right_border,
+        bottom: target.bottom + bottom_border,
+    }
+}
+
+fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .ok()?;
+    }
+    Some(rect)
+}
+
+fn tile_window_on_monitor(
     hwnd: HWND,
     mut info: WindowInfo,
     target: &MonitorInfo,
+    layout: &str,
     maximize: bool,
 ) -> Result<WindowActionOutcome> {
+    ensure_dpi_aware();
+    let work = RECT {
+        left: target.work_left,
+        top: target.work_top,
+        right: target.work_right,
+        bottom: target.work_bottom,
+    };
+    let target_rect = tiling_rect(work, layout)?;
     unsafe {
         let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    let current = window_rect(hwnd).context("не удалось прочитать окно")?;
+    let visible = visible_window_rect(hwnd).unwrap_or(current);
+    let adjusted = compensate_dwm_borders(current, visible, target_rect);
+    unsafe {
         SetWindowPos(
             hwnd,
             None,
-            target.work_left,
-            target.work_top,
-            target.work_width(),
-            target.work_height(),
+            adjusted.left,
+            adjusted.top,
+            adjusted.right - adjusted.left,
+            adjusted.bottom - adjusted.top,
             SWP_NOZORDER | SWP_NOACTIVATE,
         )?;
         if maximize {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }
     }
-    info.monitor = target.index;
+    let actual = window_rect(hwnd).unwrap_or(adjusted);
+    let monitors = monitors_blocking().unwrap_or_default();
+    info.monitor = monitor_index_for_rect(&monitors, &actual);
+    info.bounds = Some((actual.left, actual.top, actual.right, actual.bottom));
     Ok(WindowActionOutcome::Done(info))
 }
 
@@ -1348,26 +1735,39 @@ fn format_environment_passport(
     out.trim_end().to_string()
 }
 
+fn build_environment_passport() -> String {
+    let user = username();
+    let home = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\user"));
+    let folders = [
+        ("Desktop", home.join("Desktop")),
+        ("Downloads", home.join("Downloads")),
+        ("Documents", home.join("Documents")),
+    ]
+    .into_iter()
+    .map(|(name, path)| (name.to_string(), path))
+    .collect::<Vec<_>>();
+    let disks = disks_snapshot();
+    let monitors = monitors_blocking().unwrap_or_default();
+    format_environment_passport(&user, &folders, &disks, &monitors, pc_map())
+}
+
 /// Compact, process-wide cached PC context for the live system prompt.
 pub fn environment_passport() -> &'static str {
-    static PASSPORT: OnceLock<String> = OnceLock::new();
-    PASSPORT.get_or_init(|| {
-        let user = username();
-        let home = std::env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\user"));
-        let folders = [
-            ("Desktop", home.join("Desktop")),
-            ("Downloads", home.join("Downloads")),
-            ("Documents", home.join("Documents")),
-        ]
-        .into_iter()
-        .map(|(name, path)| (name.to_string(), path))
-        .collect::<Vec<_>>();
-        let disks = disks_snapshot();
-        let monitors = monitors_blocking().unwrap_or_default();
-        format_environment_passport(&user, &folders, &disks, &monitors, pc_map())
-    })
+    let lock = PC_PASSPORT
+        .get_or_init(|| RwLock::new(Box::leak(build_environment_passport().into_boxed_str())));
+    lock.read()
+        .map(|value| *value)
+        .unwrap_or_else(|poisoned| *poisoned.into_inner())
+}
+
+fn refresh_environment_passport() {
+    let lock = PC_PASSPORT
+        .get_or_init(|| RwLock::new(Box::leak(build_environment_passport().into_boxed_str())));
+    if let Ok(mut slot) = lock.write() {
+        *slot = Box::leak(build_environment_passport().into_boxed_str());
+    }
 }
 
 #[cfg(test)]
@@ -1425,6 +1825,7 @@ mod tests {
             title: "Visual Studio Code".to_string(),
             process: "Code.exe".to_string(),
             monitor: 1,
+            bounds: None,
         };
         assert!(window_matches("visual", &window));
         assert!(window_matches("code.exe", &window));
@@ -1456,6 +1857,8 @@ mod tests {
     fn fuzzy_playlist_names_survive_transliteration() {
         assert!(fuzzy_name_score("Бэдкёрт", "badCurt").is_some());
         assert!(fuzzy_name_score("Бэдкёрд", "badCurt").is_some());
+        assert!(fuzzy_name_score("бэткёрт", "badCurt").is_some());
+        assert!(fuzzy_name_score("баткурт", "badCurt").is_some());
         assert!(fuzzy_name_score("роуд трип", "Road Trip").is_some());
         assert!(fuzzy_name_score("случайный набор", "badCurt").is_none());
     }
@@ -1467,6 +1870,94 @@ mod tests {
         assert!(!map.playlists.is_empty());
         assert!(!map.macros.is_empty());
         assert!(!map.notes.is_empty());
+    }
+
+    #[test]
+    fn auto_generate_pc_map_preserves_existing_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-pc-map-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pc_map.json");
+        let existing = PcMap {
+            folders: HashMap::from([("мои".to_string(), "D:\\Mine".to_string())]),
+            macros: vec![PcMacro {
+                name: "Мой макрос".to_string(),
+                description: String::new(),
+                command: "Write-Host ok".to_string(),
+            }],
+            ..PcMap::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&existing).unwrap()).unwrap();
+        let detected = PcMap {
+            folders: HashMap::from([
+                ("Desktop".to_string(), "C:\\Users\\u\\Desktop".to_string()),
+                ("мои".to_string(), "D:\\Detected".to_string()),
+            ]),
+            playlists: vec!["badCurt".to_string()],
+            notes: vec!["Monitor #1".to_string()],
+            ..PcMap::default()
+        };
+        let merged = write_pc_map_at(&path, true, detected).unwrap();
+        assert_eq!(merged.folders["мои"], "D:\\Mine");
+        assert!(merged.folders.contains_key("Desktop"));
+        assert_eq!(merged.macros.len(), 1);
+        assert_eq!(merged.playlists, ["badCurt"]);
+        let parsed = parse_pc_map(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed, merged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tiling_and_dwm_border_math_are_stable() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let left = tiling_rect(work, "left_half").unwrap();
+        assert_eq!((left.left, left.right), (-1920, -960));
+        let top_right = tiling_rect(work, "top_right").unwrap();
+        assert_eq!(
+            (
+                top_right.left,
+                top_right.top,
+                top_right.right,
+                top_right.bottom
+            ),
+            (-960, 0, 0, 540)
+        );
+        assert!(tiling_rect(work, "bogus").is_err());
+
+        let window = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        let visible = RECT {
+            left: 108,
+            top: 131,
+            right: 892,
+            bottom: 692,
+        };
+        let target = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let adjusted = compensate_dwm_borders(window, visible, target);
+        assert_eq!(
+            (adjusted.left, adjusted.top, adjusted.right, adjusted.bottom),
+            (-8, -31, 408, 308)
+        );
     }
 
     #[test]

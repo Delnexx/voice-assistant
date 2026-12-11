@@ -88,14 +88,15 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "window_control",
-                "description": "Inspect or control desktop windows: active (current window), list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, move_to_monitor. close only when explicitly asked. query matches title or process; monitor is 1-based.",
+                "description": "Inspect or control desktop windows: active, list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, move_to_monitor, tile/snap. close only when explicitly asked. query matches title or process; monitor is 1-based; layout selects a work-area region.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["active", "list", "list_monitors", "focus", "minimize", "minimize_all", "maximize", "restore", "close", "move_to_monitor"]},
+                        "action": {"type": "string", "enum": ["active", "list", "list_monitors", "focus", "minimize", "minimize_all", "maximize", "restore", "close", "move_to_monitor", "tile", "snap"]},
                         "query": {"type": "string", "description": "Window title or process substring; required except active/list/list_monitors/minimize_all"},
-                        "monitor": {"type": "integer", "description": "1-based monitor index for move_to_monitor"},
-                        "maximize": {"type": "boolean", "description": "Maximize after moving to the target monitor"}
+                        "monitor": {"type": "integer", "description": "1-based monitor index; optional for tile/snap, required for move_to_monitor"},
+                        "layout": {"type": "string", "enum": ["full", "left_half", "right_half", "top_left", "top_right", "bottom_left", "bottom_right"], "description": "Work-area layout; default full"},
+                        "maximize": {"type": "boolean", "description": "Maximize after placing the window"}
                     },
                     "required": ["action"]
                 }
@@ -134,14 +135,15 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "pc_map",
-                "description": "Fast local PC map: overview (environment passport), windows with monitor index, monitors, installed apps, configured folders, or macros. Optional filter narrows windows/apps/folders/macros.",
+                "description": "Fast local PC map: overview (environment passport), windows with monitor index, monitors, installed apps, configured folders, or macros. Optional filter narrows windows/apps/folders/macros. action=rescan regenerates pc_map.json.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "scope": {"type": "string", "enum": ["overview", "windows", "monitors", "apps", "folders", "macros"]},
-                        "filter": {"type": "string", "description": "Optional substring filter for scope=windows/apps/folders/macros"}
+                        "filter": {"type": "string", "description": "Optional substring filter for scope=windows/apps/folders/macros"},
+                        "action": {"type": "string", "enum": ["rescan"], "description": "Regenerate pc_map.json from the current PC"}
                     },
-                    "required": ["scope"]
+                    "required": []
                 }
             }
         },
@@ -338,12 +340,13 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Run a shell command on the user's computer (git, docker, curl, build, tests). 30 s timeout; dangerous commands are blocked. Use only when the user asks to execute something and report the output briefly.",
+                "description": "Run a shell command on the user's computer (git, docker, curl, build, tests, Windows settings). Default shell is PowerShell, executed via -EncodedCommand; use shell=cmd for batch syntax. 30 s timeout; dangerous commands are blocked. Use only when the user asks to execute something and report the output briefly.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": {"type": "string"},
-                        "cwd": {"type": "string", "description": "Working directory, optional"}
+                        "cwd": {"type": "string", "description": "Working directory, optional"},
+                        "shell": {"type": "string", "enum": ["powershell", "cmd"], "description": "Execution shell; default powershell"}
                     },
                     "required": ["command"]
                 }
@@ -570,6 +573,7 @@ pub async fn execute_timed(
                 args["action"].as_str().unwrap_or("active"),
                 args["query"].as_str().unwrap_or(""),
                 args["monitor"].as_u64().map(|value| value as u32),
+                args["layout"].as_str().unwrap_or("full"),
                 args["maximize"].as_bool().unwrap_or(false),
             )
             .await
@@ -587,6 +591,7 @@ pub async fn execute_timed(
                 cfg,
                 args["scope"].as_str().unwrap_or("overview"),
                 args["filter"].as_str().unwrap_or(""),
+                args["action"].as_str().unwrap_or(""),
             )
             .await
         }
@@ -676,6 +681,7 @@ pub async fn execute_timed(
                 cfg,
                 args["command"].as_str().unwrap_or(""),
                 args["cwd"].as_str().unwrap_or(""),
+                args["shell"].as_str().unwrap_or("powershell"),
             )
             .await
         }
@@ -1260,8 +1266,12 @@ async fn open_app(cfg: &Config, name: &str) -> Result<String> {
 }
 
 fn window_line(window: &pc_control::WindowInfo) -> String {
+    let rect = window
+        .bounds
+        .map(|(left, top, right, bottom)| format!(", rect=({left},{top})-({right},{bottom})"))
+        .unwrap_or_default();
     format!(
-        "{} ({}, monitor {})",
+        "{} ({}, monitor {}{rect})",
         truncate(&window.title, 120),
         if window.process.trim().is_empty() {
             "?"
@@ -1318,6 +1328,7 @@ fn window_action_label(action: &str) -> &'static str {
         "restore" => "Восстановил",
         "close" => "Закрываю",
         "move_to_monitor" => "Перенёс",
+        "tile" | "snap" => "Разложил",
         _ => "Готово:",
     }
 }
@@ -1375,6 +1386,7 @@ async fn window_control(
     action: &str,
     query: &str,
     monitor: Option<u32>,
+    layout: &str,
     maximize: bool,
 ) -> Result<String> {
     match action {
@@ -1404,7 +1416,12 @@ async fn window_control(
         }
         "move_to_monitor" => {
             let monitor = monitor.ok_or_else(|| anyhow::anyhow!("нужен monitor: 1..N"))?;
-            let outcome = pc_control::move_window_to_monitor(query, monitor, maximize).await?;
+            let outcome =
+                pc_control::move_window_to_monitor(query, monitor, layout, maximize).await?;
+            Ok(format_window_outcome(action, query, outcome))
+        }
+        "tile" | "snap" => {
+            let outcome = pc_control::tile_window(query, layout, monitor).await?;
             Ok(format_window_outcome(action, query, outcome))
         }
         "focus" | "minimize" | "maximize" | "restore" | "close" => {
@@ -1495,7 +1512,16 @@ fn matches_filter(filter: &str, text: &str) -> bool {
     filter.is_empty() || text.to_lowercase().contains(&filter)
 }
 
-async fn pc_map_tool(cfg: &Config, scope: &str, filter: &str) -> Result<String> {
+async fn pc_map_tool(cfg: &Config, scope: &str, filter: &str, action: &str) -> Result<String> {
+    if action.eq_ignore_ascii_case("rescan") {
+        let path = tokio::task::spawn_blocking(pc_control::rescan_pc_map)
+            .await
+            .map_err(|err| anyhow::anyhow!("pc_map rescan task: {err}"))??;
+        return Ok(format!(
+            "Обновил {} — папки, приложения, мониторы и плейлисты пересобраны.",
+            path.display()
+        ));
+    }
     let map = pc_control::pc_map();
     match scope {
         "overview" => Ok(pc_control::environment_passport().to_string()),
@@ -2593,12 +2619,33 @@ fn list_dir(cfg: &Config, path: &str) -> Result<String> {
     })
 }
 
-async fn run_command(cfg: &Config, command: &str, cwd: &str) -> Result<String> {
+/// UTF-16LE base64 payload for `powershell.exe -EncodedCommand`.
+pub(crate) fn encode_powershell_command(command: &str) -> String {
+    let utf16: Vec<u8> = command
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+async fn run_command(cfg: &Config, command: &str, cwd: &str, shell: &str) -> Result<String> {
     let command = command.trim();
     if command.is_empty() {
         anyhow::bail!("пустая команда");
     }
+    let shell = shell.trim().to_lowercase();
+    let shell = if shell.is_empty() {
+        "powershell".to_string()
+    } else {
+        shell
+    };
+    if !matches!(shell.as_str(), "powershell" | "cmd") {
+        anyhow::bail!("неизвестный shell: {shell} (ожидается powershell или cmd)");
+    }
     let low = command.to_lowercase();
+    if shell == "powershell" && low.contains("-noexit") {
+        anyhow::bail!("-NoExit запрещён: команда не должна висеть в интерактивной сессии");
+    }
     const BLOCKED: &[&str] = &[
         "format ",
         "shutdown",
@@ -2619,16 +2666,37 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str) -> Result<String> {
         resolve_existing(cfg, cwd)?
     };
     eprintln!(
-        "[{}]   [exec] {command}  (cwd: {})",
+        "[{}]   [exec:{shell}] {command}  (cwd: {})",
         crate::config::log_timestamp(),
         workdir.display()
     );
 
-    // cmd.exe writes Cyrillic in the OEM code page; decode as UTF-8 after
-    // switching the console to 65001, otherwise `dir` output is all "????".
-    let command_line = format!("chcp 65001>nul & {command}");
-    let mut process = tokio::process::Command::new("cmd");
-    process.args(["/C", &command_line]).current_dir(&workdir);
+    let mut process = if shell == "powershell" {
+        // EncodedCommand avoids cmd.exe quote mangling and temporary .ps1
+        // files. Set UTF-8 output explicitly for Cyrillic command output.
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+             $OutputEncoding = [System.Text.Encoding]::UTF8\n{}",
+            command
+        );
+        let encoded = encode_powershell_command(&script);
+        let mut process = tokio::process::Command::new("powershell.exe");
+        process.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ]);
+        process
+    } else {
+        let command_line = format!("chcp 65001>nul & {command}");
+        let mut process = tokio::process::Command::new("cmd");
+        process.args(["/C", &command_line]);
+        process
+    };
+    process.current_dir(&workdir);
     #[cfg(windows)]
     process.creation_flags(CREATE_NO_WINDOW);
     let output = tokio::time::timeout(Duration::from_secs(30), process.output())
@@ -2855,10 +2923,11 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        html_to_text, local_playlist_track_with, playlist_hints_from_context,
-        resolve_playlist_name_from, validate_http_url,
+        encode_powershell_command, html_to_text, local_playlist_track_with,
+        playlist_hints_from_context, resolve_playlist_name_from, validate_http_url,
     };
     use crate::aliases::LocalPlaylist;
+    use base64::Engine as _;
 
     fn playlists() -> Vec<LocalPlaylist> {
         vec![LocalPlaylist {
@@ -2929,6 +2998,21 @@ mod tests {
     }
 
     #[test]
+    fn encodes_powershell_encoded_command() {
+        let script = "Write-Output 'Привет, JARVIS'";
+        let encoded = encode_powershell_command(script);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(bytes.len() % 2, 0);
+        let utf16 = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&utf16).unwrap(), script);
+    }
+
+    #[test]
     fn resolves_transliterated_playlist_names() {
         let known = vec![
             "badCurt".to_string(),
@@ -2973,7 +3057,13 @@ mod tests {
         let actions = window["function"]["parameters"]["properties"]["action"]["enum"]
             .as_array()
             .unwrap();
-        for action in ["minimize_all", "list_monitors", "move_to_monitor"] {
+        for action in [
+            "minimize_all",
+            "list_monitors",
+            "move_to_monitor",
+            "tile",
+            "snap",
+        ] {
             assert!(
                 actions.iter().any(|value| value.as_str() == Some(action)),
                 "{action}"
@@ -2991,6 +3081,28 @@ mod tests {
                 "{scope}"
             );
         }
+        let actions = pc_map["function"]["parameters"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.iter().any(|value| value.as_str() == Some("rescan")));
+        let layouts = window["function"]["parameters"]["properties"]["layout"]["enum"]
+            .as_array()
+            .unwrap();
+        for layout in ["full", "left_half", "right_half", "top_right"] {
+            assert!(
+                layouts.iter().any(|value| value.as_str() == Some(layout)),
+                "{layout}"
+            );
+        }
+        let shell = find("run_command")["function"]["parameters"]["properties"]["shell"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(
+            shell
+                .iter()
+                .any(|value| value.as_str() == Some("powershell"))
+                && shell.iter().any(|value| value.as_str() == Some("cmd"))
+        );
     }
 
     #[test]
