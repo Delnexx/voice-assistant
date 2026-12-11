@@ -16,6 +16,7 @@ use crate::aliases;
 use crate::config::Config;
 use crate::llm;
 use crate::memory;
+use crate::pc_control;
 use crate::vision;
 use crate::windows_media;
 
@@ -72,13 +73,57 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_app",
-                "description": "Open an application or site on the computer. Allowed names come from apps.json.",
+                "description": "Open an application or site. apps.json aliases are tried first, then apps discovered from Start Menu and Windows App Paths. Empty name or 'list' lists known apps; partial/typo names are fuzzy-matched.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Application name, e.g. spotify, notepad, browser"}
+                        "name": {"type": "string", "description": "Application name/alias, or empty/'list' to list apps"}
                     },
-                    "required": ["name"]
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "window_control",
+                "description": "Inspect or control desktop windows: active (current window), list, focus, minimize, maximize, restore, close. close must only be used when the user explicitly asks to close a window. query matches title or process substring.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["active", "list", "focus", "minimize", "maximize", "restore", "close"]},
+                        "query": {"type": "string", "description": "Window title or process substring; required for focus/minimize/maximize/restore/close"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "clipboard",
+                "description": "Read or write the Windows clipboard as UTF-8 text. Use only when the user asks to copy/paste or inspect clipboard contents.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["read", "write"]},
+                        "text": {"type": "string", "description": "Text to write; required for action=write"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "system_info",
+                "description": "Report CPU usage/cores, RAM used/total, disk free/total per volume, and top processes by memory/CPU. focus=all (default), processes, or disks.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "focus": {"type": "string", "enum": ["all", "processes", "disks"]}
+                    },
+                    "required": []
                 }
             }
         },
@@ -453,6 +498,21 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
     let result = match name {
         "web_search" => web_search(client, cfg, args["query"].as_str().unwrap_or("")).await,
         "open_app" => open_app(cfg, args["name"].as_str().unwrap_or("")).await,
+        "window_control" => {
+            window_control(
+                args["action"].as_str().unwrap_or("active"),
+                args["query"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "clipboard" => {
+            clipboard(
+                args["action"].as_str().unwrap_or("read"),
+                args["text"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "system_info" => system_info_tool(args["focus"].as_str().unwrap_or("all")).await,
         "play_music" => {
             play_music(
                 args["query"].as_str().unwrap_or(""),
@@ -1089,29 +1149,182 @@ async fn bing_search(client: &reqwest::Client, query: &str) -> Result<Vec<String
     Ok(out)
 }
 
-async fn open_app(cfg: &Config, name: &str) -> Result<String> {
-    let raw = std::fs::read_to_string(&cfg.apps_file)
-        .context("apps.json not found (create it next to the binary)")?;
-    // Editors on Windows often save JSON with a UTF-8 BOM; serde_json rejects it.
-    let raw = raw.trim_start_matches('\u{feff}');
-    let apps: HashMap<String, String> = serde_json::from_str(raw)?;
-
-    let key = name.trim().to_lowercase();
-    if key.is_empty() {
-        let available = apps.keys().cloned().collect::<Vec<_>>().join(", ");
-        anyhow::bail!("не указано имя приложения. Доступно: {available}");
-    }
-    let Some(target) = apps.get(&key) else {
-        let available = apps.keys().cloned().collect::<Vec<_>>().join(", ");
-        anyhow::bail!("«{key}» нет в списке. Доступно: {available}");
+fn configured_apps(cfg: &Config) -> Result<Vec<pc_control::AppEntry>> {
+    let raw = match std::fs::read_to_string(&cfg.apps_file) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
     };
+    let raw = raw.trim_start_matches('\u{feff}').trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let apps: HashMap<String, String> = serde_json::from_str(raw)?;
+    let mut entries: Vec<pc_control::AppEntry> = apps
+        .into_iter()
+        .map(|(name, target)| pc_control::AppEntry {
+            name,
+            target,
+            source: pc_control::AppSource::Configured,
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.name.clone());
+    Ok(entries)
+}
 
-    // `cmd /C start` is only a launcher: the GUI app itself must stay visible.
-    shell_start(target)
-        .spawn()
-        .context("failed to start process")?;
+async fn open_app(cfg: &Config, name: &str) -> Result<String> {
+    let configured = configured_apps(cfg)?;
+    pc_control::open_app(name, configured).await
+}
 
-    Ok(format!("Открыл {key}."))
+fn format_window_list(windows: &[pc_control::WindowInfo]) -> String {
+    if windows.is_empty() {
+        return "Окон с заголовками не найдено.".to_string();
+    }
+    let mut lines = Vec::new();
+    for window in windows.iter().take(30) {
+        let process = if window.process.trim().is_empty() {
+            "?"
+        } else {
+            window.process.as_str()
+        };
+        lines.push(format!("{} ({process})", truncate(&window.title, 120)));
+    }
+    if windows.len() > 30 {
+        lines.push(format!("… ещё {}", windows.len() - 30));
+    }
+    format!("Окна:\n{}", lines.join("\n"))
+}
+
+fn window_action_label(action: &str) -> &'static str {
+    match action {
+        "focus" => "Фокус на",
+        "minimize" => "Свернул",
+        "maximize" => "Развернул",
+        "restore" => "Восстановил",
+        "close" => "Закрываю",
+        _ => "Готово:",
+    }
+}
+
+async fn window_control(action: &str, query: &str) -> Result<String> {
+    match action {
+        "active" => {
+            let window = pc_control::active_window().await?;
+            Ok(format!(
+                "Активное окно: {} ({})",
+                window.title,
+                if window.process.is_empty() {
+                    "?"
+                } else {
+                    &window.process
+                }
+            ))
+        }
+        "list" => Ok(format_window_list(&pc_control::list_windows().await?)),
+        "focus" | "minimize" | "maximize" | "restore" | "close" => {
+            match pc_control::window_action(action, query).await? {
+                pc_control::WindowActionOutcome::Done(window) => Ok(format!(
+                    "{} {} ({}).",
+                    window_action_label(action),
+                    window.title,
+                    if window.process.is_empty() {
+                        "?"
+                    } else {
+                        &window.process
+                    }
+                )),
+                pc_control::WindowActionOutcome::Ambiguous(windows) => {
+                    let list = windows
+                        .iter()
+                        .take(8)
+                        .map(|window| window.title.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Ok(format!("Уточни окно (несколько совпадений): {list}"))
+                }
+                pc_control::WindowActionOutcome::NotFound => {
+                    Ok(format!("Окно по запросу «{query}» не найдено."))
+                }
+            }
+        }
+        other => anyhow::bail!("неизвестное действие window_control: {other}"),
+    }
+}
+
+async fn clipboard(action: &str, text: &str) -> Result<String> {
+    match action {
+        "read" => {
+            let text = pc_control::read_clipboard().await?;
+            Ok(format!("Буфер обмена:\n{}", truncate(&text, 2_000)))
+        }
+        "write" => {
+            pc_control::write_clipboard(text).await?;
+            Ok("Записал текст в буфер обмена.".to_string())
+        }
+        other => anyhow::bail!("неизвестное действие clipboard: {other}"),
+    }
+}
+
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / 1_073_741_824.0
+}
+
+fn format_system_info(info: &pc_control::SystemSnapshot, focus: &str) -> String {
+    let mut lines = Vec::new();
+    let include_processes = focus != "disks";
+    let include_disks = focus != "processes";
+
+    if include_processes {
+        lines.push(format!(
+            "CPU: {:.1}% ({} ядер)",
+            info.cpu_percent, info.cores
+        ));
+        lines.push(format!(
+            "RAM: {:.2} / {:.2} ГБ",
+            gb(info.ram_used_bytes),
+            gb(info.ram_total_bytes)
+        ));
+    }
+    if include_disks {
+        if info.disks.is_empty() {
+            lines.push("Диски: нет данных".to_string());
+        } else {
+            lines.push("Диски:".to_string());
+            for disk in info.disks.iter().take(10) {
+                lines.push(format!(
+                    "  {} {:.1} / {:.1} ГБ свободно",
+                    disk.mount_point,
+                    gb(disk.free_bytes),
+                    gb(disk.total_bytes)
+                ));
+            }
+        }
+    }
+    if include_processes {
+        lines.push("Топ по памяти:".to_string());
+        for process in &info.top_memory {
+            lines.push(format!(
+                "  {} — {:.0} МБ",
+                truncate(&process.name, 60),
+                process.memory_bytes as f64 / 1_048_576.0
+            ));
+        }
+        lines.push("Топ по CPU:".to_string());
+        for process in &info.top_cpu {
+            lines.push(format!(
+                "  {} — {:.1}%",
+                truncate(&process.name, 60),
+                process.cpu_percent
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+async fn system_info_tool(focus: &str) -> Result<String> {
+    let info = pc_control::system_info().await?;
+    Ok(format_system_info(&info, focus))
 }
 
 /// Deterministic fallback for a local playlist. The LLM sometimes calls
@@ -2314,5 +2527,19 @@ mod tests {
         assert!(validate_http_url("file:///C:/x").is_err());
         assert!(validate_http_url("javascript:alert(1)").is_err());
         assert!(validate_http_url("not a url").is_err());
+    }
+
+    #[test]
+    fn schema_includes_pc_control_tools() {
+        let schema = super::schema();
+        let names: Vec<&str> = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        for name in ["open_app", "window_control", "clipboard", "system_info"] {
+            assert!(names.contains(&name), "missing tool schema: {name}");
+        }
     }
 }

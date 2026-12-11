@@ -6,6 +6,7 @@ mod config;
 mod llm;
 mod mcp;
 mod memory;
+mod pc_control;
 mod stt;
 mod tools;
 mod tts;
