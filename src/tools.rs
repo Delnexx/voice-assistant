@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::aliases;
 use crate::config::Config;
+use crate::memory;
 use crate::windows_media;
 
 #[cfg(windows)]
@@ -327,6 +328,59 @@ pub fn schema() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "memory",
+                "description": "Long-term user memory that survives restarts: save durable facts, search/list them, or delete by id. Do not store passwords, API keys or one-off trivia.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["save", "search", "list", "delete"]},
+                        "category": {"type": "string", "description": "Short category: project, preference, person, general"},
+                        "content": {"type": "string", "description": "Fact to remember; required for save"},
+                        "query": {"type": "string", "description": "Search text; empty lists recent memories"},
+                        "id": {"type": "integer", "description": "Memory id for delete"},
+                        "limit": {"type": "integer", "description": "Max results, default 12"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "notes",
+                "description": "Quick voice notes: add, list, mark done, or delete by id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["add", "list", "done", "delete"]},
+                        "content": {"type": "string", "description": "Note text; required for add"},
+                        "id": {"type": "integer", "description": "Note id for done/delete"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "timers",
+                "description": "Timers and reminders with spoken alerts in voice mode. set_timer uses duration_secs; set_reminder uses at_local as HH:MM or YYYY-MM-DD HH:MM; list shows active reminders; cancel takes id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["set_timer", "set_reminder", "list", "cancel"]},
+                        "duration_secs": {"type": "integer", "description": "Seconds from now; required for set_timer"},
+                        "at_local": {"type": "string", "description": "Local time: HH:MM or YYYY-MM-DD HH:MM"},
+                        "label": {"type": "string", "description": "What to remind about / timer name"},
+                        "id": {"type": "integer", "description": "Reminder id for cancel"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "get_weather",
                 "description": "Current weather in a city. Precise and fast, prefer it over web_search for weather.",
                 "parameters": {
@@ -467,6 +521,9 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
             .await
         }
         "media_control" => media_control(args["action"].as_str().unwrap_or("now_playing")).await,
+        "memory" => memory_tool(&args),
+        "notes" => notes_tool(&args),
+        "timers" => timers_tool(&args),
         "get_weather" => get_weather(client, args["city"].as_str().unwrap_or("")).await,
         "get_time" => Ok(get_time()),
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
@@ -1446,6 +1503,181 @@ async fn media_control(action: &str) -> Result<String> {
             }
         }
         other => anyhow::bail!("неизвестное действие media_control: {other}"),
+    }
+}
+
+fn memory_store() -> Result<&'static memory::MemoryStore> {
+    memory::global().context("память не инициализирована")
+}
+
+fn format_memories(items: &[memory::Memory]) -> String {
+    if items.is_empty() {
+        return "Память пуста.".to_string();
+    }
+    let mut out = String::from("Память:\n");
+    for item in items {
+        out.push_str(&format!(
+            "#{} [{}] {}\n",
+            item.id,
+            item.category,
+            truncate(&item.content.replace('\n', " "), 200)
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn format_notes(notes: &[memory::Note]) -> String {
+    if notes.is_empty() {
+        return "Заметок нет.".to_string();
+    }
+    let mut out = String::from("Заметки:\n");
+    for note in notes {
+        out.push_str(&format!(
+            "#{} [{}] {}\n",
+            note.id,
+            if note.done { "x" } else { " " },
+            truncate(&note.content.replace('\n', " "), 200)
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn format_reminders(reminders: &[memory::Reminder]) -> String {
+    if reminders.is_empty() {
+        return "Активных напоминаний нет.".to_string();
+    }
+    let mut out = String::from("Активные напоминания:\n");
+    for reminder in reminders {
+        out.push_str(&format!(
+            "#{} {} — «{}»\n",
+            reminder.id,
+            reminder.local_time(),
+            truncate(&reminder.label.replace('\n', " "), 160)
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn required_id(args: &Value) -> Result<i64> {
+    args["id"].as_i64().context("нужен id (целое число)")
+}
+
+fn memory_tool(args: &Value) -> Result<String> {
+    let store = memory_store()?;
+    match args["action"].as_str().unwrap_or("") {
+        "save" => {
+            let content = args["content"].as_str().unwrap_or("").trim();
+            let category = args["category"].as_str().unwrap_or("general").trim();
+            let category = if category.is_empty() {
+                "general"
+            } else {
+                category
+            };
+            let id = store.save_memory(category, content)?;
+            Ok(format!(
+                "Запомнил #{id} [{category}] {}",
+                truncate(content, 200)
+            ))
+        }
+        "search" | "list" => {
+            let query = args["query"].as_str().unwrap_or("");
+            let limit = args["limit"].as_u64().unwrap_or(12) as usize;
+            let items = store.search_memories(query, limit)?;
+            Ok(format_memories(&items))
+        }
+        "delete" => {
+            let id = required_id(args)?;
+            if store.delete_memory(id)? {
+                Ok(format!("Удалил запись памяти #{id}."))
+            } else {
+                Ok(format!("Запись памяти #{id} не найдена."))
+            }
+        }
+        other => anyhow::bail!("неизвестное действие memory: {other}"),
+    }
+}
+
+fn notes_tool(args: &Value) -> Result<String> {
+    let store = memory_store()?;
+    match args["action"].as_str().unwrap_or("") {
+        "add" => {
+            let content = args["content"].as_str().unwrap_or("").trim();
+            let id = store.add_note(content)?;
+            Ok(format!(
+                "Заметка #{id} сохранена: {}",
+                truncate(content, 200)
+            ))
+        }
+        "list" => Ok(format_notes(&store.list_notes()?)),
+        "done" => {
+            let id = required_id(args)?;
+            if store.complete_note(id)? {
+                Ok(format!("Заметка #{id} выполнена."))
+            } else {
+                Ok(format!("Заметка #{id} не найдена или уже выполнена."))
+            }
+        }
+        "delete" => {
+            let id = required_id(args)?;
+            if store.delete_note(id)? {
+                Ok(format!("Удалил заметку #{id}."))
+            } else {
+                Ok(format!("Заметка #{id} не найдена."))
+            }
+        }
+        other => anyhow::bail!("неизвестное действие notes: {other}"),
+    }
+}
+
+fn timers_tool(args: &Value) -> Result<String> {
+    let store = memory_store()?;
+    match args["action"].as_str().unwrap_or("") {
+        "set_timer" => {
+            let duration = args["duration_secs"]
+                .as_i64()
+                .context("нужен duration_secs (целое число секунд)")?;
+            let label = args["label"].as_str().unwrap_or("").trim();
+            let label = if label.is_empty() {
+                format!("Таймер на {duration} с")
+            } else {
+                label.to_string()
+            };
+            let reminder = store.set_timer(duration, &label)?;
+            Ok(format!(
+                "Таймер #{} поставлен на {} — «{}».",
+                reminder.id,
+                reminder.local_time(),
+                reminder.label
+            ))
+        }
+        "set_reminder" => {
+            let at_local = args["at_local"]
+                .as_str()
+                .context("нужен at_local: HH:MM или YYYY-MM-DD HH:MM")?;
+            let label = args["label"].as_str().unwrap_or("").trim();
+            let label = if label.is_empty() {
+                "Напоминание".to_string()
+            } else {
+                label.to_string()
+            };
+            let reminder = store.set_reminder(at_local, &label)?;
+            Ok(format!(
+                "Напоминание #{} на {} — «{}».",
+                reminder.id,
+                reminder.local_time(),
+                reminder.label
+            ))
+        }
+        "list" => Ok(format_reminders(&store.list_reminders()?)),
+        "cancel" => {
+            let id = required_id(args)?;
+            if store.cancel_reminder(id)? {
+                Ok(format!("Отменил напоминание #{id}."))
+            } else {
+                Ok(format!("Активное напоминание #{id} не найдено."))
+            }
+        }
+        other => anyhow::bail!("неизвестное действие timers: {other}"),
     }
 }
 
