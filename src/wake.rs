@@ -2,8 +2,9 @@
 //!
 //! The microphone stream is opened once and kept alive in a dedicated thread.
 //! A lightweight WebRTC VAD cuts speech into utterances; every closed utterance
-//! is transcribed by Qwen3-ASR. There is no streaming/partial recognition: the
-//! model only sees the complete segment after the pause. If the configured wake
+//! is transcribed by GigaAM-v4 (Qwen3-ASR fallback). There is no
+//! streaming/partial recognition: the model only sees the complete segment
+//! after the pause. If the configured wake
 //! phrase is present, the command is sent to the dialog loop. No Enter key is
 //! involved.
 //!
@@ -14,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -189,14 +190,15 @@ impl WakeHandle {
                 eprintln!("[wake] paused");
             }
         });
+        self.drain();
+        self.drain_barge();
     }
 
     /// Return to idle listening and discard anything captured while paused.
     pub fn resume(&self) {
-        // Drain while we are still paused. Doing it after enabling can throw
-        // away a fresh wake event that arrived immediately after resume.
-        self.drain();
-        self.drain_barge();
+        // Bump the epoch first so queued/in-flight segments become stale, then
+        // drain events produced before the switch. Draining first could throw
+        // away a fresh event that arrived immediately after resume.
         self.update(|control| {
             control.mode = Mode::Idle;
             control.enabled = true;
@@ -207,13 +209,13 @@ impl WakeHandle {
                 eprintln!("[wake] resumed idle");
             }
         });
+        self.drain();
+        self.drain_barge();
     }
 
     /// Idle listening while JARVIS speaks. In this mode a bare "стоп" /
     /// "хватит" also interrupts playback, not only the wake word.
     pub fn start_barge(&self) {
-        self.drain();
-        self.drain_barge();
         self.update(|control| {
             control.mode = Mode::Idle;
             control.enabled = true;
@@ -224,17 +226,26 @@ impl WakeHandle {
                 eprintln!("[wake] barge-in listening");
             }
         });
+        self.drain();
+        self.drain_barge();
+    }
+
+    pub fn end_barge(&self) {
+        self.update(|control| {
+            control.barge = false;
+            control.epoch += 1;
+        });
+        self.drain();
+        self.drain_barge();
     }
 
     pub fn stop_barge(&self) {
-        self.update(|control| control.barge = false);
+        self.end_barge();
     }
 
     /// Start a follow-up window without requiring the wake word. Used for
     /// ChatGPT-style continuous conversation after an answer.
     pub fn arm_followup(&self) {
-        self.drain();
-        self.drain_barge();
         self.update(|control| {
             let timeout = control.command_timeout;
             control.mode = Mode::Command;
@@ -246,6 +257,8 @@ impl WakeHandle {
                 eprintln!("[wake] follow-up window");
             }
         });
+        self.drain();
+        self.drain_barge();
     }
 
     pub fn drain(&self) {
@@ -305,7 +318,7 @@ fn run_listener(
     alive: Arc<AtomicBool>,
     ready: SyncSender<std::result::Result<(), String>>,
 ) -> Result<()> {
-    // ~22 s of 48 kHz stereo audio: enough buffer for a long Qwen pass without
+    // ~22 s of 48 kHz stereo audio: enough buffer for a long STT pass without
     // dropping the user's next wake word.
     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(512);
     let (stream, native_rate) = match open_input_stream(&cfg, audio_tx) {
@@ -323,14 +336,39 @@ fn run_listener(
         return Ok(());
     }
 
+    // Segment collection stays non-blocking: closed VAD segments go through a
+    // small bounded queue to a dedicated STT thread. If the transcriber falls
+    // behind, new segments are dropped instead of stalling microphone capture.
+    let (segment_tx, segment_rx) = mpsc::sync_channel::<(u64, Vec<f32>)>(4);
+    let pending = Arc::new(AtomicUsize::new(0));
+    let stt_worker = {
+        let cfg = cfg.clone();
+        let control = control.clone();
+        let event_tx = event_tx.clone();
+        let barge_tx = barge_tx.clone();
+        let pending = pending.clone();
+        match thread::Builder::new()
+            .name("jarvis-stt".to_string())
+            .spawn(move || stt_worker_loop(cfg, control, event_tx, barge_tx, segment_rx, pending))
+        {
+            Ok(worker) => worker,
+            Err(err) => {
+                let _ = ready.send(Err(format!("не удалось запустить STT worker: {err}")));
+                alive.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+    };
+
     if ready.send(Ok(())).is_err() {
+        drop(segment_tx);
+        let _ = stt_worker.join();
         return Ok(());
     }
 
-    let mut resampler = Resampler::new(native_rate);
+    let mut resampler = audio::Resampler::new(native_rate);
     let mut segmenter = Segmenter::new(&cfg);
     let mut frame_buf: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
-    let mut sequence = 0u64;
     let mut last_audio = Instant::now();
     let mut last_epoch = control
         .lock()
@@ -389,24 +427,18 @@ fn run_listener(
                 while frame_buf.len() >= FRAME_SAMPLES {
                     let frame = frame_buf.drain(..FRAME_SAMPLES).collect::<Vec<_>>();
                     if let Some(segment) = segmenter.feed(&frame) {
-                        if let Err(err) = process_segment(
-                            &cfg, &control, &event_tx, &barge_tx, segment, mode, sequence,
-                        ) {
-                            // A corrupted segment must not kill the listener.
-                            eprintln!("wake: сегмент пропущен: {err}");
-                        }
-                        sequence += 1;
-                        // Qwen can take a few seconds on a long segment; the
-                        // mic kept delivering audio meanwhile, so do not treat
-                        // that as a dead input and restart the listener.
-                        last_audio = Instant::now();
-                        if control
-                            .lock()
-                            .map(|control| control.epoch)
-                            .unwrap_or(last_epoch)
-                            != last_epoch
-                        {
-                            break;
+                        pending.fetch_add(1, Ordering::SeqCst);
+                        match segment_tx.try_send((epoch, segment)) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                pending.fetch_sub(1, Ordering::SeqCst);
+                                eprintln!("wake: очередь STT заполнена, сегмент отброшен");
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                pending.fetch_sub(1, Ordering::SeqCst);
+                                eprintln!("wake: STT worker остановлен");
+                                break;
+                            }
                         }
                     } else if mode == Mode::Command && segmenter.is_speech() {
                         // The user is still talking. Keep the command window
@@ -434,6 +466,7 @@ fn run_listener(
             .unwrap_or((mode, deadline));
         if current_mode == Mode::Command
             && !segmenter.is_speech()
+            && pending.load(Ordering::SeqCst) == 0
             && current_deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
             timeout(&control, &event_tx, &barge_tx);
@@ -441,7 +474,58 @@ fn run_listener(
     }
 
     drop(stream);
+    // Invalidate in-flight STT work when the listener itself goes down, then
+    // let the worker finish the current call and exit.
+    if let Ok(mut control) = control.lock() {
+        control.epoch += 1;
+    }
+    drop(segment_tx);
+    if stt_worker.join().is_err() {
+        eprintln!("wake: STT worker завершился с паникой");
+    }
     Ok(())
+}
+
+fn segment_is_active(control: &Control, epoch: u64) -> bool {
+    !control.stop && control.enabled && control.epoch == epoch
+}
+
+/// Dedicated STT thread: pops closed segments, drops stale epochs/paused audio,
+/// then runs `process_segment` without blocking microphone capture.
+fn stt_worker_loop(
+    cfg: Config,
+    control: Arc<Mutex<Control>>,
+    event_tx: mpsc::Sender<WakeEvent>,
+    barge_tx: mpsc::Sender<WakeEvent>,
+    rx: Receiver<(u64, Vec<f32>)>,
+    pending: Arc<AtomicUsize>,
+) {
+    let mut sequence = 0u64;
+    while let Ok((epoch, segment)) = rx.recv() {
+        let mode = control.lock().ok().and_then(|control| {
+            if segment_is_active(&control, epoch) {
+                Some(control.mode)
+            } else {
+                None
+            }
+        });
+        let Some(mode) = mode else {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        };
+
+        sequence += 1;
+        let job = SegmentJob {
+            epoch,
+            mode,
+            sequence,
+            samples: segment,
+        };
+        if let Err(err) = process_segment(&cfg, &control, &event_tx, &barge_tx, job) {
+            eprintln!("wake: сегмент пропущен: {err}");
+        }
+        pending.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn timeout(
@@ -506,22 +590,43 @@ fn emit(event_tx: &mpsc::Sender<WakeEvent>, barge_tx: &mpsc::Sender<WakeEvent>, 
     let _ = barge_tx.send(event);
 }
 
+struct SegmentJob {
+    epoch: u64,
+    mode: Mode,
+    sequence: u64,
+    samples: Vec<f32>,
+}
+
 fn process_segment(
     cfg: &Config,
     control: &Arc<Mutex<Control>>,
     event_tx: &mpsc::Sender<WakeEvent>,
     barge_tx: &mpsc::Sender<WakeEvent>,
-    segment: Vec<f32>,
-    mode: Mode,
-    sequence: u64,
+    job: SegmentJob,
 ) -> Result<()> {
+    let SegmentJob {
+        epoch,
+        mode,
+        sequence,
+        samples: segment,
+    } = job;
     let min_samples = (TARGET_RATE as usize * MIN_SPEECH_MS as usize) / 1000;
     if segment.len() < min_samples {
         return Ok(());
     }
 
+    // The segment may have been waiting behind a previous transcription. Drop
+    // it if pause/resume/barge-in changed the epoch while it was queued.
+    if !control
+        .lock()
+        .map(|control| segment_is_active(&control, epoch))
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
     // Quiet music/noise used to be transcribed as "Редактор субтитров..."
-    // and could even trigger playback. Gate by energy before spending a Qwen
+    // and could even trigger playback. Gate by energy before spending an STT
     // pass on a segment that contains no real voice.
     let rms = (segment.iter().map(|sample| sample * sample).sum::<f32>()
         / segment.len().max(1) as f32)
@@ -539,7 +644,7 @@ fn process_segment(
     audio::write_wav(&path, &segment)?;
 
     // Transcribe the complete utterance once, after the pause. There is no
-    // streaming/partial recognition: Qwen only sees the closed VAD segment.
+    // streaming/partial recognition: STT only sees the closed VAD segment.
     let heard = match stt::transcribe(cfg, &path) {
         Ok(text) => clean_transcript(&text),
         Err(err) => {
@@ -547,6 +652,17 @@ fn process_segment(
             String::new()
         }
     };
+
+    // A long transcription can overlap a pause/resume/barge-in switch. Never
+    // emit an event for audio captured in the previous epoch.
+    if !control
+        .lock()
+        .map(|control| segment_is_active(&control, epoch))
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
 
     if cfg.wake_debug {
         eprintln!(
@@ -752,55 +868,6 @@ fn send_mono(samples: impl Iterator<Item = f32>, channels: usize, tx: &SyncSende
     }
 }
 
-struct Resampler {
-    step: f64,
-    pos: f64,
-    buffer: Vec<f32>,
-}
-
-impl Resampler {
-    fn new(rate: u32) -> Self {
-        let step = if rate == 0 {
-            1.0
-        } else {
-            rate as f64 / TARGET_RATE as f64
-        };
-        Resampler {
-            step,
-            pos: 0.0,
-            buffer: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if input.is_empty() {
-            return;
-        }
-        self.buffer.extend_from_slice(input);
-
-        while self.pos + 1.0 < self.buffer.len() as f64 {
-            let index = self.pos.floor() as usize;
-            let fraction = (self.pos - index as f64) as f32;
-            let a = self.buffer[index];
-            let b = self.buffer[index + 1];
-            out.push(a + (b - a) * fraction);
-            self.pos += self.step;
-        }
-
-        let consumed = self.pos.floor() as usize;
-        if consumed > 0 {
-            let consumed = consumed.min(self.buffer.len());
-            self.buffer.drain(..consumed);
-            self.pos -= consumed as f64;
-        }
-    }
-
-    fn reset(&mut self) {
-        self.buffer.clear();
-        self.pos = 0.0;
-    }
-}
-
 enum SegmentState {
     Idle,
     Speech {
@@ -913,7 +980,7 @@ impl Segmenter {
                         );
                     }
                     self.state = SegmentState::Idle;
-                    self.vad = new_vad();
+                    self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
                     return None;
@@ -932,7 +999,7 @@ impl Segmenter {
                         SegmentState::Speech { samples, .. } => samples,
                         SegmentState::Idle => Vec::new(),
                     };
-                    self.vad = new_vad();
+                    self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
                     Some(finished)
@@ -948,18 +1015,23 @@ impl Segmenter {
     }
 
     fn reset(&mut self) {
-        self.vad = new_vad();
+        self.reset_vad();
         self.pre_roll.clear();
         self.speech_run = 0;
         self.state = SegmentState::Idle;
     }
+
+    fn reset_vad(&mut self) {
+        // `Vad::reset()` reinitialises the core and drops the rate back to
+        // 8 kHz. Restoring rate/mode is cheaper than allocating a new VAD for
+        // every closed segment.
+        self.vad.reset();
+        self.vad.set_sample_rate(SampleRate::Rate16kHz);
+        self.vad.set_mode(VadMode::Quality);
+    }
 }
 
 fn new_vad() -> Vad {
-    // `Vad::reset()` also resets the sample rate and mode to 8 kHz/Quality,
-    // which silently breaks the 16 kHz/20 ms frames used here. Recreate the
-    // instance instead. Quality mode is more sensitive than Aggressive; the
-    // strict wake-word matcher filters background speech afterwards.
     Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, VadMode::Quality)
 }
 
@@ -1348,10 +1420,123 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_filler_command, levenshtein, match_wake, match_wake_anywhere, transliterate};
+    use super::{
+        Control, FRAME_SAMPLES, Mode, WakeEvent, WakeHandle, is_filler_command, levenshtein,
+        match_wake, match_wake_anywhere, new_vad, segment_is_active, transliterate,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use webrtc_vad::{SampleRate, VadMode};
 
     fn words(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn test_handle() -> (
+        WakeHandle,
+        std::sync::mpsc::Sender<WakeEvent>,
+        std::sync::mpsc::Sender<WakeEvent>,
+    ) {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (barge_tx, barge_rx) = std::sync::mpsc::channel();
+        let handle = WakeHandle {
+            rx: event_rx,
+            barge_rx: Arc::new(Mutex::new(barge_rx)),
+            control: Arc::new(Mutex::new(Control::new(Duration::from_secs(8), false))),
+            alive: Arc::new(AtomicBool::new(true)),
+            thread: None,
+        };
+        (handle, event_tx, barge_tx)
+    }
+
+    #[test]
+    fn stale_epoch_segments_are_rejected() {
+        let mut control = Control::new(Duration::from_secs(8), false);
+        control.epoch = 5;
+        assert!(segment_is_active(&control, 5));
+        assert!(!segment_is_active(&control, 4));
+
+        control.enabled = false;
+        assert!(!segment_is_active(&control, 5));
+
+        control.enabled = true;
+        control.stop = true;
+        assert!(!segment_is_active(&control, 5));
+    }
+
+    #[test]
+    fn pause_bumps_epoch_then_drains_stale_events() {
+        let (handle, events, barge) = test_handle();
+        events
+            .send(WakeEvent::Command("stale".to_string()))
+            .unwrap();
+        barge.send(WakeEvent::Wake).unwrap();
+
+        let before = handle.control.lock().unwrap().epoch;
+        handle.pause();
+
+        {
+            let control = handle.control.lock().unwrap();
+            assert!(!control.enabled);
+            assert!(control.epoch > before);
+        }
+        assert!(handle.rx.try_recv().is_err());
+        assert!(handle.barge_rx.lock().unwrap().try_recv().is_err());
+    }
+
+    #[test]
+    fn mode_switches_bump_epoch_and_drop_stale_events() {
+        let (handle, events, barge) = test_handle();
+        let epoch = || handle.control.lock().unwrap().epoch;
+
+        events.send(WakeEvent::Wake).unwrap();
+        barge.send(WakeEvent::Wake).unwrap();
+        let before = epoch();
+        handle.resume();
+        assert_eq!(epoch(), before + 1);
+        assert!(handle.control.lock().unwrap().enabled);
+        assert!(handle.rx.try_recv().is_err());
+        assert!(handle.barge_rx.lock().unwrap().try_recv().is_err());
+
+        events.send(WakeEvent::Wake).unwrap();
+        let before = epoch();
+        handle.arm_followup();
+        assert_eq!(epoch(), before + 1);
+        {
+            let control = handle.control.lock().unwrap();
+            assert_eq!(control.mode, Mode::Command);
+            assert!(control.command_deadline.is_some());
+        }
+        assert!(handle.rx.try_recv().is_err());
+
+        let before = epoch();
+        handle.start_barge();
+        assert_eq!(epoch(), before + 1);
+        assert!(handle.control.lock().unwrap().barge);
+
+        events
+            .send(WakeEvent::Command("stale".to_string()))
+            .unwrap();
+        barge.send(WakeEvent::Wake).unwrap();
+        let before = epoch();
+        handle.stop_barge();
+        assert_eq!(epoch(), before + 1);
+        assert!(!handle.control.lock().unwrap().barge);
+        assert!(handle.rx.try_recv().is_err());
+        assert!(handle.barge_rx.lock().unwrap().try_recv().is_err());
+    }
+
+    #[test]
+    fn vad_survives_reset_for_16khz_frames() {
+        let mut vad = new_vad();
+        let silence = vec![0i16; FRAME_SAMPLES];
+        assert!(vad.is_voice_segment(&silence).is_ok());
+
+        vad.reset();
+        vad.set_sample_rate(SampleRate::Rate16kHz);
+        vad.set_mode(VadMode::Quality);
+        assert!(vad.is_voice_segment(&silence).is_ok());
     }
 
     #[test]
@@ -1449,7 +1634,6 @@ mod tests {
 
     #[test]
     fn barge_channel_receives_events() {
-        use std::sync::{Arc, Mutex};
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = super::BargeHandle {
             rx: Arc::new(Mutex::new(rx)),
