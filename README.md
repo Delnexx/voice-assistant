@@ -516,6 +516,20 @@ jarvis-rs/
 └── run.cmd
 ```
 
+## Разработка с агентом
+
+- `AGENTS.md` — правила для локального кодинг-агента: архитектура, запреты,
+  ветки, тесты, PR.
+- `scripts/agent-check.ps1` — `cargo fmt`, `cargo test --release`,
+  `cargo build --release` и `--config`, если есть `.env`.
+- `.github/workflows/ci.yml` — те же проверки на `windows-latest` для push/PR.
+- `.github/pull_request_template.md` — чеклист PR.
+- `docs/TESTING.md` — ручной тест голосового цикла.
+
+Рабочий цикл: агент делает ветку `agent/<topic>`, коммитит, пушит и открывает
+PR; `main` защищён и принимает изменения только через PR. `.env`, `mcp.json`,
+модели, `tools/`, venv'ы и WAV в git не попадают.
+
 ## Что дальше
 
 - Полноценный echo cancellation, чтобы barge-in работал даже на громких колонках.
