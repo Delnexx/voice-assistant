@@ -1,17 +1,46 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{config::Config, tools};
+use crate::{
+    config::{self, Config},
+    tools,
+};
 
 const MAX_TOOL_ROUNDS: usize = 5;
 const MAX_HISTORY_MSGS: usize = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmRoundMetrics {
+    pub round: usize,
+    pub ttft_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_sentence_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallMetrics {
+    pub name: String,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_http_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmTurnMetrics {
+    pub rounds: Vec<LlmRoundMetrics>,
+    pub tools: Vec<ToolCallMetrics>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolMode {
@@ -210,8 +239,21 @@ pub async fn run_turn_with_callbacks(
     callbacks: &TurnCallbacks<'_>,
     interrupted: &AtomicBool,
 ) -> Result<String> {
+    run_turn_with_metrics(client, cfg, history, callbacks, interrupted)
+        .await
+        .0
+}
+
+pub async fn run_turn_with_metrics(
+    client: &reqwest::Client,
+    cfg: &Config,
+    history: &mut Vec<Value>,
+    callbacks: &TurnCallbacks<'_>,
+    interrupted: &AtomicBool,
+) -> (Result<String>, LlmTurnMetrics) {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tool_notes: Vec<String> = Vec::new();
+    let mut metrics = LlmTurnMetrics::default();
 
     // Let the model pick and chain tools. Only the final safety round forbids
     // calls so the turn always ends with a spoken answer.
@@ -234,12 +276,17 @@ pub async fn run_turn_with_callbacks(
             callbacks.on_sentence,
             interrupted,
             mode,
+            round + 1,
         )
         .await;
         if final_round {
             history.pop();
         }
-        let (content, calls) = streamed?;
+        let (content, calls, round_metrics) = match streamed {
+            Ok(tuple) => tuple,
+            Err(err) => return (Err(err), metrics),
+        };
+        metrics.rounds.push(round_metrics);
 
         if calls.is_empty() || final_round {
             let final_text = if content.trim().is_empty() {
@@ -249,7 +296,7 @@ pub async fn run_turn_with_callbacks(
             };
             history.push(json!({"role": "assistant", "content": final_text}));
             compact_history(history, &tool_notes);
-            return Ok(final_text);
+            return (Ok(final_text), metrics);
         }
 
         let calls_json: Vec<Value> = calls
@@ -273,10 +320,44 @@ pub async fn run_turn_with_callbacks(
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
             let result = if seen.insert(key) {
                 (callbacks.on_tool_started)(&call.name);
-                let result = tools::execute(client, cfg, &call.name, &call.args).await;
-                let preview = result.lines().next().unwrap_or("");
-                (callbacks.on_tool_finished)(&call.name, &truncate(preview, 120));
-                result
+                let outcome = tools::execute_timed(client, cfg, &call.name, &call.args).await;
+                let preview = outcome.output.lines().next().unwrap_or("");
+                let summary = match (outcome.capture_ms, outcome.vision_http_ms) {
+                    (Some(cap), Some(http)) => format!(
+                        "{} ({}ms: capture={}ms, vision_http={}ms)",
+                        truncate(preview, 100),
+                        outcome.duration_ms,
+                        cap,
+                        http
+                    ),
+                    _ => format!("{} ({}ms)", truncate(preview, 120), outcome.duration_ms),
+                };
+                (callbacks.on_tool_finished)(&call.name, &summary);
+                if cfg.debug {
+                    match (outcome.capture_ms, outcome.vision_http_ms) {
+                        (Some(cap), Some(http)) => eprintln!(
+                            "[{}] [tool] {} finished in {}ms (capture_ms={}ms, vision_http_ms={}ms)",
+                            config::log_timestamp(),
+                            call.name,
+                            outcome.duration_ms,
+                            cap,
+                            http
+                        ),
+                        _ => eprintln!(
+                            "[{}] [tool] {} finished in {}ms",
+                            config::log_timestamp(),
+                            call.name,
+                            outcome.duration_ms
+                        ),
+                    }
+                }
+                metrics.tools.push(ToolCallMetrics {
+                    name: call.name.clone(),
+                    duration_ms: outcome.duration_ms,
+                    capture_ms: outcome.capture_ms,
+                    vision_http_ms: outcome.vision_http_ms,
+                });
+                outcome.output
             } else {
                 "Этот запрос уже выполнялся в текущем ходе. Используй уже полученные данные и ответь пользователю.".to_string()
             };
@@ -489,7 +570,9 @@ async fn stream_once(
     say: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     mode: ToolMode,
-) -> Result<(String, Vec<Call>)> {
+    round_num: usize,
+) -> Result<(String, Vec<Call>, LlmRoundMetrics)> {
+    let round_started = Instant::now();
     let mut body = request_body(
         &cfg.model,
         history,
@@ -521,6 +604,7 @@ async fn stream_once(
     if wants_opencode_session(&url) {
         request = request.header("x-opencode-session", "jarvis-voice");
     }
+    let request_started = Instant::now();
     let response = request.json(&body).send().await?;
 
     if !response.status().is_success() {
@@ -534,6 +618,12 @@ async fn stream_once(
     let mut content = String::new();
     let mut calls: BTreeMap<usize, Acc> = BTreeMap::new();
     let mut splitter = Splitter::new();
+    let mut ttft_ms: Option<u64> = None;
+    let first_sentence_ms: OnceLock<u64> = OnceLock::new();
+    let say_timed = |sentence: &str| {
+        let _ = first_sentence_ms.get_or_init(|| round_started.elapsed().as_millis() as u64);
+        say(sentence);
+    };
 
     while let Some(chunk) = stream.next().await {
         if interrupted.load(Ordering::Relaxed) {
@@ -566,11 +656,17 @@ async fn stream_once(
             };
 
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                if !text.is_empty() && ttft_ms.is_none() {
+                    ttft_ms = Some(request_started.elapsed().as_millis() as u64);
+                }
                 content.push_str(text);
-                splitter.push(text, say);
+                splitter.push(text, &say_timed);
             }
 
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                if !tcs.is_empty() && ttft_ms.is_none() {
+                    ttft_ms = Some(request_started.elapsed().as_millis() as u64);
+                }
                 for tc in tcs {
                     let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let acc = calls.entry(index).or_default();
@@ -613,9 +709,32 @@ async fn stream_once(
         }
     }
 
-    splitter.flush(say);
+    splitter.flush(&say_timed);
 
-    Ok((content, calls))
+    let total_ms = round_started.elapsed().as_millis() as u64;
+    let round_metrics = LlmRoundMetrics {
+        round: round_num,
+        ttft_ms: ttft_ms.unwrap_or(total_ms),
+        first_sentence_ms: first_sentence_ms.get().copied(),
+        total_ms,
+    };
+
+    if cfg.debug {
+        eprintln!(
+            "[{}] [llm] round {}: ttft_ms={}ms, first_sentence_ms={}, total_ms={}ms, tool_calls={}",
+            config::log_timestamp(),
+            round_metrics.round,
+            round_metrics.ttft_ms,
+            round_metrics
+                .first_sentence_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "-".to_string()),
+            round_metrics.total_ms,
+            calls.len()
+        );
+    }
+
+    Ok((content, calls, round_metrics))
 }
 
 fn truncate(text: &str, max: usize) -> String {

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::ServiceExt;
@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::timeout;
+
+use crate::config;
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
 
@@ -263,13 +265,29 @@ async fn start_server(name: &str, cfg: &ServerConfig) -> Result<Server> {
 }
 
 async fn load() -> McpRegistry {
+    let started = Instant::now();
+    let debug = config::debug_enabled();
     let path = crate::config::resolve_runtime_path("mcp.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
+        if debug {
+            eprintln!(
+                "[{}] [mcp] no mcp.json; mcp_init_ms={}ms",
+                config::log_timestamp(),
+                started.elapsed().as_millis()
+            );
+        }
         return McpRegistry::empty();
     };
     let raw = raw.trim_start_matches('\u{feff}');
     let Ok(config) = serde_json::from_str::<ConfigFile>(raw) else {
         eprintln!("mcp.json: invalid JSON");
+        if debug {
+            eprintln!(
+                "[{}] [mcp] invalid mcp.json; mcp_init_ms={}ms",
+                config::log_timestamp(),
+                started.elapsed().as_millis()
+            );
+        }
         return McpRegistry::empty();
     };
 
@@ -283,13 +301,31 @@ async fn load() -> McpRegistry {
         if server_cfg.disabled {
             continue;
         }
+        let server_started = Instant::now();
         match start_server(&name, &server_cfg).await {
             Ok(server) => {
                 eprintln!("MCP {name}: {} tools", server.tools.len());
+                if debug {
+                    eprintln!(
+                        "[{}] [mcp] {name}: tools={} duration={}ms",
+                        config::log_timestamp(),
+                        server.tools.len(),
+                        server_started.elapsed().as_millis()
+                    );
+                }
                 tools.extend(server.tools.clone());
                 servers.insert(name.clone(), Arc::new(Mutex::new(server)));
             }
-            Err(err) => eprintln!("MCP {name}: {err}"),
+            Err(err) => {
+                eprintln!("MCP {name}: {err}");
+                if debug {
+                    eprintln!(
+                        "[{}] [mcp] {name}: failed after {}ms",
+                        config::log_timestamp(),
+                        server_started.elapsed().as_millis()
+                    );
+                }
+            }
         }
     }
 
@@ -306,6 +342,15 @@ async fn load() -> McpRegistry {
     }
 
     let schemas = tools.iter().map(schema_for).collect();
+    if debug {
+        eprintln!(
+            "[{}] [mcp] init done: servers={} tools={} mcp_init_ms={}ms",
+            config::log_timestamp(),
+            servers.len(),
+            tools.len(),
+            started.elapsed().as_millis()
+        );
+    }
     McpRegistry {
         servers,
         tools,

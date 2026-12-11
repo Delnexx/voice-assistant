@@ -485,13 +485,56 @@ pub fn schema() -> Value {
     tools
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ToolExecOutcome {
+    pub output: String,
+    pub duration_ms: u64,
+    pub capture_ms: Option<u64>,
+    pub vision_http_ms: Option<u64>,
+}
+
 pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_args: &str) -> String {
+    execute_timed(client, cfg, name, raw_args).await.output
+}
+
+pub async fn execute_timed(
+    client: &reqwest::Client,
+    cfg: &Config,
+    name: &str,
+    raw_args: &str,
+) -> ToolExecOutcome {
+    let started = Instant::now();
     let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
     if let Some(result) = crate::mcp::call(name, &args).await {
-        return match result {
+        let output = match result {
             Ok(text) => text,
             Err(err) => format!("Ошибка инструмента {name}: {err}"),
+        };
+        return ToolExecOutcome {
+            output,
+            duration_ms: started.elapsed().as_millis() as u64,
+            capture_ms: None,
+            vision_http_ms: None,
+        };
+    }
+
+    if name == "see_screen" {
+        let (result, capture_ms, vision_http_ms) = see_screen_timed(
+            cfg,
+            args["target"].as_str().unwrap_or("active_window"),
+            args["question"].as_str().unwrap_or(""),
+        )
+        .await;
+        let output = match result {
+            Ok(text) => text,
+            Err(err) => format!("Ошибка инструмента {name}: {err}"),
+        };
+        return ToolExecOutcome {
+            output,
+            duration_ms: started.elapsed().as_millis() as u64,
+            capture_ms,
+            vision_http_ms,
         };
     }
 
@@ -613,14 +656,6 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
             .await
         }
         "media_control" => media_control(args["action"].as_str().unwrap_or("now_playing")).await,
-        "see_screen" => {
-            see_screen(
-                cfg,
-                args["target"].as_str().unwrap_or("active_window"),
-                args["question"].as_str().unwrap_or(""),
-            )
-            .await
-        }
         "fetch_page" => fetch_page(args["url"].as_str().unwrap_or("")).await,
         "memory" => memory_tool(&args),
         "notes" => notes_tool(&args),
@@ -630,9 +665,15 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
     };
 
-    match result {
+    let output = match result {
         Ok(text) => text,
         Err(err) => format!("Ошибка инструмента {name}: {err}"),
+    };
+    ToolExecOutcome {
+        output,
+        duration_ms: started.elapsed().as_millis() as u64,
+        capture_ms: None,
+        vision_http_ms: None,
     }
 }
 
@@ -1760,28 +1801,52 @@ async fn media_control(action: &str) -> Result<String> {
     }
 }
 
-async fn see_screen(cfg: &Config, target: &str, question: &str) -> Result<String> {
+async fn see_screen_timed(
+    cfg: &Config,
+    target: &str,
+    question: &str,
+) -> (Result<String>, Option<u64>, Option<u64>) {
     let target = match target {
         "screen" => vision::CaptureTarget::Screen,
         _ => vision::CaptureTarget::ActiveWindow,
     };
-    let capture = vision::capture(target).await?;
+    let capture_started = Instant::now();
+    let capture = match vision::capture(target).await {
+        Ok(capture) => capture,
+        Err(err) => return (Err(err), None, None),
+    };
+    let capture_ms = capture
+        .capture_ms
+        .max(capture_started.elapsed().as_millis() as u64);
     let prompt = if question.trim().is_empty() {
         "Опиши, что видно на экране. Если есть ошибка или непонятный текст, объясни её и подскажи решение."
     } else {
         question.trim()
     };
-    let answer = llm::analyze_image(cfg, &capture.base64_jpeg, prompt).await?;
-    let title = capture.window_title.trim();
-    let title = if title.is_empty() {
-        String::new()
-    } else {
-        format!(", {}", truncate(title, 80))
-    };
-    Ok(format!(
-        "Экран {}x{}{}:\n{answer}",
-        capture.width, capture.height, title
-    ))
+    let http_started = Instant::now();
+    let answer = llm::analyze_image(cfg, &capture.base64_jpeg, prompt).await;
+    let vision_http_ms = http_started.elapsed().as_millis() as u64;
+    if cfg.debug {
+        eprintln!(
+            "[{}] [vision] see_screen {}x{}: capture_ms={capture_ms}ms, vision_http_ms={vision_http_ms}ms",
+            crate::config::log_timestamp(),
+            capture.width,
+            capture.height
+        );
+    }
+    let result = answer.map(|answer| {
+        let title = capture.window_title.trim();
+        let title = if title.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", truncate(title, 80))
+        };
+        format!(
+            "Экран {}x{}{}:\n{answer}",
+            capture.width, capture.height, title
+        )
+    });
+    (result, Some(capture_ms), Some(vision_http_ms))
 }
 
 const MAX_PAGE_BYTES: usize = 512 * 1024;
@@ -2203,7 +2268,11 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str) -> Result<String> {
     } else {
         resolve_existing(cfg, cwd)?
     };
-    eprintln!("  [exec] {command}  (cwd: {})", workdir.display());
+    eprintln!(
+        "[{}]   [exec] {command}  (cwd: {})",
+        crate::config::log_timestamp(),
+        workdir.display()
+    );
 
     // cmd.exe writes Cyrillic in the OEM code page; decode as UTF-8 after
     // switching the console to 65001, otherwise `dir` output is all "????".

@@ -16,10 +16,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::llm::{self, TurnCallbacks};
+use crate::llm::{self, LlmRoundMetrics, LlmTurnMetrics, ToolCallMetrics, TurnCallbacks};
 use crate::memory::{self, MemoryStore};
-use crate::tts::{Tts, TtsHandle};
-use crate::wake::{WakeEvent, WakeHandle};
+use crate::tts::{Tts, TtsHandle, TtsUtteranceMetric};
+use crate::wake::{WakeEvent, WakeHandle, WakeMetrics};
 use crate::{mcp, stt, windows_media};
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -35,11 +35,35 @@ pub enum AssistantState {
     Muted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptSource {
+    #[default]
     Voice,
     Text,
+}
+
+/// Structured latency profile for one assistant turn. Frontends can log or
+/// render this without re-deriving timings from the console output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TurnMetrics {
+    pub origin: TranscriptSource,
+    pub vad_speech_ms: u64,
+    pub vad_tail_ms: u64,
+    pub stt_engine: String,
+    pub stt_ms: u64,
+    pub aliases_ms: u64,
+    pub duck_ms: u64,
+    pub prompt_memory_ms: u64,
+    pub llm_rounds: Vec<LlmRoundMetrics>,
+    pub tools: Vec<ToolCallMetrics>,
+    pub tts_engine: Option<String>,
+    pub tts_synth_first_ms: Option<u64>,
+    pub tts_utterances: Vec<TtsUtteranceMetric>,
+    pub first_audio_from_turn_ms: Option<u64>,
+    pub tts_playback_lag_ms: Option<u64>,
+    pub total_ms: u64,
+    pub voice_e2e_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +103,7 @@ pub enum EngineEvent {
         total_ms: u64,
         interrupted: bool,
     },
+    TurnPerf(TurnMetrics),
     ToolStarted {
         name: String,
     },
@@ -181,6 +206,7 @@ struct QueuedTurn {
     text: String,
     speak: bool,
     origin: TurnOrigin,
+    wake: Option<WakeMetrics>,
 }
 
 struct ReminderJob {
@@ -195,12 +221,13 @@ enum TurnSignal {
 
 enum BargeSignal {
     Wake,
-    Command(String),
+    Command(String, Option<WakeMetrics>),
 }
 
 struct TurnTaskResult {
     history: Vec<Value>,
     result: std::result::Result<String, String>,
+    metrics: LlmTurnMetrics,
 }
 
 struct StartedTurn {
@@ -221,6 +248,9 @@ struct ActiveTurn {
     limiter: TtsLimiter,
     partial: String,
     spoke_any: bool,
+    wake: Option<WakeMetrics>,
+    duck_ms: u64,
+    prompt_memory_ms: u64,
     _duck: Option<windows_media::AudioDuckGuard>,
     barge_done: Option<Arc<AtomicBool>>,
     barge_thread: Option<std::thread::JoinHandle<()>>,
@@ -544,6 +574,7 @@ impl JarvisEngine {
                     text,
                     speak,
                     origin: TurnOrigin::Text,
+                    wake: None,
                 };
                 if self.busy(active, tts_wait) {
                     self.request_interrupt(active);
@@ -620,6 +651,7 @@ impl JarvisEngine {
     }
 
     async fn start_turn(&mut self, turn: QueuedTurn) -> StartedTurn {
+        let turn_started = Instant::now();
         self.emit(EngineEvent::Transcript {
             text: turn.text.clone(),
             source: turn.origin.transcript_source(),
@@ -629,23 +661,27 @@ impl JarvisEngine {
             self.set_state(AssistantState::Thinking);
         }
 
+        let prompt_started = Instant::now();
         if self.history.is_empty() {
             self.history.push(system_message());
         } else {
             self.history[0] = system_message();
         }
+        let prompt_memory_ms = prompt_started.elapsed().as_millis() as u64;
 
         let history_before = self.history.clone();
         let mut task_history = self.history.clone();
         task_history.push(json!({"role": "user", "content": turn.text.clone()}));
 
         let speak = turn.speak && !self.control.muted;
+        let duck_started = Instant::now();
         let duck = if speak {
             acquire_duck(&self.cfg).await
         } else {
             None
         };
-        self.tts.take_first_audio();
+        let duck_ms = duck_started.elapsed().as_millis() as u64;
+        self.tts.reset_turn_stats();
         let generation = self.tts.generation();
 
         let interrupted = Arc::new(AtomicBool::new(false));
@@ -685,7 +721,7 @@ impl JarvisEngine {
                 on_tool_finished: &on_tool_finished,
             };
             let mut history = task_history;
-            let result = llm::run_turn_with_callbacks(
+            let (result, metrics) = llm::run_turn_with_metrics(
                 &client,
                 &cfg,
                 &mut history,
@@ -696,6 +732,7 @@ impl JarvisEngine {
             TurnTaskResult {
                 history,
                 result: result.map_err(|err| format!("{err:#}")),
+                metrics,
             }
         });
 
@@ -703,7 +740,7 @@ impl JarvisEngine {
 
         StartedTurn {
             active: ActiveTurn {
-                started: Instant::now(),
+                started: turn_started,
                 origin: turn.origin,
                 speak,
                 generation,
@@ -714,6 +751,9 @@ impl JarvisEngine {
                 limiter,
                 partial: String::new(),
                 spoke_any: false,
+                wake: turn.wake,
+                duck_ms,
+                prompt_memory_ms,
                 _duck: duck,
                 barge_done,
                 barge_thread,
@@ -744,16 +784,58 @@ impl JarvisEngine {
 
     async fn finish_turn(&mut self, mut turn: ActiveTurn) -> NextWork {
         self.stop_barge(&mut turn);
+        let tts_stats = self.tts.take_turn_stats();
         self.tts.reset();
 
         let total = turn.started.elapsed();
-        let tts_first = self
-            .tts
-            .take_first_audio()
-            .map(|at| at.saturating_duration_since(turn.started))
-            .unwrap_or_default();
+        let first_audio_from_turn = tts_stats
+            .first_audio_at
+            .map(|at| at.saturating_duration_since(turn.started));
+        let tts_first = first_audio_from_turn.unwrap_or_default();
+        let tts_playback_lag = match (tts_stats.first_audio_at, turn.first_sentence_at) {
+            (Some(audio), Some(sentence)) => Some(audio.saturating_duration_since(sentence)),
+            _ => None,
+        };
         let interrupted = turn.interrupted.load(Ordering::SeqCst);
         let outcome = turn.outcome.take();
+        let wake = turn.wake.clone();
+        let llm_metrics = outcome
+            .as_ref()
+            .map(|result| result.metrics.clone())
+            .unwrap_or_default();
+
+        let origin = turn.origin.transcript_source();
+        let vad_speech_ms = wake.as_ref().map(|w| w.vad_speech_ms).unwrap_or_default();
+        let vad_tail_ms = wake.as_ref().map(|w| w.vad_tail_ms).unwrap_or_default();
+        let stt_engine = wake
+            .as_ref()
+            .map(|w| w.stt_engine.clone())
+            .unwrap_or_default();
+        let stt_ms = wake.as_ref().map(|w| w.stt_ms).unwrap_or_default();
+        let aliases_ms = wake.as_ref().map(|w| w.aliases_ms).unwrap_or_default();
+        let first_audio_ms = first_audio_from_turn.map(|d| d.as_millis() as u64);
+        let voice_e2e_ms = (turn.origin == TurnOrigin::Voice)
+            .then(|| vad_tail_ms + stt_ms + first_audio_ms.unwrap_or_default());
+
+        self.emit(EngineEvent::TurnPerf(TurnMetrics {
+            origin,
+            vad_speech_ms,
+            vad_tail_ms,
+            stt_engine,
+            stt_ms,
+            aliases_ms,
+            duck_ms: turn.duck_ms,
+            prompt_memory_ms: turn.prompt_memory_ms,
+            llm_rounds: llm_metrics.rounds,
+            tools: llm_metrics.tools,
+            tts_engine: tts_stats.engine,
+            tts_synth_first_ms: tts_stats.synth_first_ms,
+            tts_utterances: tts_stats.utterances,
+            first_audio_from_turn_ms: first_audio_ms,
+            tts_playback_lag_ms: tts_playback_lag.map(|d| d.as_millis() as u64),
+            total_ms: total.as_millis() as u64,
+            voice_e2e_ms,
+        }));
 
         let reply_text = match outcome {
             Some(result) => match result.result {
@@ -851,7 +933,7 @@ impl JarvisEngine {
     fn handle_barge(&mut self, signal: BargeSignal) {
         match signal {
             BargeSignal::Wake => self.listen_after_turn = true,
-            BargeSignal::Command(text) => {
+            BargeSignal::Command(text, wake) => {
                 if is_stop_phrase(&text) {
                     self.listen_after_turn = false;
                 } else {
@@ -859,6 +941,7 @@ impl JarvisEngine {
                         text,
                         speak: true,
                         origin: TurnOrigin::Voice,
+                        wake,
                     });
                 }
             }
@@ -915,7 +998,7 @@ impl JarvisEngine {
             wake.pause();
         }
         self.reminder_duck = acquire_duck(&self.cfg).await;
-        self.tts.take_first_audio();
+        self.tts.reset_turn_stats();
         self.set_state(AssistantState::Speaking);
         self.tts.say(&format!("Напоминание: {}", job.label));
         Some(self.spawn_tts_wait(WaitKind::Reminder))
@@ -972,7 +1055,9 @@ impl JarvisEngine {
                     Some(WakeEvent::Command(text)) => {
                         interrupted.store(true, Ordering::SeqCst);
                         tts.interrupt();
-                        let _ = signals.send(TurnSignal::Barge(BargeSignal::Command(text)));
+                        let metrics = barge.take_last_metrics();
+                        let _ =
+                            signals.send(TurnSignal::Barge(BargeSignal::Command(text, metrics)));
                         break;
                     }
                     Some(WakeEvent::Timeout) | None => {}
@@ -1020,11 +1105,13 @@ impl JarvisEngine {
                     if text.trim().is_empty() {
                         continue;
                     }
+                    let wake = self.wake.as_ref().and_then(|wake| wake.take_last_metrics());
                     return Some(
                         self.start_turn(QueuedTurn {
                             text,
                             speak: true,
                             origin: TurnOrigin::Voice,
+                            wake,
                         })
                         .await,
                     );
@@ -1262,6 +1349,12 @@ pub async fn ask_once(client: &reqwest::Client, cfg: &Config, question: &str) ->
     ask_once_with_callbacks(client, cfg, question, &callbacks).await
 }
 
+/// Result of a headless one-shot ask, including the latency profile.
+pub struct AskOutcome {
+    pub answer: String,
+    pub metrics: TurnMetrics,
+}
+
 /// Ask one question with caller-provided streaming/tool callbacks.
 pub async fn ask_once_with_callbacks(
     client: &reqwest::Client,
@@ -1269,14 +1362,44 @@ pub async fn ask_once_with_callbacks(
     question: &str,
     callbacks: &TurnCallbacks<'_>,
 ) -> Result<String> {
+    ask_once_with_metrics(client, cfg, question, callbacks)
+        .await
+        .map(|outcome| outcome.answer)
+}
+
+/// Ask one question and return both the answer and structured turn metrics.
+pub async fn ask_once_with_metrics(
+    client: &reqwest::Client,
+    cfg: &Config,
+    question: &str,
+    callbacks: &TurnCallbacks<'_>,
+) -> Result<AskOutcome> {
+    let started = Instant::now();
     let _store = init_memory(cfg)?;
     cfg.publish();
     mcp::init().await;
 
+    let prompt_started = Instant::now();
     let mut history = vec![system_message()];
+    let prompt_memory_ms = prompt_started.elapsed().as_millis() as u64;
     history.push(json!({"role": "user", "content": question}));
     let interrupted = AtomicBool::new(false);
-    llm::run_turn_with_callbacks(client, cfg, &mut history, callbacks, &interrupted).await
+    let (result, llm_metrics) =
+        llm::run_turn_with_metrics(client, cfg, &mut history, callbacks, &interrupted).await;
+    let answer = result?;
+    let total_ms = started.elapsed().as_millis() as u64;
+
+    Ok(AskOutcome {
+        answer,
+        metrics: TurnMetrics {
+            origin: TranscriptSource::Text,
+            prompt_memory_ms,
+            llm_rounds: llm_metrics.rounds,
+            tools: llm_metrics.tools,
+            total_ms,
+            ..TurnMetrics::default()
+        },
+    })
 }
 
 /// Current system prompt with user context, persisted memories and local time.
@@ -1447,6 +1570,79 @@ mod tests {
         let value = serde_json::to_value(&error).unwrap();
         assert_eq!(value["type"], "error");
         assert_eq!(value["data"], "boom");
+    }
+
+    #[test]
+    fn turn_perf_serializes_structured_metrics() {
+        let metrics = TurnMetrics {
+            origin: TranscriptSource::Voice,
+            vad_speech_ms: 1_240,
+            vad_tail_ms: 700,
+            stt_engine: "gigaam".to_string(),
+            stt_ms: 420,
+            aliases_ms: 2,
+            duck_ms: 3,
+            prompt_memory_ms: 1,
+            llm_rounds: vec![
+                llm::LlmRoundMetrics {
+                    round: 1,
+                    ttft_ms: 300,
+                    first_sentence_ms: Some(640),
+                    total_ms: 700,
+                },
+                llm::LlmRoundMetrics {
+                    round: 2,
+                    ttft_ms: 210,
+                    first_sentence_ms: None,
+                    total_ms: 260,
+                },
+            ],
+            tools: vec![llm::ToolCallMetrics {
+                name: "see_screen".to_string(),
+                duration_ms: 850,
+                capture_ms: Some(120),
+                vision_http_ms: Some(700),
+            }],
+            tts_engine: Some("supertonic".to_string()),
+            tts_synth_first_ms: Some(310),
+            tts_utterances: vec![TtsUtteranceMetric {
+                engine: "supertonic".to_string(),
+                synth_ms: 310,
+            }],
+            first_audio_from_turn_ms: Some(1_120),
+            tts_playback_lag_ms: Some(50),
+            total_ms: 2_345,
+            voice_e2e_ms: Some(2_240),
+        };
+        let event = EngineEvent::TurnPerf(metrics);
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "turn_perf");
+        assert_eq!(value["data"]["origin"], "voice");
+        assert_eq!(value["data"]["stt_engine"], "gigaam");
+        assert_eq!(value["data"]["llm_rounds"][0]["round"], 1);
+        assert_eq!(value["data"]["llm_rounds"][1]["round"], 2);
+        assert_eq!(value["data"]["tools"][0]["name"], "see_screen");
+        assert_eq!(value["data"]["tools"][0]["capture_ms"], 120);
+        assert_eq!(value["data"]["tools"][0]["vision_http_ms"], 700);
+        assert_eq!(value["data"]["tts_utterances"][0]["synth_ms"], 310);
+        assert_eq!(value["data"]["voice_e2e_ms"], 2_240);
+
+        let decoded: EngineEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn turn_perf_omits_unmeasured_optional_fields() {
+        let event = EngineEvent::TurnPerf(TurnMetrics {
+            origin: TranscriptSource::Text,
+            total_ms: 120,
+            ..TurnMetrics::default()
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "turn_perf");
+        assert_eq!(value["data"]["origin"], "text");
+        assert_eq!(value["data"]["total_ms"], 120);
+        assert!(value["data"]["tts_engine"].is_null());
     }
 
     #[test]
