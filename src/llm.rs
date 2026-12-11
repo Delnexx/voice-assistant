@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -30,6 +30,28 @@ pub struct Call {
     pub id: String,
     pub name: String,
     pub args: String,
+}
+
+/// Synchronous hooks for streaming UIs, logging and TTS. The callbacks are
+/// invoked from the async turn loop but must stay cheap and non-blocking.
+pub struct TurnCallbacks<'a> {
+    pub on_sentence: &'a (dyn Fn(&str) + Send + Sync),
+    pub on_tool_started: &'a (dyn Fn(&str) + Send + Sync),
+    pub on_tool_finished: &'a (dyn Fn(&str, &str) + Send + Sync),
+}
+
+fn noop_sentence(_: &str) {}
+fn noop_tool_started(_: &str) {}
+fn noop_tool_finished(_: &str, _: &str) {}
+
+impl TurnCallbacks<'static> {
+    pub fn noop() -> Self {
+        TurnCallbacks {
+            on_sentence: &noop_sentence,
+            on_tool_started: &noop_tool_started,
+            on_tool_finished: &noop_tool_finished,
+        }
+    }
 }
 
 fn contains_dsml(text: &str) -> bool {
@@ -170,7 +192,22 @@ pub async fn run_turn(
     client: &reqwest::Client,
     cfg: &Config,
     history: &mut Vec<Value>,
-    say: &dyn Fn(&str),
+    say: &(dyn Fn(&str) + Send + Sync),
+    interrupted: &AtomicBool,
+) -> Result<String> {
+    let callbacks = TurnCallbacks {
+        on_sentence: say,
+        on_tool_started: &noop_tool_started,
+        on_tool_finished: &noop_tool_finished,
+    };
+    run_turn_with_callbacks(client, cfg, history, &callbacks, interrupted).await
+}
+
+pub async fn run_turn_with_callbacks(
+    client: &reqwest::Client,
+    cfg: &Config,
+    history: &mut Vec<Value>,
+    callbacks: &TurnCallbacks<'_>,
     interrupted: &AtomicBool,
 ) -> Result<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -190,17 +227,19 @@ pub async fn run_turn(
             }));
         }
 
-        let round_started = Instant::now();
-        let streamed = stream_once(client, cfg, history, say, interrupted, mode).await;
+        let streamed = stream_once(
+            client,
+            cfg,
+            history,
+            callbacks.on_sentence,
+            interrupted,
+            mode,
+        )
+        .await;
         if final_round {
             history.pop();
         }
         let (content, calls) = streamed?;
-        println!(
-            "  [llm] раунд {}: {:.1} s",
-            round + 1,
-            round_started.elapsed().as_secs_f32()
-        );
 
         if calls.is_empty() || final_round {
             let final_text = if content.trim().is_empty() {
@@ -232,19 +271,16 @@ pub async fn run_turn(
 
         for call in &calls {
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
-            let tool_started = Instant::now();
             let result = if seen.insert(key) {
-                tools::execute(client, cfg, &call.name, &call.args).await
+                (callbacks.on_tool_started)(&call.name);
+                let result = tools::execute(client, cfg, &call.name, &call.args).await;
+                let preview = result.lines().next().unwrap_or("");
+                (callbacks.on_tool_finished)(&call.name, &truncate(preview, 120));
+                result
             } else {
                 "Этот запрос уже выполнялся в текущем ходе. Используй уже полученные данные и ответь пользователю.".to_string()
             };
             let preview = result.lines().next().unwrap_or("");
-            println!(
-                "  [tool] {} ({:.1} s) -> {}",
-                call.name,
-                tool_started.elapsed().as_secs_f32(),
-                truncate(preview, 90)
-            );
             tool_notes.push(format!("{} -> {}", call.name, truncate(preview, 120)));
             history.push(json!({
                 "role": "tool",
@@ -450,7 +486,7 @@ async fn stream_once(
     client: &reqwest::Client,
     cfg: &Config,
     history: &[Value],
-    say: &dyn Fn(&str),
+    say: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     mode: ToolMode,
 ) -> Result<(String, Vec<Call>)> {

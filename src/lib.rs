@@ -1,0 +1,19 @@
+//! Reusable JARVIS runtime: voice loop, LLM/tool orchestration, and Windows
+//! integrations shared by the CLI and future desktop shells.
+
+pub mod aliases;
+pub mod android_dj;
+pub mod audio;
+pub mod audio_output;
+pub mod config;
+pub mod engine;
+pub mod llm;
+pub mod mcp;
+pub mod memory;
+pub mod pc_control;
+pub mod stt;
+pub mod tools;
+pub mod tts;
+pub mod vision;
+pub mod wake;
+pub mod windows_media;

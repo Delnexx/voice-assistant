@@ -1,0 +1,1538 @@
+//! Headless assistant runtime.
+//!
+//! `JarvisEngine` owns the voice loop, LLM/tool turns, TTS, reminders and media
+//! state. Frontends communicate through [`EngineCommand`] and subscribe to
+//! [`EngineEvent`] over a Tokio broadcast channel.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::config::Config;
+use crate::llm::{self, TurnCallbacks};
+use crate::memory::{self, MemoryStore};
+use crate::tts::{Tts, TtsHandle};
+use crate::wake::{WakeEvent, WakeHandle};
+use crate::{mcp, stt, windows_media};
+
+pub const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantState {
+    #[default]
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    Muted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptSource {
+    Voice,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSummary {
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub status: String,
+}
+
+impl From<windows_media::NowPlaying> for MediaSummary {
+    fn from(value: windows_media::NowPlaying) -> Self {
+        MediaSummary {
+            app_id: value.app_id,
+            title: value.title,
+            artist: value.artist,
+            album: value.album,
+            status: value.status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EngineEvent {
+    StateChanged(AssistantState),
+    Transcript {
+        text: String,
+        source: TranscriptSource,
+    },
+    AssistantSentence(String),
+    AssistantReply {
+        text: String,
+        llm_ttft_ms: u64,
+        tts_first_ms: u64,
+        total_ms: u64,
+        interrupted: bool,
+    },
+    ToolStarted {
+        name: String,
+    },
+    ToolFinished {
+        name: String,
+        summary: String,
+    },
+    ReminderFired {
+        id: i64,
+        label: String,
+    },
+    NowPlaying(Option<MediaSummary>),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EngineCommand {
+    SubmitText { text: String, speak: bool },
+    TriggerListen,
+    InterruptSpeech,
+    SetMuted(bool),
+    ToggleMute,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EngineControl {
+    state: AssistantState,
+    muted: bool,
+    shutdown: bool,
+}
+
+impl Default for EngineControl {
+    fn default() -> Self {
+        EngineControl {
+            state: AssistantState::Idle,
+            muted: false,
+            shutdown: false,
+        }
+    }
+}
+
+impl EngineControl {
+    /// Apply commands whose effect is purely state-machine logic. Returns the
+    /// events the frontend must see. Side effects (wake/TTS) live in the engine.
+    fn apply(&mut self, command: &EngineCommand) -> Vec<EngineEvent> {
+        match command {
+            EngineCommand::SetMuted(muted) => {
+                self.muted = *muted;
+                self.state = if *muted {
+                    AssistantState::Muted
+                } else {
+                    AssistantState::Idle
+                };
+                vec![EngineEvent::StateChanged(self.state)]
+            }
+            EngineCommand::ToggleMute => {
+                self.muted = !self.muted;
+                self.state = if self.muted {
+                    AssistantState::Muted
+                } else {
+                    AssistantState::Idle
+                };
+                vec![EngineEvent::StateChanged(self.state)]
+            }
+            EngineCommand::Shutdown => {
+                self.shutdown = true;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn transition(&mut self, state: AssistantState) -> Option<EngineEvent> {
+        if self.state == state {
+            return None;
+        }
+        self.state = state;
+        Some(EngineEvent::StateChanged(state))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOrigin {
+    Voice,
+    Text,
+}
+
+impl TurnOrigin {
+    fn transcript_source(self) -> TranscriptSource {
+        match self {
+            TurnOrigin::Voice => TranscriptSource::Voice,
+            TurnOrigin::Text => TranscriptSource::Text,
+        }
+    }
+}
+
+struct QueuedTurn {
+    text: String,
+    speak: bool,
+    origin: TurnOrigin,
+}
+
+struct ReminderJob {
+    id: i64,
+    label: String,
+}
+
+enum TurnSignal {
+    Sentence(String),
+    Barge(BargeSignal),
+}
+
+enum BargeSignal {
+    Wake,
+    Command(String),
+}
+
+struct TurnTaskResult {
+    history: Vec<Value>,
+    result: std::result::Result<String, String>,
+}
+
+struct StartedTurn {
+    active: ActiveTurn,
+    join: JoinHandle<TurnTaskResult>,
+    signals: mpsc::UnboundedReceiver<TurnSignal>,
+}
+
+struct ActiveTurn {
+    started: Instant,
+    origin: TurnOrigin,
+    speak: bool,
+    generation: u64,
+    history_before: Vec<Value>,
+    user_text: String,
+    interrupted: Arc<AtomicBool>,
+    first_sentence_at: Option<Instant>,
+    limiter: TtsLimiter,
+    partial: String,
+    spoke_any: bool,
+    _duck: Option<windows_media::AudioDuckGuard>,
+    barge_done: Option<Arc<AtomicBool>>,
+    barge_thread: Option<std::thread::JoinHandle<()>>,
+    outcome: Option<TurnTaskResult>,
+}
+
+struct TtsWait {
+    token: u64,
+    kind: WaitKind,
+    join: JoinHandle<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitKind {
+    Turn,
+    Reminder,
+}
+
+enum NextWork {
+    None,
+    Turn(Box<StartedTurn>),
+    Reminder(TtsWait),
+}
+
+enum CommandOutcome {
+    Continue(Option<NextWork>),
+    Shutdown,
+}
+
+/// Frontend handle returned by [`JarvisEngine::start`].
+pub struct EngineHandle {
+    command_tx: mpsc::UnboundedSender<EngineCommand>,
+    event_tx: broadcast::Sender<EngineEvent>,
+    join: JoinHandle<Result<()>>,
+}
+
+impl EngineHandle {
+    pub fn command_sender(&self) -> mpsc::UnboundedSender<EngineCommand> {
+        self.command_tx.clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn send(
+        &self,
+        command: EngineCommand,
+    ) -> std::result::Result<(), mpsc::error::SendError<EngineCommand>> {
+        self.command_tx.send(command)
+    }
+
+    pub async fn wait(self) -> Result<()> {
+        self.join.await.context("engine task")?
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        let _ = self.command_tx.send(EngineCommand::Shutdown);
+        self.wait().await
+    }
+}
+
+pub struct JarvisEngine {
+    cfg: Config,
+    store: MemoryStore,
+    client: reqwest::Client,
+    events: broadcast::Sender<EngineEvent>,
+    tts: Arc<Tts>,
+    tts_handle: TtsHandle,
+    wake: Option<WakeHandle>,
+    wake_retry_at: Instant,
+    history: Vec<Value>,
+    control: EngineControl,
+    queued_turns: VecDeque<QueuedTurn>,
+    queued_reminders: VecDeque<ReminderJob>,
+    listen_after_turn: bool,
+    reminder_duck: Option<windows_media::AudioDuckGuard>,
+    reminder_task: Option<JoinHandle<()>>,
+    media_task: Option<JoinHandle<()>>,
+    wait_token: u64,
+}
+
+impl JarvisEngine {
+    /// Start the engine on the current Tokio runtime. The returned handle owns
+    /// the command/event channels and can be used by a CLI, Tauri, or tests.
+    pub fn start(cfg: Config) -> Result<EngineHandle> {
+        let store = init_memory(&cfg)?;
+        cfg.publish();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let tts = Arc::new(Tts::spawn(cfg.clone()));
+        let tts_handle = tts.handle();
+
+        let engine = JarvisEngine {
+            cfg,
+            store,
+            client,
+            events: event_tx.clone(),
+            tts,
+            tts_handle,
+            wake: None,
+            wake_retry_at: Instant::now() + Duration::from_secs(10),
+            history: vec![system_message()],
+            control: EngineControl::default(),
+            queued_turns: VecDeque::new(),
+            queued_reminders: VecDeque::new(),
+            listen_after_turn: false,
+            reminder_duck: None,
+            reminder_task: None,
+            media_task: None,
+            wait_token: 0,
+        };
+
+        let join = tokio::spawn(async move { engine.run(command_rx).await });
+        Ok(EngineHandle {
+            command_tx,
+            event_tx,
+            join,
+        })
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<EngineCommand>) -> Result<()> {
+        self.emit(EngineEvent::StateChanged(self.control.state));
+        self.tts.warmup();
+        mcp::init().await;
+
+        let stt_cfg = self.cfg.clone();
+        tokio::task::spawn_blocking(move || stt::warmup(&stt_cfg));
+
+        let (mut reminder_rx, reminder_task) = spawn_reminder_task(self.store.clone());
+        self.reminder_task = Some(reminder_task);
+        self.media_task = Some(spawn_media_poll(self.events.clone()));
+
+        if self.cfg.wake_enabled {
+            let _ = self.ensure_wake().await;
+        }
+
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut active: Option<ActiveTurn> = None;
+        let mut active_join: Option<JoinHandle<TurnTaskResult>> = None;
+        let mut active_rx: Option<mpsc::UnboundedReceiver<TurnSignal>> = None;
+        let mut tts_wait: Option<TtsWait> = None;
+
+        macro_rules! apply_next {
+            ($next:expr) => {
+                match $next {
+                    NextWork::None => {}
+                    NextWork::Turn(started) => {
+                        let started = *started;
+                        active = Some(started.active);
+                        active_join = Some(started.join);
+                        active_rx = Some(started.signals);
+                    }
+                    NextWork::Reminder(wait) => {
+                        tts_wait = Some(wait);
+                    }
+                }
+            };
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+
+                command = commands.recv() => {
+                    let Some(command) = command else { break; };
+                    match self.handle_command(command, &mut active, &mut tts_wait).await {
+                        CommandOutcome::Shutdown => break,
+                        CommandOutcome::Continue(next) => {
+                            if let Some(next) = next {
+                                apply_next!(next);
+                            }
+                        }
+                    }
+                }
+
+                result = async {
+                    match active_join.as_mut() {
+                        Some(join) => join.await,
+                        None => std::future::pending().await,
+                    }
+                }, if active_join.is_some() => {
+                    active_join = None;
+                    if let Some(mut rx) = active_rx.take() {
+                        while let Ok(signal) = rx.try_recv() {
+                            match signal {
+                                TurnSignal::Sentence(sentence) => {
+                                    self.handle_sentence(&mut active, sentence);
+                                }
+                                TurnSignal::Barge(signal) => {
+                                    self.handle_barge(signal);
+                                }
+                            }
+                        }
+                    }
+                    match result {
+                        Ok(task) => {
+                            if let Some(turn) = active.as_mut() {
+                                turn.outcome = Some(task);
+                            }
+                            if let Some(next) = self.after_llm(&mut active, &mut tts_wait).await {
+                                apply_next!(next);
+                            }
+                        }
+                        Err(err) => {
+                            self.emit(EngineEvent::Error(format!("LLM task failed: {err}")));
+                            if let Some(mut turn) = active.take() {
+                                self.stop_barge(&mut turn);
+                            }
+                            self.history = vec![system_message()];
+                            let next = self.next_idle_work(false).await;
+                            apply_next!(next);
+                        }
+                    }
+                }
+
+                signal = async {
+                    match active_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if active_rx.is_some() => {
+                    match signal {
+                        Some(TurnSignal::Sentence(sentence)) => {
+                            self.handle_sentence(&mut active, sentence);
+                        }
+                        Some(TurnSignal::Barge(signal)) => {
+                            self.handle_barge(signal);
+                        }
+                        None => active_rx = None,
+                    }
+                }
+
+                result = async {
+                    match tts_wait.as_mut() {
+                        Some(wait) => (&mut wait.join).await,
+                        None => std::future::pending().await,
+                    }
+                }, if tts_wait.is_some() => {
+                    let wait = tts_wait.take().expect("tts wait");
+                    if let Err(err) = result {
+                        self.emit(EngineEvent::Error(format!("TTS wait failed: {err}")));
+                    }
+                    if wait.token == self.wait_token {
+                        match wait.kind {
+                            WaitKind::Turn => {
+                                let next = match active.take() {
+                                    Some(turn) => self.finish_turn(turn).await,
+                                    None => self.next_idle_work(false).await,
+                                };
+                                apply_next!(next);
+                            }
+                            WaitKind::Reminder => {
+                                let next = self.finish_reminder().await;
+                                apply_next!(next);
+                            }
+                        }
+                    }
+                }
+
+                job = reminder_rx.recv() => {
+                    let Some(job) = job else { break; };
+                    self.emit(EngineEvent::ReminderFired {
+                        id: job.id,
+                        label: job.label.clone(),
+                    });
+                    if self.control.muted || active.is_some() || tts_wait.is_some() {
+                        self.queued_reminders.push_back(job);
+                    } else if let Some(wait) = self.start_reminder(&job).await {
+                        tts_wait = Some(wait);
+                    }
+                }
+
+                _ = ticker.tick() => {
+                    if active.is_none() && tts_wait.is_none() && !self.control.muted {
+                        if let Some(started) = self.poll_wake().await {
+                            active = Some(started.active);
+                            active_join = Some(started.join);
+                            active_rx = Some(started.signals);
+                        }
+                        self.check_wake().await;
+                    }
+                }
+            }
+        }
+
+        self.stop_all(active, tts_wait, active_join, active_rx)
+            .await;
+        Ok(())
+    }
+
+    async fn handle_command(
+        &mut self,
+        command: EngineCommand,
+        active: &mut Option<ActiveTurn>,
+        tts_wait: &mut Option<TtsWait>,
+    ) -> CommandOutcome {
+        let events = self.control.apply(&command);
+        for event in events {
+            self.emit(event);
+        }
+
+        if self.control.shutdown {
+            self.request_interrupt(active);
+            self.tts.interrupt();
+            return CommandOutcome::Shutdown;
+        }
+
+        match command {
+            EngineCommand::SubmitText { text, speak } => {
+                if text.trim().is_empty() {
+                    self.emit(EngineEvent::Error("empty text".to_string()));
+                    return CommandOutcome::Continue(None);
+                }
+                let turn = QueuedTurn {
+                    text,
+                    speak,
+                    origin: TurnOrigin::Text,
+                };
+                if self.busy(active, tts_wait) {
+                    self.request_interrupt(active);
+                    self.queued_turns.push_back(turn);
+                    CommandOutcome::Continue(None)
+                } else {
+                    CommandOutcome::Continue(Some(NextWork::Turn(Box::new(
+                        self.start_turn(turn).await,
+                    ))))
+                }
+            }
+            EngineCommand::TriggerListen => {
+                if self.control.muted {
+                    self.emit(EngineEvent::Error(
+                        "JARVIS is muted; unmute before listening".to_string(),
+                    ));
+                    return CommandOutcome::Continue(None);
+                }
+                if self.busy(active, tts_wait) {
+                    self.request_interrupt(active);
+                    self.listen_after_turn = true;
+                    CommandOutcome::Continue(None)
+                } else {
+                    self.arm_listen().await;
+                    CommandOutcome::Continue(None)
+                }
+            }
+            EngineCommand::InterruptSpeech => {
+                self.request_interrupt(active);
+                if !self.control.muted && !self.busy(active, tts_wait) {
+                    if let Some(wake) = &self.wake {
+                        wake.resume();
+                    }
+                    self.set_state(AssistantState::Idle);
+                }
+                CommandOutcome::Continue(None)
+            }
+            EngineCommand::SetMuted(_) | EngineCommand::ToggleMute => {
+                if self.control.muted {
+                    if let Some(wake) = &self.wake {
+                        wake.pause();
+                    }
+                    self.tts.interrupt();
+                    self.set_state(AssistantState::Muted);
+                } else {
+                    self.resume_wake();
+                    if self.busy(active, tts_wait) {
+                        self.set_state(
+                            if active.as_ref().is_some_and(|turn| turn.outcome.is_some()) {
+                                AssistantState::Speaking
+                            } else {
+                                AssistantState::Thinking
+                            },
+                        );
+                    } else {
+                        return CommandOutcome::Continue(Some(self.next_idle_work(false).await));
+                    }
+                }
+                CommandOutcome::Continue(None)
+            }
+            EngineCommand::Shutdown => unreachable!("shutdown handled above"),
+        }
+    }
+
+    fn busy(&self, active: &Option<ActiveTurn>, tts_wait: &Option<TtsWait>) -> bool {
+        active.is_some() || tts_wait.is_some()
+    }
+
+    fn request_interrupt(&self, active: &mut Option<ActiveTurn>) {
+        if let Some(turn) = active.as_mut() {
+            turn.interrupted.store(true, Ordering::SeqCst);
+        }
+        self.tts.interrupt();
+    }
+
+    async fn start_turn(&mut self, turn: QueuedTurn) -> StartedTurn {
+        self.emit(EngineEvent::Transcript {
+            text: turn.text.clone(),
+            source: turn.origin.transcript_source(),
+        });
+
+        if !self.control.muted {
+            self.set_state(AssistantState::Thinking);
+        }
+
+        if self.history.is_empty() {
+            self.history.push(system_message());
+        } else {
+            self.history[0] = system_message();
+        }
+
+        let history_before = self.history.clone();
+        let mut task_history = self.history.clone();
+        task_history.push(json!({"role": "user", "content": turn.text.clone()}));
+
+        let speak = turn.speak && !self.control.muted;
+        let duck = if speak {
+            acquire_duck(&self.cfg).await
+        } else {
+            None
+        };
+        self.tts.take_first_audio();
+        let generation = self.tts.generation();
+
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+        let (barge_done, barge_thread) = if speak {
+            self.start_barge(&signal_tx, &interrupted)
+        } else {
+            (None, None)
+        };
+
+        let client = self.client.clone();
+        let cfg = self.cfg.clone();
+        let tool_started_events = self.events.clone();
+        let tool_finished_events = self.events.clone();
+        let sentence_tx = signal_tx.clone();
+        let task_interrupted = interrupted.clone();
+
+        let on_sentence = move |sentence: &str| {
+            let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
+        };
+        let on_tool_started = move |name: &str| {
+            let _ = tool_started_events.send(EngineEvent::ToolStarted {
+                name: name.to_string(),
+            });
+        };
+        let on_tool_finished = move |name: &str, summary: &str| {
+            let _ = tool_finished_events.send(EngineEvent::ToolFinished {
+                name: name.to_string(),
+                summary: summary.to_string(),
+            });
+        };
+
+        let join = tokio::spawn(async move {
+            let callbacks = TurnCallbacks {
+                on_sentence: &on_sentence,
+                on_tool_started: &on_tool_started,
+                on_tool_finished: &on_tool_finished,
+            };
+            let mut history = task_history;
+            let result = llm::run_turn_with_callbacks(
+                &client,
+                &cfg,
+                &mut history,
+                &callbacks,
+                &task_interrupted,
+            )
+            .await;
+            TurnTaskResult {
+                history,
+                result: result.map_err(|err| format!("{err:#}")),
+            }
+        });
+
+        let limiter = TtsLimiter::for_request(&self.cfg, &turn.text);
+
+        StartedTurn {
+            active: ActiveTurn {
+                started: Instant::now(),
+                origin: turn.origin,
+                speak,
+                generation,
+                history_before,
+                user_text: turn.text,
+                interrupted,
+                first_sentence_at: None,
+                limiter,
+                partial: String::new(),
+                spoke_any: false,
+                _duck: duck,
+                barge_done,
+                barge_thread,
+                outcome: None,
+            },
+            join,
+            signals: signal_rx,
+        }
+    }
+
+    async fn after_llm(
+        &mut self,
+        active: &mut Option<ActiveTurn>,
+        tts_wait: &mut Option<TtsWait>,
+    ) -> Option<NextWork> {
+        let should_wait = active
+            .as_ref()
+            .is_some_and(|turn| turn.speak && !self.control.muted && turn.spoke_any);
+        if should_wait {
+            *tts_wait = Some(self.spawn_tts_wait(WaitKind::Turn));
+            None
+        } else if let Some(turn) = active.take() {
+            Some(self.finish_turn(turn).await)
+        } else {
+            None
+        }
+    }
+
+    async fn finish_turn(&mut self, mut turn: ActiveTurn) -> NextWork {
+        self.stop_barge(&mut turn);
+        self.tts.reset();
+
+        let total = turn.started.elapsed();
+        let tts_first = self
+            .tts
+            .take_first_audio()
+            .map(|at| at.saturating_duration_since(turn.started))
+            .unwrap_or_default();
+        let interrupted = turn.interrupted.load(Ordering::SeqCst);
+        let outcome = turn.outcome.take();
+
+        let reply_text = match outcome {
+            Some(result) => match result.result {
+                Ok(text) if !interrupted => {
+                    self.history = result.history;
+                    text
+                }
+                Ok(_) => {
+                    self.restore_interrupted_history(&turn);
+                    interrupted_text(&turn.partial)
+                }
+                Err(err) => {
+                    if interrupted {
+                        self.restore_interrupted_history(&turn);
+                        interrupted_text(&turn.partial)
+                    } else {
+                        self.history = turn.history_before.clone();
+                        self.emit(EngineEvent::Error(err));
+                        return self.next_idle_work(false).await;
+                    }
+                }
+            },
+            None => {
+                self.history = turn.history_before.clone();
+                self.emit(EngineEvent::Error(
+                    "turn ended without a result".to_string(),
+                ));
+                return self.next_idle_work(false).await;
+            }
+        };
+
+        let llm_ttft = turn
+            .first_sentence_at
+            .map(|at| at.saturating_duration_since(turn.started))
+            .unwrap_or(total);
+        self.emit(EngineEvent::AssistantReply {
+            text: reply_text,
+            llm_ttft_ms: llm_ttft.as_millis() as u64,
+            tts_first_ms: tts_first.as_millis() as u64,
+            total_ms: total.as_millis() as u64,
+            interrupted,
+        });
+
+        let allow_followup = turn.origin == TurnOrigin::Voice
+            && turn.speak
+            && self.cfg.continuous_chat
+            && !interrupted;
+        self.next_idle_work(allow_followup).await
+    }
+
+    fn restore_interrupted_history(&mut self, turn: &ActiveTurn) {
+        self.history = turn.history_before.clone();
+        self.history
+            .push(json!({"role": "user", "content": turn.user_text}));
+        self.history.push(json!({
+            "role": "assistant",
+            "content": "[ответ прерван пользователем]"
+        }));
+    }
+
+    fn handle_sentence(&mut self, active: &mut Option<ActiveTurn>, sentence: String) {
+        let Some(turn) = active.as_mut() else {
+            return;
+        };
+        if turn.interrupted.load(Ordering::SeqCst) {
+            return;
+        }
+
+        self.emit(EngineEvent::AssistantSentence(sentence.clone()));
+        if turn.first_sentence_at.is_none() {
+            turn.first_sentence_at = Some(Instant::now());
+        }
+        turn.partial.push_str(&sentence);
+        turn.partial.push(' ');
+
+        let speak = turn.speak && !self.control.muted;
+        let generation = turn.generation;
+        let allowed = if speak {
+            turn.limiter.allow(&sentence)
+        } else {
+            false
+        };
+        let first = !turn.spoke_any;
+        if speak && allowed {
+            self.tts.say_with_generation(&sentence, generation);
+            if let Some(turn) = active.as_mut() {
+                turn.spoke_any = true;
+            }
+            if first {
+                self.set_state(AssistantState::Speaking);
+            }
+        }
+    }
+
+    fn handle_barge(&mut self, signal: BargeSignal) {
+        match signal {
+            BargeSignal::Wake => self.listen_after_turn = true,
+            BargeSignal::Command(text) => {
+                if is_stop_phrase(&text) {
+                    self.listen_after_turn = false;
+                } else {
+                    self.queued_turns.push_back(QueuedTurn {
+                        text,
+                        speak: true,
+                        origin: TurnOrigin::Voice,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn next_idle_work(&mut self, allow_followup: bool) -> NextWork {
+        if self.control.shutdown {
+            return NextWork::None;
+        }
+
+        if let Some(turn) = self.queued_turns.pop_front() {
+            return NextWork::Turn(Box::new(self.start_turn(turn).await));
+        }
+
+        if !self.control.muted
+            && let Some(job) = self.queued_reminders.pop_front()
+            && let Some(wait) = self.start_reminder(&job).await
+        {
+            if allow_followup {
+                self.listen_after_turn = true;
+            }
+            return NextWork::Reminder(wait);
+        }
+
+        if !self.control.muted && (self.listen_after_turn || allow_followup) {
+            self.listen_after_turn = false;
+            if self.arm_listen().await {
+                return NextWork::None;
+            }
+        }
+
+        if self.control.muted {
+            if let Some(wake) = &self.wake {
+                wake.pause();
+            }
+            self.set_state(AssistantState::Muted);
+        } else {
+            self.resume_wake();
+            self.set_state(AssistantState::Idle);
+        }
+        NextWork::None
+    }
+
+    async fn start_reminder(&mut self, job: &ReminderJob) -> Option<TtsWait> {
+        if self.control.muted {
+            self.queued_reminders.push_front(ReminderJob {
+                id: job.id,
+                label: job.label.clone(),
+            });
+            return None;
+        }
+        if let Some(wake) = &self.wake {
+            wake.pause();
+        }
+        self.reminder_duck = acquire_duck(&self.cfg).await;
+        self.tts.take_first_audio();
+        self.set_state(AssistantState::Speaking);
+        self.tts.say(&format!("Напоминание: {}", job.label));
+        Some(self.spawn_tts_wait(WaitKind::Reminder))
+    }
+
+    async fn finish_reminder(&mut self) -> NextWork {
+        self.tts.reset();
+        self.reminder_duck = None;
+        if let Some(wake) = &self.wake
+            && !self.control.muted
+        {
+            wake.resume();
+        }
+        self.next_idle_work(false).await
+    }
+
+    fn spawn_tts_wait(&mut self, kind: WaitKind) -> TtsWait {
+        self.wait_token += 1;
+        let token = self.wait_token;
+        let tts = self.tts.clone();
+        let join = tokio::task::spawn_blocking(move || tts.wait_idle());
+        TtsWait { token, kind, join }
+    }
+
+    fn start_barge(
+        &self,
+        signals: &mpsc::UnboundedSender<TurnSignal>,
+        interrupted: &Arc<AtomicBool>,
+    ) -> (Option<Arc<AtomicBool>>, Option<std::thread::JoinHandle<()>>) {
+        let Some(wake) = &self.wake else {
+            return (None, None);
+        };
+        if !self.cfg.barge_in {
+            return (None, None);
+        }
+
+        wake.start_barge();
+        let barge = wake.barge_handle();
+        let signals = signals.clone();
+        let interrupted = interrupted.clone();
+        let tts = self.tts_handle.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_thread = done.clone();
+
+        let thread = std::thread::spawn(move || {
+            while !done_thread.load(Ordering::Relaxed) {
+                match barge.recv_timeout(Duration::from_millis(80)) {
+                    Some(WakeEvent::Wake) => {
+                        interrupted.store(true, Ordering::SeqCst);
+                        tts.interrupt();
+                        let _ = signals.send(TurnSignal::Barge(BargeSignal::Wake));
+                        break;
+                    }
+                    Some(WakeEvent::Command(text)) => {
+                        interrupted.store(true, Ordering::SeqCst);
+                        tts.interrupt();
+                        let _ = signals.send(TurnSignal::Barge(BargeSignal::Command(text)));
+                        break;
+                    }
+                    Some(WakeEvent::Timeout) | None => {}
+                }
+            }
+        });
+
+        (Some(done), Some(thread))
+    }
+
+    fn stop_barge(&self, turn: &mut ActiveTurn) {
+        if let Some(done) = turn.barge_done.take() {
+            done.store(true, Ordering::Relaxed);
+        }
+        if let Some(thread) = turn.barge_thread.take() {
+            let _ = thread.join();
+        }
+        if self.cfg.barge_in
+            && let Some(wake) = &self.wake
+        {
+            wake.stop_barge();
+        }
+    }
+
+    async fn poll_wake(&mut self) -> Option<StartedTurn> {
+        let mut events = Vec::new();
+        if let Some(wake) = &self.wake {
+            while let Some(event) = wake.try_recv() {
+                events.push(event);
+            }
+        }
+
+        for event in events {
+            match event {
+                WakeEvent::Wake => {
+                    self.set_state(AssistantState::Listening);
+                    if self.cfg.wake_beep {
+                        self.tts.beep();
+                    }
+                }
+                WakeEvent::Timeout => {
+                    self.set_state(AssistantState::Idle);
+                }
+                WakeEvent::Command(text) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    return Some(
+                        self.start_turn(QueuedTurn {
+                            text,
+                            speak: true,
+                            origin: TurnOrigin::Voice,
+                        })
+                        .await,
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    async fn check_wake(&mut self) {
+        if !self.cfg.wake_enabled || self.control.muted {
+            return;
+        }
+        if self.wake.as_ref().is_some_and(|wake| !wake.is_alive()) {
+            if let Some(mut wake) = self.wake.take() {
+                wake.stop();
+            }
+            self.emit(EngineEvent::Error(
+                "wake listener stopped; restarting".to_string(),
+            ));
+            self.wake_retry_at = Instant::now();
+        }
+        if self.wake.is_none() && Instant::now() >= self.wake_retry_at {
+            let _ = self.ensure_wake().await;
+            self.wake_retry_at = Instant::now() + Duration::from_secs(10);
+        }
+    }
+
+    async fn ensure_wake(&mut self) -> bool {
+        if self.wake.as_ref().is_some_and(WakeHandle::is_alive) {
+            return true;
+        }
+        if let Some(mut wake) = self.wake.take() {
+            wake.stop();
+        }
+        let cfg = self.cfg.clone();
+        match tokio::task::spawn_blocking(move || WakeHandle::start(&cfg)).await {
+            Ok(Ok(wake)) => {
+                self.wake = Some(wake);
+                true
+            }
+            Ok(Err(err)) => {
+                self.emit(EngineEvent::Error(format!("wake: {err:#}")));
+                false
+            }
+            Err(err) => {
+                self.emit(EngineEvent::Error(format!("wake task: {err}")));
+                false
+            }
+        }
+    }
+
+    async fn arm_listen(&mut self) -> bool {
+        if self.control.muted {
+            return false;
+        }
+        if !self.ensure_wake().await {
+            return false;
+        }
+        if let Some(wake) = &self.wake {
+            wake.arm_followup();
+            self.set_state(AssistantState::Listening);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resume_wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.resume();
+        }
+    }
+
+    fn set_state(&mut self, state: AssistantState) {
+        if let Some(event) = self.control.transition(state) {
+            self.emit(event);
+        }
+    }
+
+    fn emit(&self, event: EngineEvent) {
+        let _ = self.events.send(event);
+    }
+
+    async fn stop_all(
+        &mut self,
+        active: Option<ActiveTurn>,
+        tts_wait: Option<TtsWait>,
+        active_join: Option<JoinHandle<TurnTaskResult>>,
+        active_rx: Option<mpsc::UnboundedReceiver<TurnSignal>>,
+    ) {
+        if let Some(mut wake) = self.wake.take() {
+            wake.stop();
+        }
+        self.tts_handle.interrupt();
+        if let Some(task) = self.reminder_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.media_task.take() {
+            task.abort();
+        }
+        if let Some(mut turn) = active {
+            turn.interrupted.store(true, Ordering::SeqCst);
+            self.stop_barge(&mut turn);
+        }
+        if let Some(wait) = tts_wait {
+            wait.join.abort();
+        }
+        if let Some(join) = active_join {
+            join.abort();
+        }
+        if let Some(rx) = active_rx {
+            drop(rx);
+        }
+        self.reminder_duck = None;
+    }
+}
+
+fn init_memory(cfg: &Config) -> Result<MemoryStore> {
+    if let Some(store) = memory::global() {
+        return Ok(store.clone());
+    }
+    memory::init_global(&cfg.db_path)?;
+    memory::global()
+        .cloned()
+        .context("memory store was not initialized")
+}
+
+fn spawn_reminder_task(
+    store: MemoryStore,
+) -> (mpsc::UnboundedReceiver<ReminderJob>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = chrono::Local::now().timestamp();
+            match store.due_reminders(now) {
+                Ok(reminders) => {
+                    for reminder in reminders {
+                        if tx
+                            .send(ReminderJob {
+                                id: reminder.id,
+                                label: reminder.label,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(err) => eprintln!("timers: {err}"),
+            }
+        }
+    });
+    (rx, task)
+}
+
+fn spawn_media_poll(events: broadcast::Sender<EngineEvent>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last: Option<MediaSummary> = None;
+        let mut initialized = false;
+        loop {
+            if events.receiver_count() == 0 {
+                initialized = false;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            let current = windows_media::now_playing(false)
+                .await
+                .ok()
+                .flatten()
+                .map(MediaSummary::from);
+            if (!initialized || current != last)
+                && events
+                    .send(EngineEvent::NowPlaying(current.clone()))
+                    .is_ok()
+            {
+                last = current;
+                initialized = true;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+}
+
+async fn acquire_duck(cfg: &Config) -> Option<windows_media::AudioDuckGuard> {
+    if !cfg.audio_duck_enabled {
+        return None;
+    }
+    let level = cfg.audio_duck_level;
+    tokio::task::spawn_blocking(move || windows_media::AudioDuckGuard::acquire(level))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn interrupted_text(partial: &str) -> String {
+    let partial = partial.trim();
+    if partial.is_empty() {
+        "Ответ прерван.".to_string()
+    } else {
+        partial.to_string()
+    }
+}
+
+fn is_stop_phrase(text: &str) -> bool {
+    let normalized = text
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>();
+    let first = normalized.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "стоп"
+            | "стой"
+            | "хватит"
+            | "замолчи"
+            | "тихо"
+            | "отмена"
+            | "перестань"
+            | "stop"
+            | "shut"
+            | "quiet"
+            | "enough"
+    )
+}
+
+/// Ask one question without voice, wake word, reminders, or UI events.
+pub async fn ask_once(client: &reqwest::Client, cfg: &Config, question: &str) -> Result<String> {
+    let callbacks = TurnCallbacks::noop();
+    ask_once_with_callbacks(client, cfg, question, &callbacks).await
+}
+
+/// Ask one question with caller-provided streaming/tool callbacks.
+pub async fn ask_once_with_callbacks(
+    client: &reqwest::Client,
+    cfg: &Config,
+    question: &str,
+    callbacks: &TurnCallbacks<'_>,
+) -> Result<String> {
+    let _store = init_memory(cfg)?;
+    cfg.publish();
+    mcp::init().await;
+
+    let mut history = vec![system_message()];
+    history.push(json!({"role": "user", "content": question}));
+    let interrupted = AtomicBool::new(false);
+    llm::run_turn_with_callbacks(client, cfg, &mut history, callbacks, &interrupted).await
+}
+
+/// Current system prompt with user context, persisted memories and local time.
+pub fn system_message() -> Value {
+    let now = chrono::Local::now();
+    let stamp = now.format("%d.%m.%Y, %H:%M").to_string();
+    let path = crate::config::resolve_runtime_path("system_prompt.txt");
+    let prompt =
+        std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string());
+
+    let context_path = crate::config::resolve_runtime_path("user_context.txt");
+    let context = std::fs::read_to_string(&context_path).unwrap_or_default();
+    let mut prompt = with_user_context(prompt, &context);
+
+    if let Some(section) = memory_prompt_section() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
+
+    let prompt = prompt.replace("{now}", &stamp);
+    json!({"role": "system", "content": prompt})
+}
+
+const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../system_prompt.txt");
+
+fn with_user_context(mut prompt: String, context: &str) -> String {
+    let context = context.trim_start_matches('\u{feff}').trim();
+    if context.is_empty() {
+        return prompt;
+    }
+    prompt.push_str("\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n");
+    prompt.push_str(context);
+    prompt
+}
+
+fn memory_prompt_section() -> Option<String> {
+    let store = memory::global()?;
+    let items = store.list_memories(12).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut section = String::from("### ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ\n");
+    for item in items {
+        let content = item.content.replace(['\n', '\r'], " ");
+        let category = item.category.replace(['\n', '\r'], " ");
+        section.push_str(&format!("- [{category}] {}\n", clip(&content, 200)));
+    }
+    Some(section.trim_end().to_string())
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(max).collect::<String>())
+}
+
+struct TtsLimiter {
+    chars: usize,
+    sentences: usize,
+    max_chars: usize,
+    max_sentences: usize,
+    muted: bool,
+}
+
+impl TtsLimiter {
+    fn new(max_sentences: usize, max_chars: usize) -> Self {
+        TtsLimiter {
+            chars: 0,
+            sentences: 0,
+            max_chars,
+            max_sentences,
+            muted: false,
+        }
+    }
+
+    fn for_request(cfg: &Config, request: &str) -> Self {
+        let (max_sentences, max_chars) =
+            detail_limits(request, cfg.tts_max_sentences, cfg.tts_max_chars);
+        Self::new(max_sentences, max_chars)
+    }
+
+    fn allow(&mut self, chunk: &str) -> bool {
+        if self.muted {
+            return false;
+        }
+        if self.sentences >= self.max_sentences || self.chars >= self.max_chars {
+            self.muted = true;
+            return false;
+        }
+        self.chars += chunk.chars().count();
+        if matches!(chunk.chars().last(), Some('.' | '!' | '?' | '…')) {
+            self.sentences += 1;
+        }
+        true
+    }
+}
+
+fn detail_limits(request: &str, max_sentences: usize, max_chars: usize) -> (usize, usize) {
+    let lower = request.to_lowercase().replace('ё', "е");
+    const DETAIL_WORDS: &[&str] = &[
+        "подробно",
+        "подробнее",
+        "полностью",
+        "целиком",
+        "детально",
+        "перечисли",
+    ];
+    if DETAIL_WORDS.iter().any(|word| lower.contains(word)) {
+        (max_sentences.max(8), max_chars.max(1_200))
+    } else {
+        (max_sentences, max_chars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_serialize_with_typed_tags() {
+        let state = EngineEvent::StateChanged(AssistantState::Muted);
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["type"], "state_changed");
+        assert_eq!(value["data"], "muted");
+
+        let transcript = EngineEvent::Transcript {
+            text: "hello".to_string(),
+            source: TranscriptSource::Voice,
+        };
+        let value = serde_json::to_value(&transcript).unwrap();
+        assert_eq!(value["type"], "transcript");
+        assert_eq!(value["data"]["source"], "voice");
+
+        let reply = EngineEvent::AssistantReply {
+            text: "done".to_string(),
+            llm_ttft_ms: 10,
+            tts_first_ms: 20,
+            total_ms: 30,
+            interrupted: false,
+        };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["type"], "assistant_reply");
+        assert_eq!(value["data"]["total_ms"], 30);
+
+        let now = EngineEvent::NowPlaying(None);
+        let value = serde_json::to_value(&now).unwrap();
+        assert_eq!(value["type"], "now_playing");
+        assert!(value["data"].is_null());
+
+        let tool = EngineEvent::ToolFinished {
+            name: "get_time".to_string(),
+            summary: "12:00".to_string(),
+        };
+        let value = serde_json::to_value(&tool).unwrap();
+        assert_eq!(value["type"], "tool_finished");
+        assert_eq!(value["data"]["name"], "get_time");
+
+        let reminder = EngineEvent::ReminderFired {
+            id: 7,
+            label: "tea".to_string(),
+        };
+        let value = serde_json::to_value(&reminder).unwrap();
+        assert_eq!(value["type"], "reminder_fired");
+        assert_eq!(value["data"]["id"], 7);
+
+        let error = EngineEvent::Error("boom".to_string());
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["data"], "boom");
+    }
+
+    #[test]
+    fn commands_serialize_for_tauri() {
+        let command = EngineCommand::SubmitText {
+            text: "hi".to_string(),
+            speak: false,
+        };
+        let value = serde_json::to_value(&command).unwrap();
+        assert_eq!(value["type"], "submit_text");
+        assert_eq!(value["data"]["text"], "hi");
+
+        let mute = serde_json::to_value(EngineCommand::SetMuted(true)).unwrap();
+        assert_eq!(mute["type"], "set_muted");
+        assert_eq!(mute["data"], true);
+    }
+
+    #[test]
+    fn control_transitions_cover_mute_and_shutdown() {
+        let mut control = EngineControl::default();
+        assert_eq!(control.state, AssistantState::Idle);
+        assert!(!control.muted);
+
+        let events = control.apply(&EngineCommand::SetMuted(true));
+        assert!(control.muted);
+        assert_eq!(control.state, AssistantState::Muted);
+        assert_eq!(
+            events,
+            vec![EngineEvent::StateChanged(AssistantState::Muted)]
+        );
+
+        control.apply(&EngineCommand::ToggleMute);
+        assert!(!control.muted);
+        assert_eq!(control.state, AssistantState::Idle);
+
+        control.apply(&EngineCommand::SetMuted(false));
+        assert!(!control.muted);
+        assert_eq!(control.state, AssistantState::Idle);
+
+        let events = control.apply(&EngineCommand::Shutdown);
+        assert!(control.shutdown);
+        assert!(events.is_empty());
+        assert_eq!(control.state, AssistantState::Idle);
+    }
+
+    #[test]
+    fn transitions_only_emit_on_change() {
+        let mut control = EngineControl::default();
+        assert!(control.transition(AssistantState::Idle).is_none());
+        assert_eq!(
+            control.transition(AssistantState::Listening),
+            Some(EngineEvent::StateChanged(AssistantState::Listening))
+        );
+        assert!(control.transition(AssistantState::Listening).is_none());
+    }
+
+    #[test]
+    fn limiter_uses_configured_limits() {
+        let mut limiter = TtsLimiter::new(2, 300);
+        assert!(limiter.allow("Первое короткое предложение."));
+        assert!(limiter.allow("Второе короткое предложение."));
+        assert!(!limiter.allow("Третье предложение."));
+    }
+
+    #[test]
+    fn detail_request_expands_spoken_budget() {
+        assert_eq!(detail_limits("расскажи подробно", 2, 300), (8, 1_200));
+        assert_eq!(detail_limits("ПЕРЕЧИСЛИ всё", 2, 300), (8, 1_200));
+        assert_eq!(detail_limits("какая погода", 2, 300), (2, 300));
+        assert_eq!(detail_limits("подробно", 10, 2_000), (10, 2_000));
+    }
+
+    #[test]
+    fn appends_optional_user_context() {
+        let prompt = with_user_context("base".to_string(), "  мои правила  ");
+        assert!(prompt.starts_with("base\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n"));
+        assert!(prompt.ends_with("мои правила"));
+
+        assert_eq!(with_user_context("base".to_string(), "  \n"), "base");
+    }
+
+    #[test]
+    fn stop_phrases_are_recognized() {
+        assert!(is_stop_phrase("стоп"));
+        assert!(is_stop_phrase("Stop, please"));
+        assert!(is_stop_phrase("хватит"));
+        assert!(!is_stop_phrase("включи музыку"));
+    }
+}
