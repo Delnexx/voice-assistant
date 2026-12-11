@@ -292,7 +292,7 @@ jarvis-rs --tool-search "запрос"  # проверить веб-поиск
 | Запись | `cpal`, 16 кГц моно WAV, VAD-гейт и мягкая нормализация только реальной речи |
 | Wake word | фоновая запись + WebRTC VAD + **GigaAM-v4 e2e RNN-T** для детекта любой фразы из `WAKE_WORDS` |
 | Распознавание | **GigaAM-v4 e2e RNN-T** (ru/en, Q8 GGUF) через `audiocpp_cli`; Qwen3-ASR — только fallback; Whisper не используется |
-| Мозг | DeepSeek V4.1 Flash через OpenCode Go, `reasoning_effort: "none"` |
+| Мозг | любой OpenAI-совместимый endpoint (по умолчанию DeepSeek V4.1 Flash через OpenCode Go) |
 | Синтез | **Supertonic 3**, голос **M3**, CPU-only (~0.5 ГБ RAM); Silero/Piper — запасной |
 | Воспроизведение | `rodio`, префетч синтеза следующей фразы во время звучания текущей; прерывание по Enter/Space/Esc за ~50 мс |
 | Поиск | Bright Data SERP (Google, зона `serp_api1`) → DuckDuckGo + Bing + Wikipedia/Google News; версии нормализуются (`7.42а` → `7.42a`); свежие факты, патчи и игровые запросы идут через `web_search` |
@@ -343,8 +343,9 @@ set/очередь, а не сохранённый плейлист в Spotify; 
 `AUDIO_DEVICE_HEADPHONES` / `AUDIO_DEVICE_SPEAKERS` точным
 `Command-Line Friendly ID` из `audio_output list`.
 
-Thinking у модели отключён параметром `reasoning_effort: "none"` — проверено,
-поле `reasoning_content` в ответе пустое.
+Thinking у модели отключён по умолчанию: `LLM_REASONING_EFFORT=none`, поле
+`reasoning_content` в ответе пустое. Пустое значение переменной убирает
+`reasoning_effort` из запроса целиком.
 
 ## Замеры на этой машине
 
@@ -372,12 +373,38 @@ Thinking у модели отключён параметром `reasoning_effort
 применяются без пересборки; `{now}` заменяется на текущие дату и время. Если
 файла нет, используется версия, встроенная при сборке.
 
+### Провайдеры LLM
+
+JARVIS говорит с любым OpenAI-совместимым endpoint. `OPENCODE_BASE_URL` — это
+базовый URL без `/chat/completions`; итоговый путь собирается автоматически:
+
+- OpenCode Go: `https://opencode.ai/inference/go` → `/openai/v1/chat/completions`
+- DeepSeek: `https://api.deepseek.com` → `/v1/chat/completions`
+- OpenAI: `https://api.openai.com/v1` → `/chat/completions`
+- OpenRouter: `https://openrouter.ai/api/v1` → `/chat/completions`
+- Ollama: `http://localhost:11434` → `/v1/chat/completions`
+- LM Studio: `http://localhost:1234/v1` → `/chat/completions`
+
+`LLM_API_KEY` — основной ключ. Пустое значение отключает заголовок
+`Authorization`, поэтому локальные Ollama/LM Studio работают без заглушки.
+Если `LLM_API_KEY` вообще не задан, используется старый `OPENCODE_API_KEY`.
+`JARVIS_MODEL` — имя модели у выбранного провайдера.
+
+`JARVIS_MAX_TOKENS` (по умолчанию `800`), `LLM_TEMPERATURE` (`0.7`) и
+`LLM_REASONING_EFFORT` (`none`) задают параметры генерации. Пустой
+`LLM_REASONING_EFFORT` убирает это поле из JSON-запроса — так удобнее для
+локальных серверов, которые не знают такой параметр. Заголовок
+`x-opencode-session` отправляется только на URL, содержащий `opencode`.
+
 `.env`:
 
 ```ini
-OPENCODE_API_KEY=your_opencode_api_key
+LLM_API_KEY=your_llm_api_key
 OPENCODE_BASE_URL=https://opencode.ai/inference/go
 JARVIS_MODEL=deepseek-v4.1-flash
+JARVIS_MAX_TOKENS=800
+LLM_TEMPERATURE=0.7
+LLM_REASONING_EFFORT=none
 STT_ENGINE=gigaam
 STT_FALLBACK_QWEN=1
 GIGAAM_BIN=tools/audio-cpp/audiocpp_cli.exe
@@ -430,7 +457,7 @@ BRIGHTDATA_ZONE=serp_api1
 `SUPERTONIC_VOICE=M3`.
 
 `--config` печатает только загруженные значения, а секреты — как `<set>` или
-`<unset>`: `OPENCODE_API_KEY`, `BRIGHTDATA_API_KEY` и `ADB_SERIAL` никогда не
+`<unset>`: `LLM_API_KEY`, `BRIGHTDATA_API_KEY` и `ADB_SERIAL` никогда не
 выводятся в открытом виде.
 
 `.env`, `system_prompt.txt`, `apps.json`, `mcp.json`, `aliases.json` и
