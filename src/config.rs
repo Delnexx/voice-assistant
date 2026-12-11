@@ -35,6 +35,9 @@ pub struct Config {
     pub continuous_chat: bool,
     pub barge_in: bool,
     pub barge_in_min_rms: f32,
+    pub aec_enabled: bool,
+    pub realtime_barge_in: bool,
+    pub barge_speech_trigger_ms: u64,
     pub wake_words: Vec<String>,
     pub wake_beep: bool,
     pub debug: bool,
@@ -165,6 +168,11 @@ impl Config {
             barge_in: env_bool("BARGE_IN", true),
             barge_in_min_rms: barge_in_min_rms_from(
                 std::env::var("BARGE_IN_MIN_RMS").ok().as_deref(),
+            ),
+            aec_enabled: env_bool("AEC_ENABLED", true),
+            realtime_barge_in: env_bool("REALTIME_BARGE_IN", true),
+            barge_speech_trigger_ms: barge_speech_trigger_ms_from(
+                std::env::var("BARGE_SPEECH_TRIGGER_MS").ok().as_deref(),
             ),
             wake_words,
             wake_beep: env_bool("WAKE_BEEP", false),
@@ -304,6 +312,9 @@ impl Config {
             format!("SUPERTONIC_PYTHON={}", self.supertonic_python.display()),
             format!("BARGE_IN={}", self.barge_in),
             format!("BARGE_IN_MIN_RMS={}", self.barge_in_min_rms),
+            format!("AEC_ENABLED={}", self.aec_enabled),
+            format!("REALTIME_BARGE_IN={}", self.realtime_barge_in),
+            format!("BARGE_SPEECH_TRIGGER_MS={}", self.barge_speech_trigger_ms),
             format!("CONTINUOUS_CHAT={}", self.continuous_chat),
             format!("WAKE_WORDS={}", self.wake_words.join(",")),
             format!("WAKE_MIN_RMS={}", self.wake_min_rms),
@@ -520,6 +531,12 @@ fn barge_in_min_rms_from(raw: Option<&str>) -> f32 {
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.001, 0.1))
         .unwrap_or(0.09)
+}
+
+fn barge_speech_trigger_ms_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(160)
+        .clamp(80, 600)
 }
 
 fn wake_max_segment_secs_from(raw: Option<&str>) -> u64 {
@@ -760,6 +777,15 @@ mod tests {
         assert_eq!(barge_in_min_rms_from(Some("0.0001")), 0.001);
         assert_eq!(barge_in_min_rms_from(Some("5")), 0.1);
         assert_eq!(barge_in_min_rms_from(Some("NaN")), 0.09);
+    }
+
+    #[test]
+    fn barge_speech_trigger_defaults_and_clamps() {
+        assert_eq!(barge_speech_trigger_ms_from(None), 160);
+        assert_eq!(barge_speech_trigger_ms_from(Some("200")), 200);
+        assert_eq!(barge_speech_trigger_ms_from(Some("bad")), 160);
+        assert_eq!(barge_speech_trigger_ms_from(Some("10")), 80);
+        assert_eq!(barge_speech_trigger_ms_from(Some("9999")), 600);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,15 +7,201 @@ use anyhow::{Context, Result, bail};
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use sonora::config::{EchoCanceller, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel};
+use sonora::{AudioProcessing, Config as AecConfig, StreamConfig as AecStreamConfig};
 
 use crate::config::Config;
 
 const TARGET_RATE: u32 = 16_000;
+pub const AEC_FRAME_SAMPLES: usize = 160;
+const LOOPBACK_QUEUE_FRAMES: usize = 32;
 
 pub struct Recording {
     pub raw: Vec<f32>,
     pub rate: u32,
     pub channels: usize,
+}
+
+/// 10 ms framing wrapper around sonora's WebRTC AudioProcessing. AEC3, noise
+/// suppression, and the high-pass filter operate at 16 kHz mono.
+pub struct AecProcessor {
+    apm: AudioProcessing,
+}
+
+impl AecProcessor {
+    pub fn new() -> Result<Self> {
+        let config = AecConfig {
+            echo_canceller: Some(EchoCanceller::default()),
+            noise_suppression: Some(NoiseSuppression {
+                level: NoiseSuppressionLevel::High,
+                ..Default::default()
+            }),
+            high_pass_filter: Some(HighPassFilter::default()),
+            ..Default::default()
+        };
+        let apm = AudioProcessing::builder()
+            .config(config)
+            .capture_config(AecStreamConfig::new(TARGET_RATE, 1))
+            .render_config(AecStreamConfig::new(TARGET_RATE, 1))
+            .build();
+        Ok(Self { apm })
+    }
+
+    /// Process the far-end (speaker/loopback) frame so AEC3 can estimate echo.
+    pub fn analyze_render_f32(&mut self, frame: &[f32; AEC_FRAME_SAMPLES]) {
+        let src = [frame.as_slice()];
+        let mut output = [0.0f32; AEC_FRAME_SAMPLES];
+        let mut dest = [output.as_mut_slice()];
+        let _ = self.apm.process_render_f32(&src, &mut dest);
+    }
+
+    /// Process one 10 ms microphone frame in place. Returns false on a
+    /// processing error so callers can fall back to the raw frame.
+    pub fn process_capture_f32(&mut self, frame: &mut [f32; AEC_FRAME_SAMPLES]) -> bool {
+        let src = [frame.as_slice()];
+        let mut output = [0.0f32; AEC_FRAME_SAMPLES];
+        let mut dest = [output.as_mut_slice()];
+        match self.apm.process_capture_f32(&src, &mut dest) {
+            Ok(()) => {
+                frame.copy_from_slice(&output);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+pub type LoopbackFrames = Arc<Mutex<VecDeque<[f32; AEC_FRAME_SAMPLES]>>>;
+
+pub struct LoopbackCapture {
+    pub stream: cpal::Stream,
+    pub frames: LoopbackFrames,
+}
+
+/// WASAPI loopback capture on the default render device. cpal transparently
+/// enables loopback mode when an output device is used as an input. The
+/// callback downmixes and resamples to 16 kHz and fills a small bounded queue;
+/// the oldest frame is dropped on overflow so the audio callback never blocks.
+#[cfg(windows)]
+pub fn open_loopback_capture() -> Result<LoopbackCapture> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .context("no default output device for loopback")?;
+    let supported = device.default_output_config()?;
+    let sample_format = supported.sample_format();
+    let default_config: cpal::StreamConfig = supported.into();
+    let rate = default_config.sample_rate;
+    let channels = default_config.channels as usize;
+    let frames: LoopbackFrames =
+        Arc::new(Mutex::new(VecDeque::with_capacity(LOOPBACK_QUEUE_FRAMES)));
+
+    let err_fn = |err: cpal::Error| {
+        let text = err.to_string();
+        if !text.contains("buffer underrun or overrun") {
+            eprintln!("loopback audio error: {text}");
+        }
+    };
+
+    let build = |config: cpal::StreamConfig| -> Result<cpal::Stream> {
+        let sink = frames.clone();
+        let mut resampler = Resampler::new(rate);
+        let mut pending = Vec::new();
+        match sample_format {
+            SampleFormat::F32 => Ok(device.build_input_stream(
+                config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    push_loopback(
+                        data.iter().copied(),
+                        channels,
+                        &mut resampler,
+                        &mut pending,
+                        &sink,
+                    );
+                },
+                err_fn,
+                None,
+            )?),
+            SampleFormat::I16 => Ok(device.build_input_stream(
+                config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    push_loopback(
+                        data.iter().map(|&value| value as f32 / 32768.0),
+                        channels,
+                        &mut resampler,
+                        &mut pending,
+                        &sink,
+                    );
+                },
+                err_fn,
+                None,
+            )?),
+            SampleFormat::U16 => Ok(device.build_input_stream(
+                config,
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    push_loopback(
+                        data.iter().map(|&value| (value as f32 - 32768.0) / 32768.0),
+                        channels,
+                        &mut resampler,
+                        &mut pending,
+                        &sink,
+                    );
+                },
+                err_fn,
+                None,
+            )?),
+            other => bail!("unsupported loopback sample format: {other:?}"),
+        }
+    };
+
+    let stream = build(default_config)?;
+    stream.play()?;
+    Ok(LoopbackCapture { stream, frames })
+}
+
+#[cfg(not(windows))]
+pub fn open_loopback_capture() -> Result<LoopbackCapture> {
+    bail!("WASAPI loopback is Windows-only")
+}
+
+fn push_loopback(
+    samples: impl Iterator<Item = f32>,
+    channels: usize,
+    resampler: &mut Resampler,
+    pending: &mut Vec<f32>,
+    frames: &LoopbackFrames,
+) {
+    let channels = channels.max(1);
+    let mut mono = Vec::new();
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for sample in samples {
+        sum += sample;
+        count += 1;
+        if count == channels {
+            mono.push(sum / channels as f32);
+            sum = 0.0;
+            count = 0;
+        }
+    }
+    if count > 0 {
+        mono.push(sum / count as f32);
+    }
+    if mono.is_empty() {
+        return;
+    }
+    resampler.push(&mono, pending);
+    while pending.len() >= AEC_FRAME_SAMPLES {
+        let mut frame = [0.0f32; AEC_FRAME_SAMPLES];
+        frame.copy_from_slice(&pending[..AEC_FRAME_SAMPLES]);
+        pending.drain(..AEC_FRAME_SAMPLES);
+        if let Ok(mut queue) = frames.try_lock() {
+            if queue.len() >= LOOPBACK_QUEUE_FRAMES {
+                queue.pop_front();
+            }
+            queue.push_back(frame);
+        }
+    }
 }
 
 pub struct Stats {
@@ -583,7 +770,7 @@ pub fn wait_enter() -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Resampler, resample_mono};
+    use super::{AEC_FRAME_SAMPLES, AecProcessor, Resampler, resample_mono};
     use std::f32::consts::PI;
 
     const RATE_48K: u32 = 48_000;
@@ -597,6 +784,22 @@ mod tests {
 
     fn rms(samples: &[f32]) -> f32 {
         (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn aec_processor_processes_10ms_frames() {
+        assert_eq!(AEC_FRAME_SAMPLES, 160);
+        let mut aec = AecProcessor::new().unwrap();
+        for index in 0..20 {
+            let mut capture = [0.0f32; AEC_FRAME_SAMPLES];
+            let render = [0.02f32; AEC_FRAME_SAMPLES];
+            for (offset, sample) in capture.iter_mut().enumerate() {
+                *sample = ((index * AEC_FRAME_SAMPLES + offset) as f32 * 0.01).sin() * 0.1;
+            }
+            aec.analyze_render_f32(&render);
+            assert!(aec.process_capture_f32(&mut capture));
+            assert!(capture.iter().all(|sample| sample.is_finite()));
+        }
     }
 
     #[test]

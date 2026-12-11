@@ -13,8 +13,8 @@ only by the optional Supertonic and Silero TTS workers.
 JARVIS is a Tokio application with three kinds of execution contexts:
 
 - **Async core** — HTTP streaming, LLM turns, tool dispatch, MCP lifecycle.
-- **Audio threads** — cpal capture, WebRTC VAD segmentation, STT worker, TTS
-  synthesis, TTS playback.
+- **Audio threads** - cpal capture, sonora AEC3/NS with WASAPI loopback, WebRTC
+  VAD segmentation, STT worker, TTS synthesis, TTS playback.
 - **Blocking helpers** — Win32 window/registry/clipboard access, GDI screen
   capture, `sysinfo`, SoundVolumeView, and WASAPI ducking run through
   `spawn_blocking` or dedicated OS threads.
@@ -68,9 +68,9 @@ JARVIS is a Tokio application with three kinds of execution contexts:
 | Windows calls | Win32, registry, clipboard, screen capture, `sysinfo`, and SoundVolumeView work runs off async workers. |
 | Console windows | Background helpers are spawned with `CREATE_NO_WINDOW`; GUI apps stay visible. |
 
-Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
-`rmcp`, `windows`/`windows-sys`, `arboard`, `sysinfo`, and optional
-`sherpa-onnx`.
+Key crates: `tokio`, `reqwest`, `cpal`, `sonora` (WebRTC AEC3/NS), `webrtc-vad`,
+`rodio`, `rusqlite`, `rmcp`, `windows`/`windows-sys`, `arboard`, `sysinfo`, and
+optional `sherpa-onnx`.
 
 ---
 
@@ -87,9 +87,13 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
 - **Continuous chat** — after a spoken voice answer, a follow-up window opens
   without the wake word for `WAKE_TIMEOUT_SECS`; silence returns to wake-word
   listening.
-- **Barge-in** — barge listening starts only when the first spoken sentence
+- **Barge-in** - barge listening starts only when the first spoken sentence
   begins. The wake phrase or an explicit leading stop phrase interrupts
-  playback; a different command is queued as the next user turn. A short
+  playback; a different command is queued as the next user turn. With
+  `AEC_ENABLED` and WASAPI loopback active, `REALTIME_BARGE_IN` also allows a
+  natural mid-sentence interruption without the wake word: once
+  `BARGE_SPEECH_TRIGGER_MS` of post-AEC speech is detected, TTS stops and the
+  same segmenter continues collecting the full phrase. A short
   post-reply echo guard ignores trailing speaker reverb, and
   `BARGE_IN_MIN_RMS` raises the RMS gate while JARVIS is speaking.
 - **Keyboard controls** — `Enter` arms the command listening window without the
@@ -498,6 +502,9 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `CONTINUOUS_CHAT` | `1` | Follow-up window without the wake word. |
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
 | `BARGE_IN_MIN_RMS` | `0.09` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
+| `AEC_ENABLED` | `1` | WebRTC AEC3 + noise suppression using WASAPI loopback; falls back to raw mic if unavailable. |
+| `REALTIME_BARGE_IN` | `1` | Speech-triggered barge-in without the wake word; active only with AEC + loopback. |
+| `BARGE_SPEECH_TRIGGER_MS` | `160` | Consecutive post-AEC speech before realtime barge-in, clamped to 80–600 ms. |
 | `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
 | `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
 | `WAKE_SILENCE_MS` | `450` | Silence that closes a segment, clamped to 200–2000 ms. |
@@ -650,7 +657,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 106 tests). Four
+`cargo test --release` runs the unit suite (currently 109 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

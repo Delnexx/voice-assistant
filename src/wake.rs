@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,9 @@ pub enum WakeEvent {
     Command(String),
     /// No command arrived during the command window.
     Timeout,
+    /// Post-AEC speech was detected while JARVIS was speaking. This is an
+    /// early notification; the full `Command` follows after the pause.
+    BargeSpeechStart,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +393,46 @@ fn run_listener(
         return Ok(());
     }
 
+    let loopback = if cfg.aec_enabled {
+        match audio::open_loopback_capture() {
+            Ok(capture) => Some(capture),
+            Err(err) => {
+                static WARNED: OnceLock<()> = OnceLock::new();
+                WARNED.get_or_init(|| {
+                    eprintln!("aec: loopback недоступен ({err}); работаю без эхоподавления");
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let loopback_frames = loopback.as_ref().map(|capture| capture.frames.clone());
+    let mut aec = if loopback_frames.is_some() {
+        match audio::AecProcessor::new() {
+            Ok(processor) => Some(processor),
+            Err(err) => {
+                static WARNED: OnceLock<()> = OnceLock::new();
+                WARNED.get_or_init(|| {
+                    eprintln!("aec: sonora init failed ({err}); echo cancellation disabled");
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let realtime_barge = cfg.realtime_barge_in && aec.is_some() && loopback_frames.is_some();
+    if cfg.debug {
+        eprintln!(
+            "[{}] [wake] aec={} loopback={} realtime_barge={}",
+            config::log_timestamp(),
+            aec.is_some(),
+            loopback_frames.is_some(),
+            realtime_barge
+        );
+    }
+
     // Segment collection stays non-blocking: closed VAD segments go through a
     // small bounded queue to a dedicated STT thread. If the transcriber falls
     // behind, new segments are dropped instead of stalling microphone capture.
@@ -432,7 +475,8 @@ fn run_listener(
 
     let mut resampler = audio::Resampler::new(native_rate);
     let mut segmenter = Segmenter::new(&cfg);
-    let mut frame_buf: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
+    let mut frame_buf: Vec<f32> = Vec::with_capacity(audio::AEC_FRAME_SAMPLES * 2);
+    let mut capture_buf: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
     let mut last_audio = Instant::now();
     let mut last_deadline_extend: Option<Instant> = None;
     let mut last_epoch = control
@@ -441,7 +485,7 @@ fn run_listener(
         .unwrap_or_default();
 
     loop {
-        let (stop, enabled, mode, barge, mut deadline, ignore_until, epoch) = {
+        let (stop, enabled, mut mode, mut barge, mut deadline, ignore_until, epoch) = {
             let control = match control.lock() {
                 Ok(control) => control,
                 Err(_) => break,
@@ -466,7 +510,13 @@ fn run_listener(
             resampler.reset();
             segmenter.reset();
             frame_buf.clear();
+            capture_buf.clear();
             last_deadline_extend = None;
+            if let Some(queue) = &loopback_frames
+                && let Ok(mut queue) = queue.try_lock()
+            {
+                queue.clear();
+            }
             // Audio captured while paused/TTS is stale. Drop the whole queue,
             // not just the newest sample, or the next wake word gets mixed
             // with JARVIS's own voice.
@@ -501,9 +551,32 @@ fn run_listener(
                 resampler.push(&chunk, &mut pcm);
                 frame_buf.extend_from_slice(&pcm);
 
-                while frame_buf.len() >= FRAME_SAMPLES {
-                    let segment = segmenter.feed(&frame_buf[..FRAME_SAMPLES], barge);
-                    frame_buf.drain(..FRAME_SAMPLES);
+                while frame_buf.len() >= audio::AEC_FRAME_SAMPLES {
+                    let mut aec_frame = [0.0f32; audio::AEC_FRAME_SAMPLES];
+                    aec_frame.copy_from_slice(&frame_buf[..audio::AEC_FRAME_SAMPLES]);
+                    frame_buf.drain(..audio::AEC_FRAME_SAMPLES);
+
+                    if let (Some(processor), Some(queue)) = (aec.as_mut(), loopback_frames.as_ref())
+                    {
+                        // WASAPI loopback produces nothing while the render
+                        // device is silent; never wait for a render frame.
+                        while let Some(render) = queue
+                            .try_lock()
+                            .ok()
+                            .and_then(|mut queue| queue.pop_front())
+                        {
+                            processor.analyze_render_f32(&render);
+                        }
+                        let _ = processor.process_capture_f32(&mut aec_frame);
+                    }
+
+                    capture_buf.extend_from_slice(&aec_frame);
+                    if capture_buf.len() < FRAME_SAMPLES {
+                        continue;
+                    }
+
+                    let segment = segmenter.feed(&capture_buf[..FRAME_SAMPLES], barge);
+                    capture_buf.drain(..FRAME_SAMPLES);
                     if let Some(segment) = segment {
                         pending.fetch_add(1, Ordering::SeqCst);
                         match segment_tx.try_send((epoch, segment)) {
@@ -531,6 +604,21 @@ fn run_listener(
                             control.command_deadline = Some(extended);
                             deadline = Some(extended);
                         }
+                        last_deadline_extend = Some(Instant::now());
+                    }
+
+                    if barge
+                        && realtime_barge
+                        && segmenter.is_speech()
+                        && segmenter.speech_run_ms() >= cfg.barge_speech_trigger_ms
+                    {
+                        let extended = arm_realtime_barge_control(&control).unwrap_or_else(|| {
+                            Instant::now() + Duration::from_secs(cfg.wake_timeout_secs)
+                        });
+                        emit(&event_tx, &barge_tx, WakeEvent::BargeSpeechStart);
+                        barge = false;
+                        mode = Mode::Command;
+                        deadline = Some(extended);
                         last_deadline_extend = Some(Instant::now());
                     }
                 }
@@ -666,6 +754,20 @@ fn pause_control(control: &Arc<Mutex<Control>>) {
         control.command_deadline = None;
         control.ignore_until = None;
         control.epoch += 1;
+    }
+}
+
+/// Switch barge listening into a normal command window without clearing the
+/// epoch or segmenter state. The pre-roll and first syllables must survive.
+fn arm_realtime_barge_control(control: &Arc<Mutex<Control>>) -> Option<Instant> {
+    if let Ok(mut control) = control.lock() {
+        control.mode = Mode::Command;
+        control.barge = false;
+        let deadline = Instant::now() + control.command_timeout;
+        control.command_deadline = Some(deadline);
+        Some(deadline)
+    } else {
+        None
     }
 }
 
@@ -1096,6 +1198,7 @@ struct Segmenter {
     pre_roll_max: usize,
     state: SegmentState,
     speech_run: usize,
+    consecutive_speech_frames: usize,
     trigger_energy: SpeechEnergy,
     min_rms: f32,
     barge_min_rms: f32,
@@ -1132,6 +1235,7 @@ impl Segmenter {
             pre_roll_max: (PREROLL_MS / FRAME_MS).max(1) as usize,
             state: SegmentState::Idle,
             speech_run: 0,
+            consecutive_speech_frames: 0,
             trigger_energy: SpeechEnergy::default(),
             min_rms,
             barge_min_rms,
@@ -1170,6 +1274,11 @@ impl Segmenter {
             self.min_rms
         };
         let speech = voiced && rms >= active_min_rms;
+        if speech {
+            self.consecutive_speech_frames += 1;
+        } else {
+            self.consecutive_speech_frames = 0;
+        }
 
         match &mut self.state {
             SegmentState::Idle => {
@@ -1248,6 +1357,7 @@ impl Segmenter {
                     self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
+                    self.consecutive_speech_frames = 0;
                     self.trigger_energy = SpeechEnergy::default();
                     return None;
                 }
@@ -1273,6 +1383,7 @@ impl Segmenter {
                     self.reset_vad();
                     self.pre_roll.clear();
                     self.speech_run = 0;
+                    self.consecutive_speech_frames = 0;
                     self.trigger_energy = SpeechEnergy::default();
                     Some(ClosedSegment {
                         samples: finished,
@@ -1291,10 +1402,15 @@ impl Segmenter {
         matches!(self.state, SegmentState::Speech { .. })
     }
 
+    fn speech_run_ms(&self) -> u64 {
+        self.consecutive_speech_frames as u64 * FRAME_MS
+    }
+
     fn reset(&mut self) {
         self.reset_vad();
         self.pre_roll.clear();
         self.speech_run = 0;
+        self.consecutive_speech_frames = 0;
         self.trigger_energy = SpeechEnergy::default();
         self.state = SegmentState::Idle;
     }
@@ -1684,8 +1800,9 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, FRAME_SAMPLES, Mode, Segmenter, WakeEvent, WakeHandle, is_filler_command,
-        levenshtein, match_wake, match_wake_anywhere, new_vad, segment_is_active, transliterate,
+        Control, FRAME_SAMPLES, Mode, Segmenter, WakeEvent, WakeHandle, arm_realtime_barge_control,
+        is_filler_command, levenshtein, match_wake, match_wake_anywhere, new_vad,
+        segment_is_active, transliterate,
     };
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
@@ -1881,6 +1998,49 @@ mod tests {
             barge.feed_frame(&frame(0.012), true, true);
         }
         assert!(!barge.is_speech());
+    }
+
+    #[test]
+    fn realtime_barge_switch_preserves_epoch_and_segment() {
+        let control = Arc::new(Mutex::new(Control::new(Duration::from_secs(8), false)));
+        {
+            let mut guard = control.lock().unwrap();
+            guard.barge = true;
+            guard.epoch = 7;
+        }
+        let deadline = arm_realtime_barge_control(&control).expect("control lock");
+        {
+            let guard = control.lock().unwrap();
+            assert_eq!(guard.mode, Mode::Command);
+            assert!(!guard.barge);
+            assert_eq!(guard.epoch, 7, "epoch must not reset the segmenter");
+            assert_eq!(guard.command_deadline, Some(deadline));
+        }
+
+        let mut segmenter = Segmenter::from_settings(0.01, 0.01, 450, 0, "aggressive", false);
+        for _ in 0..10 {
+            segmenter.feed_frame(&frame(0.0), false, true);
+        }
+        for _ in 0..8 {
+            segmenter.feed_frame(&frame(0.05), true, true);
+        }
+        assert!(segmenter.is_speech());
+        assert_eq!(segmenter.speech_run_ms(), 160);
+
+        // Continue the same segmenter after the mode switch: pre-roll and the
+        // first 160 ms of the interruption must still be in the payload.
+        let mut closed = None;
+        for _ in 0..5 {
+            closed = segmenter.feed_frame(&frame(0.05), true, false);
+        }
+        for _ in 0..23 {
+            closed = segmenter.feed_frame(&frame(0.0), false, false);
+            if closed.is_some() {
+                break;
+            }
+        }
+        let segment = closed.expect("command segment");
+        assert!(segment.samples.len() >= 15 * FRAME_SAMPLES);
     }
 
     #[test]

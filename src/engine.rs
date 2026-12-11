@@ -222,6 +222,7 @@ enum TurnSignal {
 
 enum BargeSignal {
     Wake,
+    SpeechStart,
     Command(String, Option<WakeMetrics>),
 }
 
@@ -245,6 +246,7 @@ struct ActiveTurn {
     history_before: Vec<Value>,
     user_text: String,
     interrupted: Arc<AtomicBool>,
+    realtime_barge: Arc<AtomicBool>,
     first_sentence_at: Option<Instant>,
     limiter: TtsLimiter,
     partial: String,
@@ -329,6 +331,7 @@ pub struct JarvisEngine {
     queued_turns: VecDeque<QueuedTurn>,
     queued_reminders: VecDeque<ReminderJob>,
     listen_after_turn: bool,
+    realtime_barge_pending: bool,
     reminder_duck: Option<windows_media::AudioDuckGuard>,
     reminder_task: Option<JoinHandle<()>>,
     media_task: Option<JoinHandle<()>>,
@@ -364,6 +367,7 @@ impl JarvisEngine {
             queued_turns: VecDeque::new(),
             queued_reminders: VecDeque::new(),
             listen_after_turn: false,
+            realtime_barge_pending: false,
             reminder_duck: None,
             reminder_task: None,
             media_task: None,
@@ -459,7 +463,7 @@ impl JarvisEngine {
                                     self.handle_sentence(&mut active, sentence);
                                 }
                                 TurnSignal::Barge(signal) => {
-                                    self.handle_barge(signal);
+                                    self.handle_barge(&mut active, signal);
                                 }
                             }
                         }
@@ -496,7 +500,7 @@ impl JarvisEngine {
                             self.handle_sentence(&mut active, sentence);
                         }
                         Some(TurnSignal::Barge(signal)) => {
-                            self.handle_barge(signal);
+                            self.handle_barge(&mut active, signal);
                         }
                         None => active_rx = None,
                     }
@@ -706,6 +710,7 @@ impl JarvisEngine {
         let generation = self.tts.generation();
 
         let interrupted = Arc::new(AtomicBool::new(false));
+        let realtime_barge = Arc::new(AtomicBool::new(false));
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         // Barge-in starts only when the first sentence actually reaches TTS
         // (see handle_sentence), not while LLM/tool work is still running.
@@ -766,6 +771,7 @@ impl JarvisEngine {
                 history_before,
                 user_text: turn.text,
                 interrupted,
+                realtime_barge,
                 first_sentence_at: None,
                 limiter,
                 partial: String::new(),
@@ -803,6 +809,11 @@ impl JarvisEngine {
     }
 
     async fn finish_turn(&mut self, mut turn: ActiveTurn) -> NextWork {
+        if turn.realtime_barge.load(Ordering::SeqCst) {
+            // TTS may have been interrupted before the signal was drained;
+            // keep the command window and segmenter intact anyway.
+            self.realtime_barge_pending = true;
+        }
         self.stop_barge(&mut turn);
         let tts_stats = self.tts.take_turn_stats();
         self.tts.reset();
@@ -961,7 +972,8 @@ impl JarvisEngine {
                     && let Some(signals) = turn.barge_signals.clone()
                 {
                     let interrupted = turn.interrupted.clone();
-                    let (done, thread) = self.start_barge(&signals, &interrupted);
+                    let (done, thread) =
+                        self.start_barge(&signals, &interrupted, &turn.realtime_barge);
                     turn.barge_done = done;
                     turn.barge_thread = thread;
                 }
@@ -969,9 +981,17 @@ impl JarvisEngine {
         }
     }
 
-    fn handle_barge(&mut self, signal: BargeSignal) {
+    fn handle_barge(&mut self, active: &mut Option<ActiveTurn>, signal: BargeSignal) {
         match signal {
             BargeSignal::Wake => self.listen_after_turn = true,
+            BargeSignal::SpeechStart => {
+                // The barge thread normally does this already; repeating it
+                // here closes the race if the TTS wait completed first.
+                self.request_interrupt(active);
+                self.realtime_barge_pending = true;
+                self.listen_after_turn = false;
+                self.set_state(AssistantState::Listening);
+            }
             BargeSignal::Command(text, wake) => {
                 if is_stop_phrase(&text) {
                     self.listen_after_turn = false;
@@ -989,6 +1009,13 @@ impl JarvisEngine {
 
     async fn next_idle_work(&mut self, allow_followup: bool) -> NextWork {
         if self.control.shutdown {
+            return NextWork::None;
+        }
+
+        if self.realtime_barge_pending {
+            // The interrupting utterance is still being collected by the
+            // wake listener; do not reset its segmenter or command window.
+            self.set_state(AssistantState::Listening);
             return NextWork::None;
         }
 
@@ -1066,6 +1093,7 @@ impl JarvisEngine {
         &self,
         signals: &mpsc::UnboundedSender<TurnSignal>,
         interrupted: &Arc<AtomicBool>,
+        realtime_barge: &Arc<AtomicBool>,
     ) -> (Option<Arc<AtomicBool>>, Option<std::thread::JoinHandle<()>>) {
         let Some(wake) = &self.wake else {
             return (None, None);
@@ -1078,17 +1106,25 @@ impl JarvisEngine {
         let barge = wake.barge_handle();
         let signals = signals.clone();
         let interrupted = interrupted.clone();
+        let realtime_barge = realtime_barge.clone();
         let tts = self.tts_handle.clone();
         let done = Arc::new(AtomicBool::new(false));
         let done_thread = done.clone();
 
         let thread = std::thread::spawn(move || {
             while !done_thread.load(Ordering::Relaxed) {
-                match barge.recv_timeout(Duration::from_millis(80)) {
+                match barge.recv_timeout(Duration::from_millis(20)) {
                     Some(WakeEvent::Wake) => {
                         interrupted.store(true, Ordering::SeqCst);
                         tts.interrupt();
                         let _ = signals.send(TurnSignal::Barge(BargeSignal::Wake));
+                        break;
+                    }
+                    Some(WakeEvent::BargeSpeechStart) => {
+                        realtime_barge.store(true, Ordering::SeqCst);
+                        interrupted.store(true, Ordering::SeqCst);
+                        tts.interrupt();
+                        let _ = signals.send(TurnSignal::Barge(BargeSignal::SpeechStart));
                         break;
                     }
                     Some(WakeEvent::Command(text)) => {
@@ -1109,6 +1145,7 @@ impl JarvisEngine {
 
     fn stop_barge(&self, turn: &mut ActiveTurn) {
         turn.barge_signals = None;
+        let realtime = turn.realtime_barge.load(Ordering::SeqCst);
         if let Some(done) = turn.barge_done.take() {
             done.store(true, Ordering::Relaxed);
         }
@@ -1116,6 +1153,7 @@ impl JarvisEngine {
             let _ = thread.join();
         }
         if self.cfg.barge_in
+            && !realtime
             && let Some(wake) = &self.wake
         {
             wake.stop_barge();
@@ -1139,6 +1177,7 @@ impl JarvisEngine {
                     }
                 }
                 WakeEvent::Timeout => {
+                    self.realtime_barge_pending = false;
                     self.set_state(AssistantState::Idle);
                     if !self.control.muted {
                         // Defense in depth: the listener now returns to Idle
@@ -1147,9 +1186,22 @@ impl JarvisEngine {
                         self.resume_wake();
                     }
                 }
+                WakeEvent::BargeSpeechStart => {
+                    self.realtime_barge_pending = true;
+                    self.set_state(AssistantState::Listening);
+                }
                 WakeEvent::Command(text) => {
                     if text.trim().is_empty() {
                         continue;
+                    }
+                    if self.realtime_barge_pending {
+                        self.realtime_barge_pending = false;
+                        if is_stop_phrase(&text) {
+                            self.listen_after_turn = false;
+                            self.set_state(AssistantState::Idle);
+                            self.resume_wake();
+                            continue;
+                        }
                     }
                     let wake = self.wake.as_ref().and_then(|wake| wake.take_last_metrics());
                     return Some(
