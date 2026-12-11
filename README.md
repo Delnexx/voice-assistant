@@ -140,19 +140,26 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
 
 ### Windows PC control
 
-- **`open_app`** — configured aliases in `apps.json` have priority, then
-  Windows `App Paths` registry entries (HKLM and HKCU), then Start Menu `.lnk`
-  shortcuts. Partial and misspelled names are fuzzy-matched; an empty name or
-  `list` returns available apps. Discovery is bounded and runs in
-  `spawn_blocking`.
-- **`window_control`** — `active`, `list`, `focus`, `minimize`, `maximize`,
-  `restore`, and `close` by title or process substring. Visible, titled,
-  non-tool windows are enumerated; ambiguous matches are reported instead of
-  guessed. `close` posts `WM_CLOSE` and is only used on an explicit user
-  request.
+- **`open_app`** — configured aliases in `apps.json` and `pc_map.json` have
+  priority, then Windows `App Paths` registry entries (HKLM and HKCU), then
+  Start Menu `.lnk` shortcuts. Russian STT names are transliterated and mapped
+  (`блокнот` -> `notepad`, `хром` -> `chrome`, `телега` -> `telegram`, and
+  similar), and discovery is cached for 120 seconds. An empty name or `list`
+  returns available apps.
+- **`window_control`** — `active`, `list`, `list_monitors`,
+  `focus`, `minimize`, `minimize_all`, `maximize`, `restore`, `close`, and
+  `move_to_monitor` by title or process substring. Windows carry a monitor
+  index; `move_to_monitor` fits a window into the target monitor's `rcWork`
+  and can maximize it. Visible secondary windows of the same process are
+  minimized/closed together when appropriate. `close` posts `WM_CLOSE` and is
+  only used on an explicit user request.
+- **`pc_map`** — fast local map: environment passport, live windows with
+  monitor index, monitors, installed apps, configured folders, and personal
+  macros.
 - **`clipboard`** — read or write text through `arboard`.
 - **`system_info`** — CPU usage and core count, RAM used/total, free/total
   space per volume, and top-5 processes by memory and CPU through `sysinfo`.
+  `focus=disks` skips process enumeration and CPU sampling sleep.
 
 ### Memory, notes, and reminders
 
@@ -203,11 +210,13 @@ The repository keeps personal data out of source:
 | --- | --- |
 | `aliases.json` | Gitignored. ASR regex replacements and local playlist aliases. Loaded once; missing or invalid files disable the overrides. |
 | `user_context.txt` | Gitignored. Free-form personal instructions appended to the system prompt on every turn. |
+| `pc_map.json` | Gitignored. Personal PC map: folders, app aliases, playlists, macros, and notes. |
 | `.env` | Gitignored. Local configuration and keys. |
 | `mcp.json` | Gitignored. Local MCP server configuration. |
 
 `system_prompt.txt` is tracked and can be edited while JARVIS runs.
 `apps.json` is a tracked alias template and can be replaced locally.
+`pc_map.example.json` is tracked; copy it to `pc_map.json` for a personal map.
 
 ### Built-in tool reference
 
@@ -218,7 +227,8 @@ The repository keeps personal data out of source:
 | `get_weather` | Current weather for a city via Open-Meteo. |
 | `get_time` | Current local date and time. |
 | `open_app` | Launch an app/URI/URL with registry and Start Menu discovery. |
-| `window_control` | Inspect, focus, minimize, maximize, restore, or close windows. |
+| `window_control` | Inspect, focus, minimize, minimize all, maximize, restore, close, list monitors, or move windows to a monitor. |
+| `pc_map` | Inspect the environment passport, windows with monitor index, monitors, apps, folders, and macros. |
 | `clipboard` | Read or write clipboard text. |
 | `system_info` | CPU, RAM, disks, and top processes. |
 | `see_screen` | Answer a question about the active window or screen. |
@@ -277,6 +287,7 @@ jarvis-rs/
 ├── apps.json               # app alias map
 ├── mcp.example.json        # MCP server configuration template
 ├── aliases.example.json    # ASR/playlist override template
+├── pc_map.example.json     # personal PC map template
 ├── user_context.example.txt # personal context template
 ├── .env.example            # configuration template
 ├── run.cmd                 # release launcher
@@ -349,8 +360,10 @@ directory.
 
 Supertonic 3 is a persistent Python worker (44.1 kHz output; 10 voices and 31
 languages). Silero is a persistent v5_ru worker with an optional English model.
-Piper is invoked per sentence. `tts_text.py` normalizes digits, dates, and Latin
-text for the Russian workers.
+Piper is invoked per sentence. `tts_text.py` normalizes digits, dates, Latin
+text, units, and two-digit clock times (`17:18` -> «семнадцать часов
+восемнадцать минут», `14:00` -> «четырнадцать часов ровно») for the Russian
+workers.
 
 ### Build and run
 
@@ -537,6 +550,7 @@ sentences when available.
 | `apps.json` | `JARVIS_APPS` | JSON object mapping an alias to an executable, URI, URL, or `.lnk` path. UTF-8 BOM tolerated; missing file is allowed. |
 | `mcp.json` | fixed `mcp.json` | `servers` or `mcpServers` object. UTF-8 BOM tolerated. |
 | `aliases.json` | fixed `aliases.json` | `asr_replacements` (`pattern`, `replacement`, optional `requires_any`) and `local_playlists` (`playlist`, `aliases`). |
+| `pc_map.json` | fixed `pc_map.json` | `folders`, `apps`, `playlists`, `macros`, and `notes` for the environment passport and tools. |
 | `user_context.txt` | fixed `user_context.txt` | Appended to the system prompt as a separate personal-context section. |
 | `system_prompt.txt` | fixed `system_prompt.txt` | Re-read every turn; `{now}` placeholder. |
 | `.env` | resolved path | Loaded before configuration; project values override the shell. |
@@ -593,6 +607,7 @@ Example `aliases.json` shape (values are placeholders):
 Copy the tracked templates to their local names, replace placeholder values
 with your own, and keep the local files gitignored: `.env.example` -> `.env`,
 `mcp.example.json` -> `mcp.json`, `aliases.example.json` -> `aliases.json`,
+`pc_map.example.json` -> `pc_map.json`,
 `user_context.example.txt` -> `user_context.txt`.
 
 ---
@@ -618,7 +633,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 90 tests). Four
+`cargo test --release` runs the unit suite (currently 99 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
@@ -629,7 +644,10 @@ Run ignored tests explicitly with:
 
 ```powershell
 cargo test --release -- --ignored --nocapture
+python tts_text.py
 ```
+
+`tts_text.py` runs its clock-time formatting self-tests when executed directly.
 
 ### Manual runtime checks
 
@@ -654,6 +672,7 @@ In the live loop, verify:
 - Spotify playlist/track/set/queue behavior;
 - web search for fresh facts;
 - `open_app`, `window_control`, `clipboard`, and `system_info`;
+- `pc_map` overview/windows/monitors/apps/folders/macros;
 - MCP startup lines and absence of `MCP <name>: <error>`.
 
 ### Contribution workflow
