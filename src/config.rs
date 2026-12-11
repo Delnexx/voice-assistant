@@ -42,6 +42,8 @@ pub struct Config {
     pub wake_silence_ms: u64,
     pub wake_timeout_secs: u64,
     pub wake_min_rms: f32,
+    pub wake_max_segment_secs: u64,
+    pub wake_vad_mode: String,
     pub piper_bin: PathBuf,
     pub piper_voice: PathBuf,
     pub piper_voice_en: PathBuf,
@@ -124,7 +126,7 @@ impl Config {
             vision_api_key,
             vision_model,
             max_tokens: env_u64("JARVIS_MAX_TOKENS", 800).clamp(1, 32_768) as u32,
-            temperature: env_f64("LLM_TEMPERATURE", 0.7).clamp(0.0, 2.0),
+            temperature: env_f64("LLM_TEMPERATURE", 0.2).clamp(0.0, 1.5),
             reasoning_effort: match std::env::var("LLM_REASONING_EFFORT") {
                 Ok(value) if value.trim().is_empty() => None,
                 Ok(value) => Some(value.trim().to_string()),
@@ -171,6 +173,10 @@ impl Config {
             wake_silence_ms: wake_silence_ms_from(std::env::var("WAKE_SILENCE_MS").ok().as_deref()),
             wake_timeout_secs: env_u64("WAKE_TIMEOUT_SECS", 8).clamp(2, 60),
             wake_min_rms: env_f32("WAKE_MIN_RMS", 0.01).clamp(0.0005, 0.05),
+            wake_max_segment_secs: wake_max_segment_secs_from(
+                std::env::var("WAKE_MAX_SEGMENT_SECS").ok().as_deref(),
+            ),
+            wake_vad_mode: wake_vad_mode_from(std::env::var("WAKE_VAD_MODE").ok().as_deref()),
             piper_bin: env_path("PIPER_BIN", "tools/piper/piper/piper.exe"),
             piper_voice: env_path("PIPER_VOICE", "models/ru_RU-irina-medium.onnx"),
             piper_voice_en: env_path("PIPER_VOICE_EN", "models/en_US-lessac-medium.onnx"),
@@ -303,6 +309,8 @@ impl Config {
             format!("WAKE_MIN_RMS={}", self.wake_min_rms),
             format!("WAKE_SILENCE_MS={}", self.wake_silence_ms),
             format!("WAKE_TIMEOUT_SECS={}", self.wake_timeout_secs),
+            format!("WAKE_MAX_SEGMENT_SECS={}", self.wake_max_segment_secs),
+            format!("WAKE_VAD_MODE={}", self.wake_vad_mode),
             format!("JARVIS_DEBUG={}", self.debug),
             format!("WAKE_DEBUG={}", self.wake_debug),
             format!("ADB_BIN={}", self.adb_bin),
@@ -511,7 +519,22 @@ fn barge_in_min_rms_from(raw: Option<&str>) -> f32 {
     raw.and_then(|value| value.trim().parse::<f32>().ok())
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.001, 0.1))
-        .unwrap_or(0.015)
+        .unwrap_or(0.09)
+}
+
+fn wake_max_segment_secs_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(600)
+}
+
+fn wake_vad_mode_from(raw: Option<&str>) -> String {
+    match raw.unwrap_or("aggressive").trim().to_lowercase().as_str() {
+        "quality" => "quality".to_string(),
+        "low_bitrate" | "low-bitrate" => "low_bitrate".to_string(),
+        "very_aggressive" | "very-aggressive" => "very_aggressive".to_string(),
+        _ => "aggressive".to_string(),
+    }
 }
 
 fn env_i32(key: &str, default: i32) -> i32 {
@@ -731,12 +754,28 @@ mod tests {
 
     #[test]
     fn barge_min_rms_defaults_and_clamps() {
-        assert_eq!(barge_in_min_rms_from(None), 0.015);
+        assert_eq!(barge_in_min_rms_from(None), 0.09);
         assert_eq!(barge_in_min_rms_from(Some("0.02")), 0.02);
-        assert_eq!(barge_in_min_rms_from(Some("bad")), 0.015);
+        assert_eq!(barge_in_min_rms_from(Some("bad")), 0.09);
         assert_eq!(barge_in_min_rms_from(Some("0.0001")), 0.001);
         assert_eq!(barge_in_min_rms_from(Some("5")), 0.1);
-        assert_eq!(barge_in_min_rms_from(Some("NaN")), 0.015);
+        assert_eq!(barge_in_min_rms_from(Some("NaN")), 0.09);
+    }
+
+    #[test]
+    fn wake_segment_and_vad_settings_parse() {
+        assert_eq!(wake_max_segment_secs_from(None), 0);
+        assert_eq!(wake_max_segment_secs_from(Some("0")), 0);
+        assert_eq!(wake_max_segment_secs_from(Some("120")), 120);
+        assert_eq!(wake_max_segment_secs_from(Some("9999")), 600);
+        assert_eq!(wake_vad_mode_from(None), "aggressive");
+        assert_eq!(wake_vad_mode_from(Some("quality")), "quality");
+        assert_eq!(wake_vad_mode_from(Some("low-bitrate")), "low_bitrate");
+        assert_eq!(
+            wake_vad_mode_from(Some("very_aggressive")),
+            "very_aggressive"
+        );
+        assert_eq!(wake_vad_mode_from(Some("nonsense")), "aggressive");
     }
 
     #[test]

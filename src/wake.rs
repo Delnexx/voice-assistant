@@ -36,7 +36,6 @@ const FRAME_SAMPLES: usize = (TARGET_RATE as usize * FRAME_MS as usize) / 1000;
 const PREROLL_MS: u64 = 300;
 const START_SPEECH_FRAMES: usize = 3;
 const MIN_SPEECH_MS: u64 = 200;
-const MAX_SEGMENT_MS: u64 = 15_000;
 /// Ignore microphone input briefly after a spoken reply so the room's echo tail
 /// of the last TTS word does not become a ghost follow-up command.
 const ECHO_TAIL_MS: u64 = 180;
@@ -1103,6 +1102,7 @@ struct Segmenter {
     silence_frames_needed: usize,
     min_speech_frames: usize,
     max_frames: usize,
+    vad_mode: String,
     debug: bool,
 }
 
@@ -1112,13 +1112,22 @@ impl Segmenter {
             cfg.wake_min_rms,
             cfg.barge_in_min_rms,
             cfg.wake_silence_ms,
+            cfg.wake_max_segment_secs,
+            &cfg.wake_vad_mode,
             cfg.debug || cfg.wake_debug,
         )
     }
 
-    fn from_settings(min_rms: f32, barge_min_rms: f32, silence_ms: u64, debug: bool) -> Self {
+    fn from_settings(
+        min_rms: f32,
+        barge_min_rms: f32,
+        silence_ms: u64,
+        max_segment_secs: u64,
+        vad_mode: &str,
+        debug: bool,
+    ) -> Self {
         Segmenter {
-            vad: new_vad(),
+            vad: new_vad(vad_mode_enum(vad_mode)),
             pre_roll: VecDeque::new(),
             pre_roll_max: (PREROLL_MS / FRAME_MS).max(1) as usize,
             state: SegmentState::Idle,
@@ -1128,7 +1137,12 @@ impl Segmenter {
             barge_min_rms,
             silence_frames_needed: silence_ms.div_ceil(FRAME_MS).max(1) as usize,
             min_speech_frames: (MIN_SPEECH_MS / FRAME_MS).max(1) as usize,
-            max_frames: (MAX_SEGMENT_MS / FRAME_MS).max(1) as usize,
+            max_frames: if max_segment_secs == 0 {
+                0
+            } else {
+                (max_segment_secs * 1_000 / FRAME_MS).max(1) as usize
+            },
+            vad_mode: vad_mode.to_string(),
             debug,
         }
     }
@@ -1214,7 +1228,8 @@ impl Segmenter {
 
                 let enough_silence = *silence_frames >= self.silence_frames_needed;
                 let enough_speech = *speech_frames >= self.min_speech_frames;
-                let too_long = samples.len() / FRAME_SAMPLES >= self.max_frames;
+                let too_long =
+                    self.max_frames != 0 && samples.len() / FRAME_SAMPLES >= self.max_frames;
 
                 // A click, beep or one short noise blip used to leave the VAD
                 // in Speech state until the 15-second cap, blocking commands.
@@ -1290,12 +1305,21 @@ impl Segmenter {
         // every closed segment.
         self.vad.reset();
         self.vad.set_sample_rate(SampleRate::Rate16kHz);
-        self.vad.set_mode(VadMode::Quality);
+        self.vad.set_mode(vad_mode_enum(&self.vad_mode));
     }
 }
 
-fn new_vad() -> Vad {
-    Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, VadMode::Quality)
+fn vad_mode_enum(mode: &str) -> VadMode {
+    match mode {
+        "quality" => VadMode::Quality,
+        "low_bitrate" => VadMode::LowBitrate,
+        "very_aggressive" => VadMode::VeryAggressive,
+        _ => VadMode::Aggressive,
+    }
+}
+
+fn new_vad(mode: VadMode) -> Vad {
+    Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, mode)
 }
 
 fn is_stop_phrase(text: &str) -> bool {
@@ -1793,7 +1817,7 @@ mod tests {
 
     #[test]
     fn vad_survives_reset_for_16khz_frames() {
-        let mut vad = new_vad();
+        let mut vad = new_vad(VadMode::Quality);
         let silence = vec![0i16; FRAME_SAMPLES];
         assert!(vad.is_voice_segment(&silence).is_ok());
 
@@ -1809,7 +1833,7 @@ mod tests {
 
     #[test]
     fn speech_only_rms_ignores_preroll_and_tail() {
-        let mut segmenter = Segmenter::from_settings(0.01, 0.015, 450, false);
+        let mut segmenter = Segmenter::from_settings(0.01, 0.09, 450, 0, "aggressive", false);
         for _ in 0..15 {
             assert!(segmenter.feed_frame(&frame(0.0), false, false).is_none());
         }
@@ -1846,17 +1870,39 @@ mod tests {
 
     #[test]
     fn barge_gate_rejects_frames_below_barge_min_rms() {
-        let mut wake = Segmenter::from_settings(0.01, 0.015, 450, false);
+        let mut wake = Segmenter::from_settings(0.01, 0.015, 450, 0, "aggressive", false);
         for _ in 0..3 {
             wake.feed_frame(&frame(0.012), true, false);
         }
         assert!(wake.is_speech());
 
-        let mut barge = Segmenter::from_settings(0.01, 0.015, 450, false);
+        let mut barge = Segmenter::from_settings(0.01, 0.015, 450, 0, "aggressive", false);
         for _ in 0..3 {
             barge.feed_frame(&frame(0.012), true, true);
         }
         assert!(!barge.is_speech());
+    }
+
+    #[test]
+    fn unlimited_segment_length_keeps_long_speech_open() {
+        let mut segmenter = Segmenter::from_settings(0.01, 0.09, 450, 0, "aggressive", false);
+        for _ in 0..800 {
+            assert!(
+                segmenter.feed_frame(&frame(0.05), true, false).is_none(),
+                "unlimited segment closed early"
+            );
+        }
+        assert!(segmenter.is_speech());
+
+        let mut capped = Segmenter::from_settings(0.01, 0.09, 450, 1, "aggressive", false);
+        let mut closed = None;
+        for _ in 0..60 {
+            closed = capped.feed_frame(&frame(0.05), true, false);
+            if closed.is_some() {
+                break;
+            }
+        }
+        assert!(closed.is_some(), "1 s cap should close a long segment");
     }
 
     #[test]

@@ -127,6 +127,7 @@ pub enum EngineCommand {
     InterruptSpeech,
     SetMuted(bool),
     ToggleMute,
+    RescanPcMap,
     Shutdown,
 }
 
@@ -340,6 +341,7 @@ impl JarvisEngine {
     pub fn start(cfg: Config) -> Result<EngineHandle> {
         let store = init_memory(&cfg)?;
         cfg.publish();
+        let _ = crate::pc_control::auto_generate_pc_map();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
@@ -374,6 +376,12 @@ impl JarvisEngine {
             event_tx,
             join,
         })
+    }
+
+    pub async fn rescan_pc_map() -> Result<std::path::PathBuf> {
+        tokio::task::spawn_blocking(crate::pc_control::rescan_pc_map)
+            .await
+            .context("pc_map rescan task")?
     }
 
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<EngineCommand>) -> Result<()> {
@@ -617,6 +625,12 @@ impl JarvisEngine {
                 }
                 CommandOutcome::Continue(None)
             }
+            EngineCommand::RescanPcMap => {
+                if let Err(err) = Self::rescan_pc_map().await {
+                    self.emit(EngineEvent::Error(format!("pc_map rescan: {err:#}")));
+                }
+                CommandOutcome::Continue(None)
+            }
             EngineCommand::SetMuted(_) | EngineCommand::ToggleMute => {
                 if self.control.muted {
                     if let Some(wake) = &self.wake {
@@ -809,6 +823,7 @@ impl JarvisEngine {
             .as_ref()
             .map(|result| result.metrics.clone())
             .unwrap_or_default();
+        let media_started = llm_metrics.started_media;
 
         let origin = turn.origin.transcript_source();
         let vad_speech_ms = wake.as_ref().map(|w| w.vad_speech_ms).unwrap_or_default();
@@ -888,7 +903,20 @@ impl JarvisEngine {
             && turn.speak
             && self.cfg.continuous_chat
             && !interrupted;
-        self.next_idle_work(allow_followup).await
+        let media_active = if allow_followup {
+            media_started
+                || matches!(
+                    windows_media::now_playing(false).await,
+                    Ok(Some(now)) if now.status.eq_ignore_ascii_case("playing")
+                )
+        } else {
+            false
+        };
+        if media_active {
+            // Music/YouTube audio must not be transcribed as a follow-up.
+            self.listen_after_turn = false;
+        }
+        self.next_idle_work(allow_followup && !media_active).await
     }
 
     fn restore_interrupted_history(&mut self, turn: &ActiveTurn) {
@@ -1409,6 +1437,7 @@ pub async fn ask_once_with_metrics(
     let started = Instant::now();
     let _store = init_memory(cfg)?;
     cfg.publish();
+    let _ = crate::pc_control::auto_generate_pc_map();
     mcp::init().await;
 
     // Warm the cached passport before the per-turn prompt timer so disk and
@@ -1696,6 +1725,10 @@ mod tests {
         let mute = serde_json::to_value(EngineCommand::SetMuted(true)).unwrap();
         assert_eq!(mute["type"], "set_muted");
         assert_eq!(mute["data"], true);
+
+        let rescan = serde_json::to_value(EngineCommand::RescanPcMap).unwrap();
+        assert_eq!(rescan["type"], "rescan_pc_map");
+        assert!(rescan["data"].is_null());
     }
 
     #[test]
