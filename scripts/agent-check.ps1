@@ -4,18 +4,30 @@ $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
-    Write-Host "== cargo fmt ==" -ForegroundColor Cyan
-    cargo fmt --all -- --check
+    function Invoke-Checked {
+        param(
+            [Parameter(Mandatory = $true)][string]$Label,
+            [Parameter(Mandatory = $true)][scriptblock]$Action
+        )
 
-    Write-Host "== cargo test --release ==" -ForegroundColor Cyan
-    cargo test --release
+        Write-Host "== $Label ==" -ForegroundColor Cyan
+        & $Action
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Label failed with exit code $LASTEXITCODE"
+        }
+    }
 
-    Write-Host "== cargo build --release ==" -ForegroundColor Cyan
-    cargo build --release
+    Invoke-Checked "cargo fmt" { cargo fmt --all -- --check }
+    Invoke-Checked "cargo clippy" { cargo clippy --all-targets }
+    Invoke-Checked "cargo test --release" { cargo test --release }
+    Invoke-Checked "cargo build --release" { cargo build --release }
 
     if (Test-Path ".env") {
         Write-Host "== --config ==" -ForegroundColor Cyan
         & ".\target\release\jarvis-rs.exe" --config
+        if ($LASTEXITCODE -ne 0) {
+            throw "--config failed with exit code $LASTEXITCODE"
+        }
     } else {
         Write-Warning ".env not found; skipping --config"
     }

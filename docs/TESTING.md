@@ -7,6 +7,7 @@ speakers. They are not available in a clean clone or CI.
 
 ```powershell
 cargo fmt --all -- --check
+cargo clippy --all-targets
 cargo test --release
 cargo build --release
 ```

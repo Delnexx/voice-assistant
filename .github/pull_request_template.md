@@ -16,6 +16,7 @@
 ## Automated tests
 
 - [ ] `cargo fmt --all -- --check`
+- [ ] `cargo clippy --all-targets`
 - [ ] `cargo test --release`
 - [ ] `cargo build --release`
 - [ ] `scripts/agent-check.ps1`
