@@ -1,5 +1,7 @@
 """Russian text normalisation shared by the TTS workers."""
 
+import json
+import os
 import re
 
 _UNITS = [
@@ -101,18 +103,17 @@ def _day_ordinal(day: int) -> str:
     return _DAY_ORD.get(day, ru_int_words(day))
 
 
-# Words that should sound Russian rather than letter-by-letter.
+# Words that should sound Russian rather than letter-by-letter. Generic
+# technical acronyms and common English words only; personal artists, games and
+# slang live in the optional aliases.json (see aliases.example.json).
 TTS_WORDS = {
     "the": "зэ", "of": "оф", "and": "энд", "you": "ю", "your": "ёр", "i": "ай",
     "youtube": "ютуб", "spotify": "спотифай", "telegram": "телеграм",
     "google": "гугл", "chrome": "хром", "discord": "дискорд", "steam": "стим",
-    "weeknd": "уикенд", "weekend": "уикенд", "dota": "дота", "wifi": "вайфай",
+    "wifi": "вайфай",
     "ok": "окей", "iphone": "айфон", "live": "лайв", "remix": "ремикс",
-    "light": "лайт", "lights": "лайтс", "night": "найт", "blinding": "блайдинг",
-    "playboi": "плэйбой", "miyagi": "мияги", "zxcursed": "зэ икс кёрст",
-    "savage": "савадж",
-    "badcurt": "бэдкёрт", "morgenshtern": "моргенштерн", "fludd": "флад",
-    "gone": "гон", "oled": "о лед", "qd": "кью ди", "hdr": "эйч ди ар",
+    "light": "лайт", "lights": "лайтс", "night": "найт",
+    "oled": "о лед", "qd": "кью ди", "hdr": "эйч ди ар",
     "titan": "тайтан", "army": "арми", "meta": "мета", "patch": "патч",
     "update": "апдейт", "format": "формат", "review": "ревью",
     "api": "эй пи ай", "rest": "рест", "http": "эйч ти ти пи",
@@ -121,6 +122,40 @@ TTS_WORDS = {
     "cpu": "си пи ю", "gpu": "джи пи ю", "ram": "рам", "ai": "эй ай",
     "vpn": "ви пи эн", "url": "ю ар эл", "id": "ай ди",
 }
+
+
+def _load_tts_words_override():
+    """Merge the optional `tts_words` map from aliases.json.
+
+    Lookup mirrors the Rust resolver: current working directory first, then the
+    directory containing this script. Missing or malformed files are ignored.
+    """
+    candidates = [
+        os.path.join(os.getcwd(), "aliases.json"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "aliases.json"),
+    ]
+    seen = set()
+    for path in candidates:
+        path = os.path.abspath(path)
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        words = data.get("tts_words")
+        if isinstance(words, dict):
+            return {
+                str(key).strip().lower(): str(value).strip()
+                for key, value in words.items()
+                if str(key).strip() and str(value).strip()
+            }
+    return {}
+
+
+TTS_WORDS.update(_load_tts_words_override())
 
 TTS_DIGRAPHS = (
     ("tion", "шн"), ("sion", "жн"), ("ture", "чер"), ("ough", "о"),
@@ -326,7 +361,6 @@ def normalize_for_ru_silero(text: str, stress: bool = True) -> str:
         stress_words = {
             "биткоин": "битк+оин",
             "докер": "д+окер",
-            "гонфлад": "гонфл+ад",
             "хюникс": "х+юникс",
             "рест апи": "р+ест эй пи ай",
             "компайл": "комп+айл",

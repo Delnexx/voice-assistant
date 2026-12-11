@@ -1,0 +1,109 @@
+{
+  "asr_replacements": [
+    {
+      "pattern": "(?i)\\bгонсулат\\b",
+      "replacement": "GONE.Fludd"
+    },
+    {
+      "pattern": "(?i)\\bгонфлат\\b|\\bгонфлад\\b",
+      "replacement": "GONE.Fludd"
+    },
+    {
+      "pattern": "(?i)\\bmatkit\\b",
+      "replacement": "madk1d"
+    },
+    {
+      "pattern": "(?i)\\b21\\s+switch\\b",
+      "replacement": "21 Savage"
+    },
+    {
+      "pattern": "(?i)\\bбет\\s+к[её]рт\\b",
+      "replacement": "badCurt"
+    },
+    {
+      "pattern": "(?i)\\bбэдгерд\\b|\\bбэджерд\\b|\\bбаджерд\\b|\\bбаджер\\b",
+      "replacement": "badCurt"
+    },
+    {
+      "pattern": "(?i)\\bbadgerd?\\b|\\bbad\\s+curd\\b|\\bbad\\s+code\\b|\\bбад\\s*к[её]р[тд]\\b|\\bбедгерт\\b|\\bбэдгерт\\b|\\bбеткирд\\b|\\bбэдкирт\\b|\\bбэд\\s*код\\b|\\bбэдкод\\b",
+      "replacement": "badCurt"
+    },
+    {
+      "pattern": "(?i)\\bбэдк[её]рт\\b|\\bбэдкурт\\b",
+      "replacement": "badCurt"
+    },
+    {
+      "pattern": "(?i)\\bроллс?[\\s-]*ройк[а-я]*\\b|\\bролл\\s+сроики\\b",
+      "replacement": "Rolls-Royce"
+    },
+    {
+      "pattern": "(?i)\\bроллс[\\s-]*ройс\\b|\\brolls[\\s-]*royce?\\b",
+      "replacement": "Rolls-Royce"
+    },
+    {
+      "pattern": "(?i)\\bкарвиз\\b|\\bкарвис\\b",
+      "replacement": "Carviz"
+    },
+    {
+      "pattern": "(?i)\\bснф\\b|\\bкнф\\b|\\bцнф\\b|\\bсенев\\b",
+      "replacement": "CNF"
+    },
+    {
+      "pattern": "(?i)\\bларп\\b|\\bлаб\\b",
+      "replacement": "Larp"
+    },
+    {
+      "pattern": "(?i)\\bлеонид[аы]\\b|\\bленда\\b",
+      "replacement": "Leonida"
+    },
+    {
+      "pattern": "(?i)\\bмаикс\\b|\\bмайкс\\b|\\bамерикас\\b|\\bамериказ\\b|\\bамейкос\\b",
+      "replacement": "Americas"
+    },
+    {
+      "pattern": "(?i)\\bвиктори\\b|\\bвы\\s+айкта\\b|\\bви\\s+айкта\\b",
+      "replacement": "VIctory"
+    },
+    {
+      "pattern": "(?i)\\bвиплеш\\b|\\bвиплэш\\b|\\bвы\\s+плаш\\b|\\bви\\s+плеш\\b",
+      "replacement": "Whiplash"
+    },
+    {
+      "pattern": "(?i)\\bвинда\\b",
+      "replacement": "Leonida",
+      "requires_any": ["CNF", "Larp", "Americas"]
+    }
+  ],
+  "local_playlists": [
+    {
+      "playlist": "badCurt",
+      "aliases": [
+        "bad curd",
+        "badcurt",
+        "badkurt",
+        "badgerd",
+        "badger",
+        "бэдкёрт",
+        "бэдкерт",
+        "бэдкурт",
+        "бэдгерд",
+        "бэджерд"
+      ]
+    }
+  ],
+  "tts_words": {
+    "weeknd": "уикенд",
+    "weekend": "уикенд",
+    "blinding": "блайдинг",
+    "lights": "лайтс",
+    "playboi": "плэйбой",
+    "miyagi": "мияги",
+    "zxcursed": "зэ икс кёрст",
+    "savage": "савадж",
+    "badcurt": "бэдкёрт",
+    "morgenshtern": "моргенштерн",
+    "fludd": "флад",
+    "gone": "гон",
+    "dota": "дота"
+  }
+}

@@ -10,6 +10,7 @@ use regex::Regex;
 #[cfg(feature = "qwen-fallback")]
 use sherpa_onnx::{OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig, Wave};
 
+use crate::aliases;
 use crate::config::Config;
 
 #[cfg(windows)]
@@ -182,9 +183,9 @@ impl QwenEngine {
             temperature: 1e-6,
             top_p: 0.8,
             seed: 42,
-            // No hotwords: on noise and long clips Qwen copied the bare list
-            // into the transcript ("Rolls-Royce, CNF, Larp..."). Names are
-            // corrected afterwards by fix_asr instead.
+            // No hotwords: on noise and long clips Qwen copied the bare
+            // hotword list into the transcript. Names are corrected afterwards
+            // by fix_asr and the optional aliases.json instead.
             hotwords: None,
         };
         config.model_config.tokens = Some(String::new());
@@ -241,11 +242,24 @@ fn clean_qwen_text(text: &str) -> String {
         .to_string()
 }
 
-/// Frequent mishearings of nicknames and tech terms that ASR makes on mixed
-/// Russian/English speech. Fix them before the LLM sees the text.
+/// Frequent universal mishearings of tech terms on mixed Russian/English
+/// speech. Personal names and local playlists live in the optional
+/// `aliases.json` (see `aliases.example.json`), never in the binary.
 fn fix_asr(text: &str) -> String {
+    apply_alias_rules(&apply_builtin_fixes(text), alias_fixes())
+}
+
+fn apply_builtin_fixes(text: &str) -> String {
+    let mut out = text.to_string();
+    for (re, replacement) in builtin_fixes() {
+        out = re.replace_all(&out, *replacement).to_string();
+    }
+    out
+}
+
+fn builtin_fixes() -> &'static [(Regex, &'static str)] {
     static FIXES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    let fixes = FIXES.get_or_init(|| {
+    FIXES.get_or_init(|| {
         vec![
             (
                 Regex::new(r"(?i)\bдокер\s+компас\b").unwrap(),
@@ -259,41 +273,9 @@ fn fix_asr(text: &str) -> String {
                 "RTX",
             ),
             (Regex::new(r"(?i)\bбитк[её]рт\b").unwrap(), "биткоин"),
-            (Regex::new(r"(?i)\bгонсулат\b").unwrap(), "GONE.Fludd"),
-            (
-                Regex::new(r"(?i)\bгонфлат\b|\bгонфлад\b").unwrap(),
-                "GONE.Fludd",
-            ),
-            (Regex::new(r"(?i)\bmatkit\b").unwrap(), "madk1d"),
-            (Regex::new(r"(?i)\b21\s+switch\b").unwrap(), "21 Savage"),
             (Regex::new(r"(?i)\bgta\s+ve\b").unwrap(), "GTA VI"),
-            (Regex::new(r"(?i)\bбет\s+к[её]рт\b").unwrap(), "Badcurt"),
-            (
-                Regex::new(r"(?i)\bбэдгерд\b|\bбэджерд\b|\bбаджерд\b|\bбаджер\b").unwrap(),
-                "badCurt",
-            ),
-            (
-                Regex::new(
-                    r"(?i)\bbadgerd?\b|\bbad\s+curd\b|\bbad\s+code\b|\bбад\s*к[её]р[тд]\b|\bбедгерт\b|\bбэдгерт\b|\bбеткирд\b|\bбэдкирт\b|\bбэд\s*код\b|\bбэдкод\b",
-                )
-                .unwrap(),
-                "badCurt",
-            ),
-            (
-                Regex::new(r"(?i)\bбэдк[её]рт\b|\bбэдкурт\b").unwrap(),
-                "badCurt",
-            ),
-            (
-                Regex::new(r"(?i)\bроллс?[\s-]*ройк[а-я]*\b|\bролл\s+сроики\b").unwrap(),
-                "Rolls-Royce",
-            ),
-            (
-                Regex::new(r"(?i)\bроллс[\s-]*ройс\b|\brolls[\s-]*royce?\b").unwrap(),
-                "Rolls-Royce",
-            ),
-            (Regex::new(r"(?i)\bкарвиз\b|\bкарвис\b").unwrap(), "Carviz"),
-            // "Сборки-порты" — это фанатские ПК-порты GTA 6 (CNF/Larp,
-            // Leonida, Americas), а не железо. Не превращаем их в «сборки ПК».
+            // "Сборки-порты" is a general phrase for unofficial PC ports; do
+            // not normalize it into "сборки ПК" (hardware builds).
             (
                 Regex::new(r"(?i)\bсборк[а-я]*[\s-]+порт[а-я]*\b").unwrap(),
                 "сборки-порты",
@@ -305,50 +287,62 @@ fn fix_asr(text: &str) -> String {
                 .unwrap(),
                 "GTA 6",
             ),
-            // Unofficial GTA 6 PC port builds; Qwen often returns them in
-            // Cyrillic even when the hotword hint is present.
-            (
-                Regex::new(r"(?i)\bснф\b|\bкнф\b|\bцнф\b|\bсенев\b").unwrap(),
-                "CNF",
-            ),
-            (Regex::new(r"(?i)\bларп\b|\bлаб\b").unwrap(), "Larp"),
-            (
-                Regex::new(r"(?i)\bлеонид[аы]\b|\bленда\b").unwrap(),
-                "Leonida",
-            ),
-            (
-                Regex::new(
-                    r"(?i)\bмаикс\b|\bмайкс\b|\bамерикас\b|\bамериказ\b|\bамейкос\b",
-                )
-                .unwrap(),
-                "Americas",
-            ),
-            (
-                Regex::new(r"(?i)\bвиктори\b|\bвы\s+айкта\b|\bви\s+айкта\b").unwrap(),
-                "VIctory",
-            ),
-            (
-                Regex::new(r"(?i)\bвиплеш\b|\bвиплэш\b|\bвы\s+плаш\b|\bви\s+плеш\b").unwrap(),
-                "Whiplash",
-            ),
             (Regex::new(r"(?i)\bгода\s+6\b").unwrap(), "GTA VI"),
         ]
-    });
+    })
+}
 
+struct AliasFix {
+    regex: Regex,
+    replacement: String,
+    requires_any: Vec<String>,
+}
+
+fn alias_fixes() -> &'static [AliasFix] {
+    static FIXES: OnceLock<Vec<AliasFix>> = OnceLock::new();
+    FIXES.get_or_init(|| {
+        aliases::load()
+            .asr_replacements
+            .iter()
+            .filter_map(|rule| match Regex::new(&rule.pattern) {
+                Ok(regex) => Some(AliasFix {
+                    regex,
+                    replacement: rule.replacement.clone(),
+                    requires_any: rule.requires_any.clone(),
+                }),
+                Err(err) => {
+                    eprintln!("aliases.json: invalid regex {:?}: {err}", rule.pattern);
+                    None
+                }
+            })
+            .collect()
+    })
+}
+
+fn apply_alias_rules(text: &str, rules: &[AliasFix]) -> String {
     let mut out = text.to_string();
-    for (re, replacement) in fixes {
-        out = re.replace_all(&out, *replacement).to_string();
-    }
-
-    // "Винда" usually means Windows, but in a CNF/Larp/Americas listing it is
-    // Qwen's rendering of Leonida. Only rewrite it in that port context.
-    if out.contains("CNF") || out.contains("Larp") || out.contains("Americas") {
-        out = Regex::new(r"(?i)\bвинда\b")
-            .unwrap()
-            .replace_all(&out, "Leonida")
+    let apply = |out: &mut String, rule: &AliasFix| {
+        *out = rule
+            .regex
+            .replace_all(out, rule.replacement.as_str())
             .to_string();
-    }
+    };
 
+    // Unconditional rules first so normalized context words (CNF, Larp, ...)
+    // are visible to rules that use `requires_any`.
+    for rule in rules.iter().filter(|rule| rule.requires_any.is_empty()) {
+        apply(&mut out, rule);
+    }
+    for rule in rules.iter().filter(|rule| !rule.requires_any.is_empty()) {
+        let lower = out.to_lowercase();
+        let matches_context = rule
+            .requires_any
+            .iter()
+            .any(|needle| lower.contains(&needle.to_lowercase()));
+        if matches_context {
+            apply(&mut out, rule);
+        }
+    }
     out
 }
 
@@ -462,7 +456,9 @@ fn is_repetitive(norm: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_hallucinations, fix_asr};
+    use super::{AliasFix, apply_alias_rules, apply_builtin_fixes, filter_hallucinations};
+
+    use regex::Regex;
 
     #[test]
     fn drops_known_asr_artifacts() {
@@ -490,47 +486,52 @@ mod tests {
     }
 
     #[test]
-    fn fixes_frequent_asr_mishearings() {
-        assert_eq!(fix_asr("курул и докер компас"), "curl и Docker Compose");
-        assert_eq!(fix_asr("гонсулат"), "GONE.Fludd");
-        assert_eq!(fix_asr("matkit и 21 switch"), "madk1d и 21 Savage");
-        assert_eq!(fix_asr("биткёрт"), "биткоин");
-        assert_eq!(fix_asr("Бэдгерд и Роллс Ройс"), "badCurt и Rolls-Royce");
-        assert_eq!(fix_asr("Badgerd и Rolls Royce"), "badCurt и Rolls-Royce");
+    fn fixes_universal_tech_mishearings() {
         assert_eq!(
-            fix_asr("включи плейлист Bad Code"),
-            "включи плейлист badCurt"
+            apply_builtin_fixes("курул и докер компас"),
+            "curl и Docker Compose"
         );
-        assert_eq!(fix_asr("Карвиз"), "Carviz");
+        assert_eq!(apply_builtin_fixes("биткёрт"), "биткоин");
         assert_eq!(
-            fix_asr("какие сейчас топовые сборки порты для гта 6"),
-            "какие сейчас топовые сборки-порты для GTA 6"
-        );
-        assert_eq!(
-            fix_asr("какие сборки-порты GTA 6 на ПК, CNF или Leonida Americas"),
-            "какие сборки-порты GTA 6 на ПК, CNF или Leonida Americas"
-        );
-        assert_eq!(
-            fix_asr("сборки-порты GTA 6: СНФ, Ларп, Леонида, МАИКС"),
-            "сборки-порты GTA 6: CNF, Larp, Leonida, Americas"
-        );
-        assert_eq!(
-            fix_asr("какие порты для джетей шесть есть"),
-            "какие порты для GTA 6 есть"
-        );
-        assert_eq!(
-            fix_asr("CNF, Larp, винда, Americas, VIctory"),
-            "CNF, Larp, Leonida, Americas, VIctory"
-        );
-        assert_eq!(fix_asr("винда и RTX 5090"), "винда и RTX 5090");
-        assert_eq!(
-            fix_asr("на АТЭК пять тысяч девяносто"),
+            apply_builtin_fixes("на АТЭК пять тысяч девяносто"),
             "на RTX пять тысяч девяносто"
         );
+        assert_eq!(apply_builtin_fixes("винда и RTX 5090"), "винда и RTX 5090");
         assert_eq!(
-            fix_asr("Включи песню Бад Керт Роллс Ройке Бедгерт и Carviz"),
-            "Включи песню badCurt Rolls-Royce badCurt и Carviz"
+            apply_builtin_fixes("какие сборки порты для гта 6"),
+            "какие сборки-порты для GTA 6"
         );
-        assert_eq!(fix_asr("сборки ПК для GTA шесть"), "сборки ПК для GTA 6");
+    }
+
+    #[test]
+    fn personal_names_are_not_built_in() {
+        assert_eq!(
+            apply_builtin_fixes("Бэдгерд и Роллс Ройс"),
+            "Бэдгерд и Роллс Ройс"
+        );
+        assert_eq!(apply_builtin_fixes("гонсулат"), "гонсулат");
+    }
+
+    #[test]
+    fn alias_rules_honor_requires_any() {
+        let rules = vec![
+            AliasFix {
+                regex: Regex::new(r"(?i)\bтестовый\b").unwrap(),
+                replacement: "Test Artist".to_string(),
+                requires_any: Vec::new(),
+            },
+            AliasFix {
+                regex: Regex::new(r"(?i)\bвинда\b").unwrap(),
+                replacement: "PortName".to_string(),
+                requires_any: vec!["Port".to_string()],
+            },
+        ];
+
+        assert_eq!(
+            apply_alias_rules("включи тестовый", &rules),
+            "включи Test Artist"
+        );
+        assert_eq!(apply_alias_rules("просто винда", &rules), "просто винда");
+        assert_eq!(apply_alias_rules("Port винда", &rules), "Port PortName");
     }
 }
