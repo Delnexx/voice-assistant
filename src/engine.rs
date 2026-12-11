@@ -667,10 +667,12 @@ impl JarvisEngine {
         }
 
         let prompt_started = Instant::now();
+        let system = system_message();
         if self.history.is_empty() {
-            self.history.push(system_message());
+            self.history.push(system);
         } else {
-            self.history[0] = system_message();
+            let previous = self.history.first().cloned();
+            self.history[0] = llm::carry_tool_context(previous.as_ref(), system);
         }
         let prompt_memory_ms = prompt_started.elapsed().as_millis() as u64;
 
@@ -1409,6 +1411,9 @@ pub async fn ask_once_with_metrics(
     cfg.publish();
     mcp::init().await;
 
+    // Warm the cached passport before the per-turn prompt timer so disk and
+    // monitor discovery does not show up as prompt_memory_ms.
+    let _ = crate::pc_control::environment_passport();
     let prompt_started = Instant::now();
     let mut history = vec![system_message()];
     let prompt_memory_ms = prompt_started.elapsed().as_millis() as u64;
@@ -1443,6 +1448,9 @@ pub fn system_message() -> Value {
     let context_path = crate::config::resolve_runtime_path("user_context.txt");
     let context = std::fs::read_to_string(&context_path).unwrap_or_default();
     let mut prompt = with_user_context(prompt, &context);
+
+    prompt.push_str("\n\n### ENVIRONMENT PASSPORT\n");
+    prompt.push_str(crate::pc_control::environment_passport());
 
     if let Some(section) = memory_prompt_section() {
         prompt.push_str("\n\n");

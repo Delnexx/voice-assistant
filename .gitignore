@@ -13,6 +13,7 @@ loop_test.txt
 latest_silero_models.yml
 /aliases.json
 /user_context.txt
+/pc_map.json
 data/
 *.db
 *.db-wal

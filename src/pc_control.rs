@@ -1,13 +1,18 @@
 //! Windows PC control: installed-app discovery, windows, clipboard and system info.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use sysinfo::{Disks, System};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, WPARAM,
+    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -17,9 +22,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    MONITORINFOF_PRIMARY, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -54,11 +60,68 @@ pub struct AppEntry {
 pub struct WindowInfo {
     pub title: String,
     pub process: String,
+    /// 1-based monitor index from `list_monitors`, or 0 when unknown.
+    pub monitor: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub primary: bool,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+}
+
+impl MonitorInfo {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn work_width(&self) -> i32 {
+        self.work_right - self.work_left
+    }
+
+    pub fn work_height(&self) -> i32 {
+        self.work_bottom - self.work_top
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct PcMacro {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct PcMap {
+    #[serde(default)]
+    pub folders: HashMap<String, String>,
+    #[serde(default)]
+    pub apps: HashMap<String, String>,
+    #[serde(default)]
+    pub playlists: Vec<String>,
+    #[serde(default)]
+    pub macros: Vec<PcMacro>,
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum WindowActionOutcome {
     Done(WindowInfo),
+    DoneMany(Vec<WindowInfo>),
     Ambiguous(Vec<WindowInfo>),
     NotFound,
 }
@@ -108,6 +171,104 @@ fn normalize_app_name(name: &str) -> String {
     normalize_for_match(name)
 }
 
+/// Optional personal PC map. Missing or invalid files fall back to an empty map.
+pub fn pc_map() -> &'static PcMap {
+    static MAP: OnceLock<PcMap> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let path = crate::config::resolve_runtime_path("pc_map.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return PcMap::default();
+        };
+        match parse_pc_map(&raw) {
+            Ok(map) => map,
+            Err(err) => {
+                eprintln!("pc_map.json: {err}; personal PC map disabled");
+                PcMap::default()
+            }
+        }
+    })
+}
+
+fn parse_pc_map(raw: &str) -> Result<PcMap, serde_json::Error> {
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+}
+
+/// Russian-to-Latin transliteration used for STT names. It is intentionally
+/// phonetic rather than ISO: `ё` -> `e`, `й` -> `y`, `х` -> `kh`.
+pub fn transliterate_ru(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.to_lowercase().replace('ё', "е").chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == 'д' && chars.get(index + 1) == Some(&'ж') {
+            out.push('j');
+            index += 2;
+            continue;
+        }
+        let mapped = match ch {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' => "i",
+            'й' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'э' => "e",
+            'ю' => "yu",
+            'я' => "ya",
+            other => {
+                out.push(other);
+                index += 1;
+                continue;
+            }
+        };
+        out.push_str(mapped);
+        index += 1;
+    }
+    out
+}
+
+/// Consonant skeleton used for loose phonetic matching ("Бэдкёрт" ~ badCurt).
+pub fn phonetic_key(input: &str) -> String {
+    let latin = transliterate_ru(&normalize_for_match(input));
+    latin
+        .chars()
+        .filter_map(|ch| match ch {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | ' ' => None,
+            'c' | 'q' => Some('k'),
+            'w' => Some('v'),
+            'x' => {
+                // Keep one consonant; exact `ks` is rarely useful here.
+                Some('k')
+            }
+            other if other.is_ascii_alphabetic() => Some(other),
+            _ => None,
+        })
+        .collect()
+}
+
 fn levenshtein(a: &str, b: &str) -> usize {
     let a = a.chars().collect::<Vec<_>>();
     let b = b.chars().collect::<Vec<_>>();
@@ -124,6 +285,84 @@ fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
+}
+
+/// Loose name score for apps/playlists: exact, transliterated, consonant
+/// skeleton, then edit distance.
+pub fn fuzzy_name_score(query: &str, candidate: &str) -> Option<u32> {
+    let query = normalize_for_match(query);
+    let candidate = normalize_for_match(candidate);
+    if query.is_empty() || candidate.is_empty() {
+        return None;
+    }
+    if query == candidate {
+        return Some(0);
+    }
+    let query_latin = transliterate_ru(&query);
+    let candidate_latin = transliterate_ru(&candidate);
+    if query_latin == candidate_latin {
+        return Some(5);
+    }
+    let query_key = phonetic_key(&query);
+    let candidate_key = phonetic_key(&candidate);
+    if !query_key.is_empty() && query_key == candidate_key {
+        return Some(12);
+    }
+    if query_key.chars().count() >= 3
+        && (candidate_key.contains(&query_key) || query_key.contains(&candidate_key))
+    {
+        return Some(35);
+    }
+    if candidate_latin.starts_with(&query_latin) || query_latin.contains(&candidate_latin) {
+        return Some(50);
+    }
+    if query_latin.chars().count() >= 3 {
+        let distance = levenshtein(&query_latin, &candidate_latin);
+        if distance <= 2 {
+            return Some(100 + distance as u32);
+        }
+    }
+    if query_key.chars().count() >= 3 && levenshtein(&query_key, &candidate_key) <= 1 {
+        return Some(120);
+    }
+    None
+}
+
+const APP_ALIASES: &[(&str, &str)] = &[
+    ("блокнот", "notepad"),
+    ("проводник", "explorer"),
+    ("калькулятор", "calc"),
+    ("диспетчер задач", "taskmgr"),
+    ("телеграм", "telegram"),
+    ("телеграмма", "telegram"),
+    ("телега", "telegram"),
+    ("брейв", "brave"),
+    ("brave", "brave browser"),
+    ("хром", "chrome"),
+    ("хром браузер", "chrome"),
+    ("спотифай", "spotify"),
+    ("спотифаем", "spotify"),
+    ("терминал", "windows terminal"),
+    ("wt", "windows terminal"),
+    ("каринг", "karing"),
+];
+
+fn app_query_variants(query: &str) -> Vec<String> {
+    let normalized = normalize_for_match(query);
+    let mut variants = vec![normalized.clone()];
+    if let Some((_, mapped)) = APP_ALIASES
+        .iter()
+        .find(|(alias, _)| normalize_for_match(alias) == normalized)
+    {
+        variants.push(normalize_for_match(mapped));
+    }
+    let translit = transliterate_ru(&normalized);
+    if translit != normalized {
+        variants.push(translit);
+    }
+    variants.sort();
+    variants.dedup();
+    variants
 }
 
 fn app_score(query: &str, candidate: &str) -> Option<u32> {
@@ -160,12 +399,18 @@ fn app_score(query: &str, candidate: &str) -> Option<u32> {
 }
 
 fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<AppEntry> {
-    let query = normalize_for_match(query);
+    let variants = app_query_variants(query);
     let mut scored: Vec<(u32, usize, AppEntry)> = apps
         .iter()
         .filter_map(|app| {
-            app_score(&query, &normalize_app_name(&app.name))
-                .map(|score| (score, app.name.chars().count(), app.clone()))
+            let name = normalize_app_name(&app.name);
+            let score = variants
+                .iter()
+                .filter_map(|variant| {
+                    app_score(variant, &name).or_else(|| fuzzy_name_score(variant, &name))
+                })
+                .min()?;
+            Some((score, app.name.chars().count(), app.clone()))
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -311,18 +556,45 @@ fn registry_entries(root: HKEY, subkey: &str) -> Vec<AppEntry> {
     out
 }
 
-fn discover_all(configured: Vec<AppEntry>) -> Vec<AppEntry> {
-    let mut entries = configured;
-    entries.extend(registry_entries(
+const APP_DISCOVERY_TTL: Duration = Duration::from_secs(120);
+type AppDiscoveryCache = (Instant, Vec<AppEntry>);
+
+fn installed_apps_cached() -> Vec<AppEntry> {
+    static CACHE: OnceLock<Mutex<Option<AppDiscoveryCache>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, entries)) = guard.as_ref()
+        && at.elapsed() < APP_DISCOVERY_TTL
+    {
+        return entries.clone();
+    }
+
+    let mut entries = registry_entries(
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths",
-    ));
+    );
     entries.extend(registry_entries(
         HKEY_CURRENT_USER,
         "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths",
     ));
     entries.extend(start_menu_entries());
+    let entries = dedup_entries(entries);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), entries.clone()));
+    }
+    entries
+}
+
+fn discover_all(configured: Vec<AppEntry>) -> Vec<AppEntry> {
+    let mut entries = configured;
+    entries.extend(installed_apps_cached());
     dedup_entries(entries)
+}
+
+/// Discover configured, registry and Start Menu apps using the shared 120 s
+/// cache for the expensive filesystem/registry walk.
+pub fn discover_apps(configured: Vec<AppEntry>) -> Vec<AppEntry> {
+    discover_all(configured)
 }
 
 fn list_apps(apps: &[AppEntry]) -> String {
@@ -369,9 +641,13 @@ pub async fn open_app(query: &str, configured: Vec<AppEntry>) -> Result<String> 
         return Ok(no_match_message(&query, &apps));
     }
     let exact = normalize_for_match(&query);
+    let variants = app_query_variants(&query);
     let exact_matches: Vec<&AppEntry> = ranked
         .iter()
-        .filter(|app| normalize_app_name(&app.name) == exact)
+        .filter(|app| {
+            let name = normalize_app_name(&app.name);
+            name == exact || variants.contains(&name)
+        })
         .collect();
     let chosen = if exact_matches.len() == 1 {
         Some(exact_matches[0].clone())
@@ -408,6 +684,102 @@ async fn launch(app: &AppEntry) -> Result<()> {
 }
 
 // ---- windows ----------------------------------------------------------
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) }.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..len.min(buffer.len())])
+}
+
+fn is_shell_window(hwnd: HWND) -> bool {
+    matches!(
+        window_class(hwnd).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(rect)
+}
+
+fn monitor_index_for_rect(monitors: &[MonitorInfo], rect: &RECT) -> u32 {
+    if monitors.is_empty() {
+        return 0;
+    }
+    let center_x = (rect.left + rect.right) / 2;
+    let center_y = (rect.top + rect.bottom) / 2;
+    if let Some(monitor) = monitors.iter().find(|monitor| {
+        center_x >= monitor.left
+            && center_x < monitor.right
+            && center_y >= monitor.top
+            && center_y < monitor.bottom
+    }) {
+        return monitor.index;
+    }
+    monitors
+        .iter()
+        .max_by_key(|monitor| {
+            let left = rect.left.max(monitor.left);
+            let top = rect.top.max(monitor.top);
+            let right = rect.right.min(monitor.right);
+            let bottom = rect.bottom.min(monitor.bottom);
+            (right - left).max(0) as i64 * (bottom - top).max(0) as i64
+        })
+        .map(|monitor| monitor.index)
+        .unwrap_or(0)
+}
+
+unsafe extern "system" fn enum_monitor(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let monitors = unsafe { &mut *(lparam.0 as *mut Vec<MonitorInfo>) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        monitors.push(MonitorInfo {
+            index: monitors.len() as u32 + 1,
+            primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            left: info.rcMonitor.left,
+            top: info.rcMonitor.top,
+            right: info.rcMonitor.right,
+            bottom: info.rcMonitor.bottom,
+            work_left: info.rcWork.left,
+            work_top: info.rcWork.top,
+            work_right: info.rcWork.right,
+            work_bottom: info.rcWork.bottom,
+        });
+    }
+    BOOL(1)
+}
+
+fn monitors_blocking() -> Result<Vec<MonitorInfo>> {
+    let mut monitors = Vec::new();
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor),
+            LPARAM(&mut monitors as *mut _ as isize),
+        )
+    };
+    if !ok.as_bool() {
+        bail!("EnumDisplayMonitors failed");
+    }
+    Ok(monitors)
+}
+
+pub async fn list_monitors() -> Result<Vec<MonitorInfo>> {
+    tokio::task::spawn_blocking(monitors_blocking)
+        .await
+        .map_err(|err| anyhow!("monitor list task: {err}"))?
+}
 
 fn window_title(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
@@ -446,9 +818,14 @@ fn window_process(hwnd: HWND) -> String {
         .unwrap_or(path)
 }
 
+struct EnumWindowContext {
+    windows: Vec<(HWND, WindowInfo)>,
+    monitors: Vec<MonitorInfo>,
+}
+
 unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let windows = unsafe { &mut *(lparam.0 as *mut Vec<(HWND, WindowInfo)>) };
-    if windows.len() >= 200 {
+    let context = unsafe { &mut *(lparam.0 as *mut EnumWindowContext) };
+    if context.windows.len() >= 200 {
         return BOOL(0);
     }
     if unsafe { IsWindowVisible(hwnd).as_bool() } {
@@ -456,11 +833,15 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if ex_style & WS_EX_TOOLWINDOW.0 == 0 {
             let title = window_title(hwnd);
             if !title.trim().is_empty() {
-                windows.push((
+                let monitor = window_rect(hwnd)
+                    .map(|rect| monitor_index_for_rect(&context.monitors, &rect))
+                    .unwrap_or(0);
+                context.windows.push((
                     hwnd,
                     WindowInfo {
                         title,
                         process: window_process(hwnd),
+                        monitor,
                     },
                 ));
             }
@@ -470,11 +851,14 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 fn enumerate_windows() -> Result<Vec<(HWND, WindowInfo)>> {
-    let mut windows = Vec::new();
+    let mut context = EnumWindowContext {
+        windows: Vec::new(),
+        monitors: monitors_blocking()?,
+    };
     unsafe {
-        EnumWindows(Some(enum_window), LPARAM(&mut windows as *mut _ as isize))?;
+        EnumWindows(Some(enum_window), LPARAM(&mut context as *mut _ as isize))?;
     }
-    Ok(windows)
+    Ok(context.windows)
 }
 
 fn active_window_blocking() -> Result<WindowInfo> {
@@ -487,6 +871,10 @@ fn active_window_blocking() -> Result<WindowInfo> {
     if title.trim().is_empty() && process.is_empty() {
         bail!("не удалось определить активное окно");
     }
+    let monitors = monitors_blocking().unwrap_or_default();
+    let monitor = window_rect(hwnd)
+        .map(|rect| monitor_index_for_rect(&monitors, &rect))
+        .unwrap_or(0);
     Ok(WindowInfo {
         title: if title.trim().is_empty() {
             "(без заголовка)".to_string()
@@ -494,6 +882,7 @@ fn active_window_blocking() -> Result<WindowInfo> {
             title
         },
         process,
+        monitor,
     })
 }
 
@@ -549,6 +938,23 @@ pub async fn window_action(action: &str, query: &str) -> Result<WindowActionOutc
             return apply_window_action(&action, *hwnd, info.clone());
         }
         if matches.len() > 1 {
+            let same_process = matches.iter().all(|(_, info)| {
+                !info.process.is_empty()
+                    && normalize_for_match(&info.process)
+                        == normalize_for_match(&matches[0].1.process)
+            });
+            if same_process && matches!(action.as_str(), "minimize" | "close") {
+                let mut done = Vec::with_capacity(matches.len());
+                for (hwnd, info) in matches {
+                    apply_window_action(&action, hwnd, info.clone())?;
+                    done.push(info);
+                }
+                return Ok(WindowActionOutcome::DoneMany(done));
+            }
+            if same_process && action == "focus" {
+                let (hwnd, info) = matches.remove(0);
+                return apply_window_action(&action, hwnd, info);
+            }
             matches.truncate(10);
             return Ok(WindowActionOutcome::Ambiguous(
                 matches.into_iter().map(|(_, info)| info).collect(),
@@ -559,6 +965,107 @@ pub async fn window_action(action: &str, query: &str) -> Result<WindowActionOutc
     })
     .await
     .map_err(|err| anyhow!("window action task: {err}"))?
+}
+
+/// Minimize every visible top-level application window, skipping shell and
+/// tool windows. Returns the windows that were minimized.
+pub async fn minimize_all_windows() -> Result<Vec<WindowInfo>> {
+    tokio::task::spawn_blocking(|| {
+        let windows = enumerate_windows()?;
+        let mut done = Vec::new();
+        for (hwnd, info) in windows {
+            if is_shell_window(hwnd) || info.process.is_empty() {
+                continue;
+            }
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            done.push(info);
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|err| anyhow!("minimize all task: {err}"))?
+}
+
+/// Move the best matching window to a 1-based monitor and fit it to that
+/// monitor's work area (optionally maximizing).
+pub async fn move_window_to_monitor(
+    query: &str,
+    monitor: u32,
+    maximize: bool,
+) -> Result<WindowActionOutcome> {
+    let query = query.trim().to_string();
+    tokio::task::spawn_blocking(move || {
+        if query.is_empty() {
+            bail!("нужен query: часть заголовка или имени процесса");
+        }
+        if monitor == 0 {
+            bail!("monitor должен быть 1..N");
+        }
+        let monitors = monitors_blocking()?;
+        let Some(target) = monitors.iter().find(|item| item.index == monitor) else {
+            bail!("монитор {monitor} не найден (всего {})", monitors.len());
+        };
+        let windows = enumerate_windows()?;
+        let mut matches: Vec<(HWND, WindowInfo)> = windows
+            .into_iter()
+            .filter(|(_, info)| window_matches(&query, info))
+            .collect();
+        if matches.is_empty() {
+            return Ok(WindowActionOutcome::NotFound);
+        }
+        let exact_query = normalize_for_match(&query);
+        if let Some(index) = matches
+            .iter()
+            .position(|(_, info)| normalize_for_match(&info.title) == exact_query)
+        {
+            let (hwnd, info) = matches.remove(index);
+            return place_window_on_monitor(hwnd, info, target, maximize);
+        }
+        if matches.len() > 1 {
+            let same_process = matches.iter().all(|(_, info)| {
+                !info.process.is_empty()
+                    && normalize_for_match(&info.process)
+                        == normalize_for_match(&matches[0].1.process)
+            });
+            if !same_process {
+                matches.truncate(10);
+                return Ok(WindowActionOutcome::Ambiguous(
+                    matches.into_iter().map(|(_, info)| info).collect(),
+                ));
+            }
+        }
+        let (hwnd, info) = matches.remove(0);
+        place_window_on_monitor(hwnd, info, target, maximize)
+    })
+    .await
+    .map_err(|err| anyhow!("move to monitor task: {err}"))?
+}
+
+fn place_window_on_monitor(
+    hwnd: HWND,
+    mut info: WindowInfo,
+    target: &MonitorInfo,
+    maximize: bool,
+) -> Result<WindowActionOutcome> {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        SetWindowPos(
+            hwnd,
+            None,
+            target.work_left,
+            target.work_top,
+            target.work_width(),
+            target.work_height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+        if maximize {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+    info.monitor = target.index;
+    Ok(WindowActionOutcome::Done(info))
 }
 
 fn apply_window_action(action: &str, hwnd: HWND, info: WindowInfo) -> Result<WindowActionOutcome> {
@@ -629,7 +1136,36 @@ pub async fn write_clipboard(text: &str) -> Result<()> {
 
 // ---- system info ------------------------------------------------------
 
-fn system_info_blocking() -> Result<SystemSnapshot> {
+fn disks_snapshot() -> Vec<DiskInfo> {
+    Disks::new_with_refreshed_list()
+        .map(|disks| {
+            disks
+                .iter()
+                .map(|disk| DiskInfo {
+                    mount_point: disk.mount_point().display().to_string(),
+                    total_bytes: disk.total_space(),
+                    free_bytes: disk.available_space(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn system_info_blocking(focus: &str) -> Result<SystemSnapshot> {
+    if focus == "disks" {
+        // Disk queries must stay fast: no process enumeration and no CPU
+        // sampling sleep.
+        return Ok(SystemSnapshot {
+            cpu_percent: 0.0,
+            cores: 0,
+            ram_used_bytes: 0,
+            ram_total_bytes: 0,
+            disks: disks_snapshot(),
+            top_memory: Vec::new(),
+            top_cpu: Vec::new(),
+        });
+    }
+
     let mut system = System::new_all().map_err(|err| anyhow!("sysinfo: {err}"))?;
     // CPU and per-process usage are deltas between refreshes; sleep between them
     // so the numbers cover a real interval instead of two back-to-back samples.
@@ -654,34 +1190,184 @@ fn system_info_blocking() -> Result<SystemSnapshot> {
     processes.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
     processes.truncate(5);
 
-    let disks = Disks::new_with_refreshed_list()
-        .map(|disks| {
-            disks
-                .iter()
-                .map(|disk| DiskInfo {
-                    mount_point: disk.mount_point().display().to_string(),
-                    total_bytes: disk.total_space(),
-                    free_bytes: disk.available_space(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     Ok(SystemSnapshot {
         cpu_percent: system.global_cpu_usage(),
         cores: system.cpus().len(),
         ram_used_bytes: system.used_memory(),
         ram_total_bytes: system.total_memory(),
-        disks,
+        disks: disks_snapshot(),
         top_memory,
         top_cpu: processes,
     })
 }
 
-pub async fn system_info() -> Result<SystemSnapshot> {
-    tokio::task::spawn_blocking(system_info_blocking)
+pub async fn system_info(focus: &str) -> Result<SystemSnapshot> {
+    let focus = focus.to_string();
+    tokio::task::spawn_blocking(move || system_info_blocking(&focus))
         .await
         .map_err(|err| anyhow!("system info task: {err}"))?
+}
+
+// ---- environment passport ---------------------------------------------
+
+fn gb_short(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1_073_741_824.0)
+}
+
+fn username() -> String {
+    std::env::var("USERNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE").ok().and_then(|path| {
+                Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+        })
+        .unwrap_or_else(|| "user".to_string())
+}
+
+fn format_environment_passport(
+    username: &str,
+    folders: &[(String, PathBuf)],
+    disks: &[DiskInfo],
+    monitors: &[MonitorInfo],
+    map: &PcMap,
+) -> String {
+    let mut out = String::from("[ENVIRONMENT PASSPORT]\n");
+    out.push_str(&format!("Windows user: {username}\n"));
+    out.push_str("Standard folders: ");
+    out.push_str(
+        &folders
+            .iter()
+            .map(|(name, path)| format!("{name}={}", path.display()))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    out.push('\n');
+    out.push_str("Drives: ");
+    if disks.is_empty() {
+        out.push_str("нет данных");
+    } else {
+        out.push_str(
+            &disks
+                .iter()
+                .take(8)
+                .map(|disk| {
+                    format!(
+                        "{} free={}GB total={}GB",
+                        disk.mount_point,
+                        gb_short(disk.free_bytes),
+                        gb_short(disk.total_bytes)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    out.push('\n');
+    out.push_str("Monitors: ");
+    if monitors.is_empty() {
+        out.push_str("нет данных");
+    } else {
+        out.push_str(
+            &monitors
+                .iter()
+                .map(|monitor| {
+                    format!(
+                        "#{}{} {}x{} work={}x{}",
+                        monitor.index,
+                        if monitor.primary { "*" } else { "" },
+                        monitor.width(),
+                        monitor.height(),
+                        monitor.work_width(),
+                        monitor.work_height()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    out.push('\n');
+
+    if !map.folders.is_empty() {
+        out.push_str("PC map folders: ");
+        out.push_str(
+            &map.folders
+                .iter()
+                .take(10)
+                .map(|(name, path)| format!("{name}={path}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+        out.push('\n');
+    }
+    if !map.playlists.is_empty() {
+        out.push_str("Known playlists: ");
+        out.push_str(
+            &map.playlists
+                .iter()
+                .take(16)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push('\n');
+    }
+    if !map.macros.is_empty() {
+        out.push_str("PC macros: ");
+        out.push_str(
+            &map.macros
+                .iter()
+                .take(8)
+                .map(|mac| {
+                    if mac.description.trim().is_empty() {
+                        mac.name.clone()
+                    } else {
+                        format!("{} ({})", mac.name, mac.description)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+        out.push('\n');
+    }
+    if !map.notes.is_empty() {
+        out.push_str("PC notes: ");
+        out.push_str(
+            &map.notes
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// Compact, process-wide cached PC context for the live system prompt.
+pub fn environment_passport() -> &'static str {
+    static PASSPORT: OnceLock<String> = OnceLock::new();
+    PASSPORT.get_or_init(|| {
+        let user = username();
+        let home = std::env::var("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\user"));
+        let folders = [
+            ("Desktop", home.join("Desktop")),
+            ("Downloads", home.join("Downloads")),
+            ("Documents", home.join("Documents")),
+        ]
+        .into_iter()
+        .map(|(name, path)| (name.to_string(), path))
+        .collect::<Vec<_>>();
+        let disks = disks_snapshot();
+        let monitors = monitors_blocking().unwrap_or_default();
+        format_environment_passport(&user, &folders, &disks, &monitors, pc_map())
+    })
 }
 
 #[cfg(test)]
@@ -738,10 +1424,137 @@ mod tests {
         let window = WindowInfo {
             title: "Visual Studio Code".to_string(),
             process: "Code.exe".to_string(),
+            monitor: 1,
         };
         assert!(window_matches("visual", &window));
         assert!(window_matches("code.exe", &window));
         assert!(!window_matches("spotify", &window));
         assert!(!window_matches("  ", &window));
+    }
+
+    #[test]
+    fn phonetic_app_aliases_match_russian_stt() {
+        let apps = vec![
+            app("Notepad", "C:\\Windows\\notepad.exe", AppSource::StartMenu),
+            app(
+                "Google Chrome",
+                "C:\\Chrome\\chrome.exe",
+                AppSource::Registry,
+            ),
+            app(
+                "Telegram Desktop",
+                "C:\\Telegram\\Telegram.exe",
+                AppSource::StartMenu,
+            ),
+        ];
+        assert_eq!(rank_apps("блокнот", &apps)[0].name, "Notepad");
+        assert_eq!(rank_apps("хром", &apps)[0].name, "Google Chrome");
+        assert_eq!(rank_apps("телега", &apps)[0].name, "Telegram Desktop");
+    }
+
+    #[test]
+    fn fuzzy_playlist_names_survive_transliteration() {
+        assert!(fuzzy_name_score("Бэдкёрт", "badCurt").is_some());
+        assert!(fuzzy_name_score("Бэдкёрд", "badCurt").is_some());
+        assert!(fuzzy_name_score("роуд трип", "Road Trip").is_some());
+        assert!(fuzzy_name_score("случайный набор", "badCurt").is_none());
+    }
+
+    #[test]
+    fn pc_map_example_parses() {
+        let map = parse_pc_map(include_str!("../pc_map.example.json")).unwrap();
+        assert!(!map.folders.is_empty());
+        assert!(!map.playlists.is_empty());
+        assert!(!map.macros.is_empty());
+        assert!(!map.notes.is_empty());
+    }
+
+    #[test]
+    fn environment_passport_is_compact_and_complete() {
+        let map = PcMap {
+            folders: HashMap::from([("проекты".to_string(), "D:\\Projects".to_string())]),
+            playlists: vec!["badCurt".to_string()],
+            macros: vec![PcMacro {
+                name: "Звук".to_string(),
+                description: "настройки".to_string(),
+                command: "Start-Process ms-settings:sound".to_string(),
+            }],
+            notes: vec!["микрофон fifine".to_string()],
+            ..PcMap::default()
+        };
+        let folders = vec![(
+            "Desktop".to_string(),
+            PathBuf::from("C:\\Users\\alex\\Desktop"),
+        )];
+        let disks = vec![DiskInfo {
+            mount_point: "C:\\".to_string(),
+            total_bytes: 1_000_000_000_000,
+            free_bytes: 500_000_000_000,
+        }];
+        let monitors = vec![MonitorInfo {
+            index: 1,
+            primary: true,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1040,
+        }];
+        let text = format_environment_passport("alex", &folders, &disks, &monitors, &map);
+        assert!(text.contains("Windows user: alex"));
+        assert!(text.contains("Desktop=C:\\Users\\alex\\Desktop"));
+        assert!(text.contains("C:\\ free="));
+        assert!(text.contains("#1* 1920x1080"));
+        assert!(text.contains("project") || text.contains("проекты"));
+        assert!(text.contains("badCurt"));
+        assert!(text.contains("микрофон fifine"));
+        assert!(text.len() < 3_000);
+    }
+
+    #[test]
+    fn monitor_index_uses_center_then_overlap() {
+        let monitors = vec![
+            MonitorInfo {
+                index: 1,
+                primary: true,
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+                work_left: 0,
+                work_top: 0,
+                work_right: 1920,
+                work_bottom: 1040,
+            },
+            MonitorInfo {
+                index: 2,
+                primary: false,
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1440,
+                work_left: 1920,
+                work_top: 0,
+                work_right: 4480,
+                work_bottom: 1400,
+            },
+        ];
+        let left = RECT {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 400,
+        };
+        let right = RECT {
+            left: 2100,
+            top: 100,
+            right: 2600,
+            bottom: 400,
+        };
+        assert_eq!(monitor_index_for_rect(&monitors, &left), 1);
+        assert_eq!(monitor_index_for_rect(&monitors, &right), 2);
     }
 }

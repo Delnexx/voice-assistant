@@ -1,0 +1,33 @@
+{
+  "folders": {
+    "проекты": "D:/Projects",
+    "загрузки": "C:/Users/Example/Downloads",
+    "рабочий стол": "C:/Users/Example/Desktop"
+  },
+  "apps": {
+    "телега": "C:/Users/Example/AppData/Roaming/Telegram Desktop/Telegram.exe",
+    "мой редактор": "C:/Program Files/Example/editor.exe"
+  },
+  "playlists": [
+    "badCurt",
+    "Road Trip",
+    "Local Mix"
+  ],
+  "macros": [
+    {
+      "name": "Настройки звука",
+      "description": "открыть параметры звука Windows",
+      "command": "Start-Process ms-settings:sound"
+    },
+    {
+      "name": "Службы",
+      "description": "открыть оснастку служб",
+      "command": "Start-Process services.msc"
+    }
+  ],
+  "notes": [
+    "Микрофон: fifine",
+    "Второй монитор справа",
+    "Проекты лежат на диске D"
+  ]
+}

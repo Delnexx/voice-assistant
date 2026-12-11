@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -88,12 +88,14 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "window_control",
-                "description": "Inspect or control desktop windows: active (current window), list, focus, minimize, maximize, restore, close. close must only be used when the user explicitly asks to close a window. query matches title or process substring.",
+                "description": "Inspect or control desktop windows: active (current window), list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, move_to_monitor. close only when explicitly asked. query matches title or process; monitor is 1-based.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["active", "list", "focus", "minimize", "maximize", "restore", "close"]},
-                        "query": {"type": "string", "description": "Window title or process substring; required for focus/minimize/maximize/restore/close"}
+                        "action": {"type": "string", "enum": ["active", "list", "list_monitors", "focus", "minimize", "minimize_all", "maximize", "restore", "close", "move_to_monitor"]},
+                        "query": {"type": "string", "description": "Window title or process substring; required except active/list/list_monitors/minimize_all"},
+                        "monitor": {"type": "integer", "description": "1-based monitor index for move_to_monitor"},
+                        "maximize": {"type": "boolean", "description": "Maximize after moving to the target monitor"}
                     },
                     "required": ["action"]
                 }
@@ -125,6 +127,21 @@ pub fn schema() -> Value {
                         "focus": {"type": "string", "enum": ["all", "processes", "disks"]}
                     },
                     "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_map",
+                "description": "Fast local PC map: overview (environment passport), windows with monitor index, monitors, installed apps, configured folders, or macros. Optional filter narrows windows/apps/folders/macros.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string", "enum": ["overview", "windows", "monitors", "apps", "folders", "macros"]},
+                        "filter": {"type": "string", "description": "Optional substring filter for scope=windows/apps/folders/macros"}
+                    },
+                    "required": ["scope"]
                 }
             }
         },
@@ -552,6 +569,8 @@ pub async fn execute_timed(
             window_control(
                 args["action"].as_str().unwrap_or("active"),
                 args["query"].as_str().unwrap_or(""),
+                args["monitor"].as_u64().map(|value| value as u32),
+                args["maximize"].as_bool().unwrap_or(false),
             )
             .await
         }
@@ -563,6 +582,14 @@ pub async fn execute_timed(
             .await
         }
         "system_info" => system_info_tool(args["focus"].as_str().unwrap_or("all")).await,
+        "pc_map" => {
+            pc_map_tool(
+                cfg,
+                args["scope"].as_str().unwrap_or("overview"),
+                args["filter"].as_str().unwrap_or(""),
+            )
+            .await
+        }
         "play_music" => {
             play_music(
                 args["query"].as_str().unwrap_or(""),
@@ -1204,18 +1231,25 @@ fn configured_apps(cfg: &Config) -> Result<Vec<pc_control::AppEntry>> {
         Err(err) => return Err(err.into()),
     };
     let raw = raw.trim_start_matches('\u{feff}').trim();
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    let apps: HashMap<String, String> = serde_json::from_str(raw)?;
-    let mut entries: Vec<pc_control::AppEntry> = apps
-        .into_iter()
-        .map(|(name, target)| pc_control::AppEntry {
+    let mut entries: Vec<pc_control::AppEntry> = Vec::new();
+    if !raw.is_empty() {
+        let apps: HashMap<String, String> = serde_json::from_str(raw)?;
+        entries.extend(apps.into_iter().map(|(name, target)| pc_control::AppEntry {
             name,
             target,
             source: pc_control::AppSource::Configured,
-        })
-        .collect();
+        }));
+    }
+    entries.extend(
+        pc_control::pc_map()
+            .apps
+            .iter()
+            .map(|(name, target)| pc_control::AppEntry {
+                name: name.clone(),
+                target: target.clone(),
+                source: pc_control::AppSource::Configured,
+            }),
+    );
     entries.sort_by_key(|entry| entry.name.clone());
     Ok(entries)
 }
@@ -1225,23 +1259,55 @@ async fn open_app(cfg: &Config, name: &str) -> Result<String> {
     pc_control::open_app(name, configured).await
 }
 
+fn window_line(window: &pc_control::WindowInfo) -> String {
+    format!(
+        "{} ({}, monitor {})",
+        truncate(&window.title, 120),
+        if window.process.trim().is_empty() {
+            "?"
+        } else {
+            &window.process
+        },
+        if window.monitor == 0 {
+            "?".to_string()
+        } else {
+            window.monitor.to_string()
+        }
+    )
+}
+
 fn format_window_list(windows: &[pc_control::WindowInfo]) -> String {
     if windows.is_empty() {
         return "Окон с заголовками не найдено.".to_string();
     }
-    let mut lines = Vec::new();
-    for window in windows.iter().take(30) {
-        let process = if window.process.trim().is_empty() {
-            "?"
-        } else {
-            window.process.as_str()
-        };
-        lines.push(format!("{} ({process})", truncate(&window.title, 120)));
-    }
+    let mut lines: Vec<String> = windows.iter().take(30).map(window_line).collect();
     if windows.len() > 30 {
         lines.push(format!("… ещё {}", windows.len() - 30));
     }
     format!("Окна:\n{}", lines.join("\n"))
+}
+
+fn format_monitors(monitors: &[pc_control::MonitorInfo]) -> String {
+    if monitors.is_empty() {
+        return "Мониторы не найдены.".to_string();
+    }
+    let lines = monitors
+        .iter()
+        .map(|monitor| {
+            format!(
+                "#{}{} {}x{} (work {}x{}, origin {},{})",
+                monitor.index,
+                if monitor.primary { " primary" } else { "" },
+                monitor.width(),
+                monitor.height(),
+                monitor.work_width(),
+                monitor.work_height(),
+                monitor.left,
+                monitor.top
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("Мониторы:\n{}", lines.join("\n"))
 }
 
 fn window_action_label(action: &str) -> &'static str {
@@ -1251,50 +1317,99 @@ fn window_action_label(action: &str) -> &'static str {
         "maximize" => "Развернул",
         "restore" => "Восстановил",
         "close" => "Закрываю",
+        "move_to_monitor" => "Перенёс",
         _ => "Готово:",
     }
 }
 
-async fn window_control(action: &str, query: &str) -> Result<String> {
+fn windows_word(n: usize) -> &'static str {
+    if n % 100 == 11 {
+        return "окон";
+    }
+    match n % 10 {
+        1 => "окно",
+        2..=4 => "окна",
+        _ => "окон",
+    }
+}
+
+fn format_window_outcome(
+    action: &str,
+    query: &str,
+    outcome: pc_control::WindowActionOutcome,
+) -> String {
+    match outcome {
+        pc_control::WindowActionOutcome::Done(window) => {
+            format!("{} {}.", window_action_label(action), window_line(&window))
+        }
+        pc_control::WindowActionOutcome::DoneMany(windows) => {
+            let list = windows
+                .iter()
+                .take(8)
+                .map(|window| truncate(&window.title, 80))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{} {} {}: {list}.",
+                window_action_label(action),
+                windows.len(),
+                windows_word(windows.len())
+            )
+        }
+        pc_control::WindowActionOutcome::Ambiguous(windows) => {
+            let list = windows
+                .iter()
+                .take(8)
+                .map(|window| window.title.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Уточни окно (несколько совпадений): {list}")
+        }
+        pc_control::WindowActionOutcome::NotFound => {
+            format!("Окно по запросу «{query}» не найдено.")
+        }
+    }
+}
+
+async fn window_control(
+    action: &str,
+    query: &str,
+    monitor: Option<u32>,
+    maximize: bool,
+) -> Result<String> {
     match action {
         "active" => {
             let window = pc_control::active_window().await?;
-            Ok(format!(
-                "Активное окно: {} ({})",
-                window.title,
-                if window.process.is_empty() {
-                    "?"
-                } else {
-                    &window.process
-                }
-            ))
+            Ok(format!("Активное окно: {}", window_line(&window)))
         }
         "list" => Ok(format_window_list(&pc_control::list_windows().await?)),
-        "focus" | "minimize" | "maximize" | "restore" | "close" => {
-            match pc_control::window_action(action, query).await? {
-                pc_control::WindowActionOutcome::Done(window) => Ok(format!(
-                    "{} {} ({}).",
-                    window_action_label(action),
-                    window.title,
-                    if window.process.is_empty() {
-                        "?"
-                    } else {
-                        &window.process
-                    }
-                )),
-                pc_control::WindowActionOutcome::Ambiguous(windows) => {
-                    let list = windows
-                        .iter()
-                        .take(8)
-                        .map(|window| window.title.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    Ok(format!("Уточни окно (несколько совпадений): {list}"))
-                }
-                pc_control::WindowActionOutcome::NotFound => {
-                    Ok(format!("Окно по запросу «{query}» не найдено."))
-                }
+        "list_monitors" => Ok(format_monitors(&pc_control::list_monitors().await?)),
+        "minimize_all" => {
+            let windows = pc_control::minimize_all_windows().await?;
+            if windows.is_empty() {
+                Ok("Нечего сворачивать: видимых окон не найдено.".to_string())
+            } else {
+                let list = windows
+                    .iter()
+                    .take(8)
+                    .map(|window| truncate(&window.title, 80))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "Свернул {} {}: {list}.",
+                    windows.len(),
+                    windows_word(windows.len())
+                ))
             }
+        }
+        "move_to_monitor" => {
+            let monitor = monitor.ok_or_else(|| anyhow::anyhow!("нужен monitor: 1..N"))?;
+            let outcome = pc_control::move_window_to_monitor(query, monitor, maximize).await?;
+            Ok(format_window_outcome(action, query, outcome))
+        }
+        "focus" | "minimize" | "maximize" | "restore" | "close" => {
+            let outcome = pc_control::window_action(action, query).await?;
+            Ok(format_window_outcome(action, query, outcome))
         }
         other => anyhow::bail!("неизвестное действие window_control: {other}"),
     }
@@ -1371,8 +1486,92 @@ fn format_system_info(info: &pc_control::SystemSnapshot, focus: &str) -> String 
 }
 
 async fn system_info_tool(focus: &str) -> Result<String> {
-    let info = pc_control::system_info().await?;
+    let info = pc_control::system_info(focus).await?;
     Ok(format_system_info(&info, focus))
+}
+
+fn matches_filter(filter: &str, text: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    filter.is_empty() || text.to_lowercase().contains(&filter)
+}
+
+async fn pc_map_tool(cfg: &Config, scope: &str, filter: &str) -> Result<String> {
+    let map = pc_control::pc_map();
+    match scope {
+        "overview" => Ok(pc_control::environment_passport().to_string()),
+        "windows" => {
+            let windows = pc_control::list_windows().await?;
+            let filtered: Vec<_> = windows
+                .into_iter()
+                .filter(|window| {
+                    matches_filter(filter, &window.title) || matches_filter(filter, &window.process)
+                })
+                .take(40)
+                .collect();
+            Ok(format_window_list(&filtered))
+        }
+        "monitors" => Ok(format_monitors(&pc_control::list_monitors().await?)),
+        "apps" => {
+            let configured = configured_apps(cfg)?;
+            let apps = tokio::task::spawn_blocking(move || pc_control::discover_apps(configured))
+                .await
+                .map_err(|err| anyhow::anyhow!("app discovery task: {err}"))?;
+            let mut names: Vec<String> = apps
+                .into_iter()
+                .filter(|app| matches_filter(filter, &app.name))
+                .map(|app| app.name)
+                .collect();
+            names.sort_by_key(|name| name.to_lowercase());
+            names.dedup();
+            names.truncate(80);
+            if names.is_empty() {
+                Ok("Приложения не найдены.".to_string())
+            } else {
+                Ok(format!(
+                    "Приложения ({}): {}",
+                    names.len(),
+                    names.join(", ")
+                ))
+            }
+        }
+        "folders" => {
+            let mut lines: Vec<String> = map
+                .folders
+                .iter()
+                .filter(|(name, path)| matches_filter(filter, name) || matches_filter(filter, path))
+                .map(|(name, path)| format!("{name} -> {path}"))
+                .collect();
+            lines.sort();
+            if lines.is_empty() {
+                Ok("Папки PC map не заданы.".to_string())
+            } else {
+                Ok(format!("Папки:\n{}", lines.join("\n")))
+            }
+        }
+        "macros" => {
+            let mut lines: Vec<String> = map
+                .macros
+                .iter()
+                .filter(|mac| {
+                    matches_filter(filter, &mac.name) || matches_filter(filter, &mac.command)
+                })
+                .map(|mac| {
+                    if mac.description.trim().is_empty() {
+                        format!("{}: {}", mac.name, mac.command)
+                    } else {
+                        format!("{} — {}: {}", mac.name, mac.description, mac.command)
+                    }
+                })
+                .collect();
+            lines.sort();
+            if lines.is_empty() {
+                Ok("Макросы PC map не заданы.".to_string())
+            } else {
+                Ok(format!("Макросы:\n{}", lines.join("\n")))
+            }
+        }
+        other => anyhow::bail!("неизвестный scope pc_map: {other}"),
+    }
 }
 
 /// Deterministic fallback for a local playlist. The LLM sometimes calls
@@ -1381,6 +1580,131 @@ async fn system_info_tool(focus: &str) -> Result<String> {
 /// aliases come from `aliases.json`; an empty config disables this routing.
 fn local_playlist_track(query: &str) -> Option<(String, String)> {
     local_playlist_track_with(&aliases::load().local_playlists, query)
+}
+
+fn playlist_hints_from_context(text: &str) -> Vec<String> {
+    static PLAYLIST_LINE: OnceLock<Regex> = OnceLock::new();
+    let regex = PLAYLIST_LINE.get_or_init(|| {
+        Regex::new(r"(?i)(?:плейлист[а-яё]*|playlists?)\s*[:—=\-]\s*(.+)").unwrap()
+    });
+    let mut out = Vec::new();
+    for captures in regex.captures_iter(text) {
+        let rest = captures[1].trim();
+        for item in rest.split([',', ';']) {
+            let name = item
+                .trim()
+                .trim_matches(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | '«' | '»' | '“' | '”')
+                })
+                .trim();
+            if (2..=80).contains(&name.chars().count()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn playlist_pairs() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |hint: &str, canonical: &str| {
+        let hint = hint.trim();
+        let canonical = canonical.trim();
+        if hint.is_empty() || canonical.is_empty() {
+            return;
+        }
+        let key = pc_control::phonetic_key(hint);
+        let key = if key.is_empty() {
+            hint.to_lowercase()
+        } else {
+            key
+        };
+        if seen.insert(key) {
+            out.push((hint.to_string(), canonical.to_string()));
+        }
+    };
+    for playlist in &pc_control::pc_map().playlists {
+        push(playlist, playlist);
+    }
+    for playlist in &aliases::load().local_playlists {
+        push(&playlist.playlist, &playlist.playlist);
+        for alias in &playlist.aliases {
+            push(alias, &playlist.playlist);
+        }
+    }
+    let context_path = crate::config::resolve_runtime_path("user_context.txt");
+    if let Ok(context) = std::fs::read_to_string(context_path) {
+        for playlist in playlist_hints_from_context(&context) {
+            push(&playlist, &playlist);
+        }
+    }
+    out
+}
+
+fn known_playlists() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, canonical) in playlist_pairs() {
+        let key = pc_control::phonetic_key(&canonical);
+        let fallback = canonical.to_lowercase();
+        if seen.insert(if key.is_empty() { fallback } else { key }) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+fn playlist_hints_suffix() -> String {
+    let hints = known_playlists();
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Известные плейлисты: {}.",
+            hints
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+#[cfg(test)]
+fn resolve_playlist_name_from(query: &str, known: &[String]) -> Option<String> {
+    let query = query.trim();
+    if let Some(exact) = known.iter().find(|name| {
+        pc_control::normalize_for_match(name) == pc_control::normalize_for_match(query)
+    }) {
+        return Some(exact.clone());
+    }
+    known
+        .iter()
+        .filter_map(|name| pc_control::fuzzy_name_score(query, name).map(|score| (score, name)))
+        .min_by_key(|(score, _)| *score)
+        .filter(|(score, _)| *score <= 130)
+        .map(|(_, name)| name.clone())
+}
+
+fn resolve_playlist_name(query: &str) -> String {
+    let query = query.trim();
+    let pairs = playlist_pairs();
+    if let Some(exact) = pairs.iter().find(|(hint, _)| {
+        pc_control::normalize_for_match(hint) == pc_control::normalize_for_match(query)
+    }) {
+        return exact.1.clone();
+    }
+    pairs
+        .iter()
+        .filter_map(|(hint, canonical)| {
+            pc_control::fuzzy_name_score(query, hint).map(|score| (score, canonical))
+        })
+        .min_by_key(|(score, _)| *score)
+        .filter(|(score, _)| *score <= 130)
+        .map(|(_, canonical)| canonical.clone())
+        .unwrap_or_else(|| query.to_string())
 }
 
 fn local_playlist_track_with(
@@ -1510,7 +1834,11 @@ async fn play_playlist(query: &str) -> Result<String> {
     if query.is_empty() {
         anyhow::bail!("empty playlist query");
     }
-    run_sp(&["playlist", query]).await
+    let resolved = resolve_playlist_name(query);
+    match run_sp(&["playlist", &resolved]).await {
+        Ok(result) => Ok(result),
+        Err(err) => anyhow::bail!("{err}{}", playlist_hints_suffix()),
+    }
 }
 
 async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
@@ -1519,7 +1847,11 @@ async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
     if playlist.is_empty() || track.is_empty() {
         anyhow::bail!("нужны название плейлиста и трека");
     }
-    run_sp(&["playlist-track", track, "--playlist", playlist]).await
+    let resolved = resolve_playlist_name(playlist);
+    match run_sp(&["playlist-track", track, "--playlist", &resolved]).await {
+        Ok(result) => Ok(result),
+        Err(err) => anyhow::bail!("{err}{}", playlist_hints_suffix()),
+    }
 }
 
 async fn play_set(args: &Value) -> Result<String> {
@@ -2522,7 +2854,10 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_to_text, local_playlist_track_with, validate_http_url};
+    use super::{
+        html_to_text, local_playlist_track_with, playlist_hints_from_context,
+        resolve_playlist_name_from, validate_http_url,
+    };
     use crate::aliases::LocalPlaylist;
 
     fn playlists() -> Vec<LocalPlaylist> {
@@ -2591,6 +2926,71 @@ mod tests {
             None
         );
         assert_eq!(local_playlist_track_with(&playlists, "Local Mix"), None);
+    }
+
+    #[test]
+    fn resolves_transliterated_playlist_names() {
+        let known = vec![
+            "badCurt".to_string(),
+            "Road Trip".to_string(),
+            "Local Mix".to_string(),
+        ];
+        assert_eq!(
+            resolve_playlist_name_from("Бэдкёрт", &known).as_deref(),
+            Some("badCurt")
+        );
+        assert_eq!(
+            resolve_playlist_name_from("Бэдкёрд", &known).as_deref(),
+            Some("badCurt")
+        );
+        assert_eq!(
+            resolve_playlist_name_from("роуд трип", &known).as_deref(),
+            Some("Road Trip")
+        );
+        assert_eq!(resolve_playlist_name_from("неизвестный", &known), None);
+    }
+
+    #[test]
+    fn parses_playlist_hints_from_user_context() {
+        let text = "Мои плейлисты: badCurt, Road Trip\nЛокальный плейлист — Local Mix";
+        let hints = playlist_hints_from_context(text);
+        assert!(hints.contains(&"badCurt".to_string()));
+        assert!(hints.contains(&"Road Trip".to_string()));
+        assert!(hints.contains(&"Local Mix".to_string()));
+    }
+
+    #[test]
+    fn schema_exposes_pc_map_and_window_actions() {
+        let schema = super::schema();
+        let tools = schema.as_array().unwrap();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+        let window = find("window_control");
+        let actions = window["function"]["parameters"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        for action in ["minimize_all", "list_monitors", "move_to_monitor"] {
+            assert!(
+                actions.iter().any(|value| value.as_str() == Some(action)),
+                "{action}"
+            );
+        }
+        let pc_map = find("pc_map");
+        let scopes = pc_map["function"]["parameters"]["properties"]["scope"]["enum"]
+            .as_array()
+            .unwrap();
+        for scope in [
+            "overview", "windows", "monitors", "apps", "folders", "macros",
+        ] {
+            assert!(
+                scopes.iter().any(|value| value.as_str() == Some(scope)),
+                "{scope}"
+            );
+        }
     }
 
     #[test]

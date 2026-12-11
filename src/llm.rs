@@ -418,17 +418,52 @@ fn round_mode(round: usize) -> ToolMode {
 const TOOL_NOTE_MARKER: &str = "[Tools]";
 const MAX_TOOL_NOTES: usize = 8;
 
-/// Keep the dialogue and fold finished tool scaffolding into one compact
-/// system note. Raw `tool` messages are never kept, so the history stays valid
-/// for OpenAI-compatible APIs (a `tool` message must follow its assistant
+fn split_tool_notes(content: &str) -> (&str, Option<&str>) {
+    if let Some(position) = content.find("\n\n[Tools]\n") {
+        return (&content[..position], Some(&content[position + 2..]));
+    }
+    if content.starts_with("[Tools]\n") {
+        return ("", Some(content));
+    }
+    (content, None)
+}
+
+fn system_tool_note(message: &Value) -> Option<String> {
+    let content = message["content"].as_str()?;
+    split_tool_notes(content).1.map(str::to_string)
+}
+
+/// Carry the rolling tool summary from the previous turn's system message to
+/// the freshly rebuilt system prompt. Assistant history stays free of tool
+/// scaffolding and confirmations.
+pub fn carry_tool_context(previous: Option<&Value>, mut system: Value) -> Value {
+    let Some(note) = previous.and_then(system_tool_note) else {
+        return system;
+    };
+    let base = system["content"].as_str().unwrap_or("").trim_end();
+    system["content"] = json!(format!("{base}\n\n{note}"));
+    system
+}
+
+/// Keep the dialogue and fold finished tool scaffolding into the initial
+/// system message. Raw `tool` messages are never kept, so the history stays
+/// valid for OpenAI-compatible APIs (a `tool` message must follow its assistant
 /// `tool_calls` message in the same turn).
 fn compact_history(history: &mut Vec<Value>, tool_notes: &[String]) {
+    let mut existing = existing_tool_notes(history);
     let mut system: Vec<Value> = Vec::new();
     let mut convo: Vec<Value> = Vec::new();
 
     for msg in history.iter() {
         match msg["role"].as_str().unwrap_or("") {
-            "system" => system.push(msg.clone()),
+            "system" => {
+                let content = msg["content"].as_str().unwrap_or("");
+                // Pure legacy tool-note systems are folded into index 0.
+                if split_tool_notes(content).0.trim().is_empty() {
+                    continue;
+                }
+                system.push(msg.clone());
+            }
             "user" => convo.push(msg.clone()),
             "assistant" => {
                 let has_calls = msg.get("tool_calls").is_some();
@@ -443,26 +478,27 @@ fn compact_history(history: &mut Vec<Value>, tool_notes: &[String]) {
         }
     }
 
-    if !tool_notes.is_empty() {
-        let mut entries = existing_tool_notes(&system);
-        entries.extend(tool_notes.iter().cloned());
-        if entries.len() > MAX_TOOL_NOTES {
-            entries.drain(..entries.len() - MAX_TOOL_NOTES);
-        }
+    existing.extend(tool_notes.iter().cloned());
+    if existing.len() > MAX_TOOL_NOTES {
+        existing.drain(..existing.len() - MAX_TOOL_NOTES);
+    }
+    if !existing.is_empty() {
         let note = format!(
             "{TOOL_NOTE_MARKER}\n{}",
-            entries
+            existing
                 .iter()
                 .map(|entry| format!("- {entry}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        if let Some(existing) = system.iter_mut().find(|msg| {
-            msg["content"]
-                .as_str()
-                .is_some_and(|content| content.starts_with(TOOL_NOTE_MARKER))
-        }) {
-            existing["content"] = json!(note);
+        if let Some(first) = system.first_mut() {
+            let content = first["content"].as_str().unwrap_or("").to_string();
+            let base = split_tool_notes(&content).0.trim_end();
+            first["content"] = json!(if base.is_empty() {
+                note
+            } else {
+                format!("{base}\n\n{note}")
+            });
         } else {
             system.push(json!({"role": "system", "content": note}));
         }
@@ -484,17 +520,14 @@ fn compact_history(history: &mut Vec<Value>, tool_notes: &[String]) {
 fn existing_tool_notes(system: &[Value]) -> Vec<String> {
     system
         .iter()
-        .filter_map(|msg| msg["content"].as_str())
-        .find(|content| content.starts_with(TOOL_NOTE_MARKER))
-        .map(|content| {
-            content
-                .lines()
+        .filter_map(system_tool_note)
+        .flat_map(|note| {
+            note.lines()
                 .skip(1)
-                .filter_map(|line| line.strip_prefix("- "))
-                .map(str::to_string)
-                .collect()
+                .filter_map(|line| line.strip_prefix("- ").map(str::to_string))
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 fn request_body(
@@ -916,14 +949,27 @@ mod tests {
 
         assert!(history.iter().all(|msg| msg["role"] != "tool"));
         assert!(history.iter().all(|msg| msg.get("tool_calls").is_none()));
-        let note = history
-            .iter()
-            .filter_map(|msg| msg["content"].as_str())
-            .find(|content| content.starts_with("[Tools]"))
-            .expect("tool summary note");
+        assert_eq!(
+            history.iter().filter(|msg| msg["role"] == "system").count(),
+            1
+        );
+        let note = history[0]["content"]
+            .as_str()
+            .expect("initial system message");
+        assert!(note.starts_with("sys"));
+        assert!(note.contains("[Tools]"));
         assert!(note.contains("get_time -> 12:00"));
         assert!(note.contains("get_weather -> Москва, +5"));
-        assert_eq!(history[0]["content"], "sys");
+        assert!(
+            history
+                .iter()
+                .filter(|msg| msg["role"] == "assistant")
+                .all(|msg| {
+                    msg["content"].as_str().is_none_or(|text| {
+                        !text.contains("[Tools]") && !text.contains("get_time ->")
+                    })
+                })
+        );
         assert_eq!(history.last().unwrap()["content"], "А завтра?");
     }
 
@@ -938,13 +984,29 @@ mod tests {
 
         compact_history(&mut history, &["new_tool -> new result".to_string()]);
 
-        let note = history
-            .iter()
-            .filter_map(|msg| msg["content"].as_str())
-            .find(|content| content.starts_with("[Tools]"))
-            .expect("tool summary note");
+        assert_eq!(
+            history.iter().filter(|msg| msg["role"] == "system").count(),
+            1
+        );
+        let note = history[0]["content"].as_str().unwrap();
         assert!(note.contains("old_tool -> old result"));
         assert!(note.contains("new_tool -> new result"));
+    }
+
+    #[test]
+    fn tool_context_survives_system_prompt_rebuild() {
+        let previous = json!({
+            "role": "system",
+            "content": "base\n\n[Tools]\n- play_music -> badCurt — Rolls-Royce"
+        });
+        let rebuilt = super::carry_tool_context(
+            Some(&previous),
+            json!({"role": "system", "content": "fresh base"}),
+        );
+        let content = rebuilt["content"].as_str().unwrap();
+        assert!(content.starts_with("fresh base"));
+        assert!(content.contains("[Tools]"));
+        assert!(content.contains("play_music -> badCurt"));
     }
 
     #[test]

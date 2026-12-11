@@ -315,13 +315,23 @@ def normalize_for_ru_silero(text: str, stress: bool = True) -> str:
 
     def _time_words(m: re.Match) -> str:
         hour, minute = int(m.group(1)), int(m.group(2))
+        hour_word = _plural(hour, "час", "часа", "часов")
         if minute == 0:
-            return f"{ru_int_words(hour)} ноль ноль"
-        if minute < 10:
-            return f"{ru_int_words(hour)} ноль {ru_int_words(minute)}"
-        return f"{ru_int_words(hour)} {ru_int_words(minute)}"
+            return f"{ru_int_words(hour)} {hour_word} ровно"
+        minute_words = _fem(ru_int_words(minute))
+        minute_word = _plural(minute, "минута", "минуты", "минут")
+        return (
+            f"{ru_int_words(hour)} {hour_word} "
+            f"{minute_words} {minute_word}"
+        )
 
-    text = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", _time_words, text)
+    # Only a full two-digit 24-hour clock is a time. `1:23` / `3:42` remain
+    # track positions or ratios and are handled by the generic number pass.
+    text = re.sub(
+        r"(?<![\d:])([01]\d|2[0-3]):([0-5]\d)(?![\d:])",
+        _time_words,
+        text,
+    )
 
     def _ip_words(m: re.Match) -> str:
         return " точка ".join(ru_int_words(int(part)) for part in m.group(0).split("."))
@@ -369,4 +379,27 @@ def normalize_for_ru_silero(text: str, stress: bool = True) -> str:
             text = re.sub(re.escape(src), dst, text, flags=re.I)
 
     return text
+
+
+def _run_clock_tests() -> None:
+    cases = {
+        "Сейчас 17:18.": "Сейчас семнадцать часов восемнадцать минут.",
+        "14:00": "четырнадцать часов ровно",
+        "01:01": "один час одна минута",
+        "02:04": "два часа четыре минуты",
+        "00:30": "ноль часов тридцать минут",
+        "09:05": "девять часов пять минут",
+    }
+    for source, expected in cases.items():
+        actual = normalize_for_ru_silero(source, stress=False)
+        assert actual == expected, f"{source!r}: {actual!r} != {expected!r}"
+
+    for position in ("1:23", "3:42"):
+        actual = normalize_for_ru_silero(position, stress=False)
+        assert "час" not in actual, f"{position!r} was mistaken for a clock: {actual!r}"
+
+
+if __name__ == "__main__":
+    _run_clock_tests()
+    print("tts_text: OK")
 
