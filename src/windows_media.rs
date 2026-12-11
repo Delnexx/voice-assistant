@@ -1,0 +1,424 @@
+//! Windows audio ducking (WASAPI) and media control (SMTC).
+
+use std::future::Future;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Media::Audio::{
+    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::core::Interface;
+
+use crate::config::clamp_duck_level;
+
+/// COM apartment initialized on a helper thread. `RPC_E_CHANGED_MODE` means the
+/// thread was already initialized in another mode; in that case we must not
+/// call `CoUninitialize` ourselves.
+struct ComApartment {
+    owner: bool,
+}
+
+impl ComApartment {
+    fn init_mta() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            return Ok(Self { owner: true });
+        }
+        if hr == RPC_E_CHANGED_MODE {
+            return Ok(Self { owner: false });
+        }
+        bail!(
+            "CoInitializeEx(COINIT_MULTITHREADED) failed: 0x{:08x}",
+            hr.0 as u32
+        )
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.owner {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+pub(crate) fn should_duck_session(pid: u32, active: bool, self_pid: u32) -> bool {
+    active && pid != 0 && pid != self_pid
+}
+
+pub(crate) fn duck_volume(original: f32, level: f32) -> f32 {
+    (original * clamp_duck_level(level)).clamp(0.0, 1.0)
+}
+
+/// Lowers every active audio session except JARVIS's own and system sounds,
+/// then restores the exact original per-session volume when dropped.
+pub struct AudioDuckGuard {
+    stop: Option<Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AudioDuckGuard {
+    pub fn acquire(level: f32) -> Option<Self> {
+        let level = clamp_duck_level(level);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+        let worker = thread::Builder::new()
+            .name("jarvis-audio-duck".to_string())
+            .spawn(move || duck_worker(level, ready_tx, stop_rx))
+            .ok()?;
+
+        match ready_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(true) => Some(Self {
+                stop: Some(stop_tx),
+                worker: Some(worker),
+            }),
+            _ => {
+                drop(stop_tx);
+                let _ = worker.join();
+                None
+            }
+        }
+    }
+}
+
+impl Drop for AudioDuckGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct DuckedSession {
+    volume: ISimpleAudioVolume,
+    original: f32,
+}
+
+fn duck_worker(level: f32, ready: SyncSender<bool>, stop: Receiver<()>) {
+    let _apartment = match ComApartment::init_mta() {
+        Ok(apartment) => apartment,
+        Err(err) => {
+            eprintln!("audio duck: {err}");
+            let _ = ready.send(false);
+            return;
+        }
+    };
+
+    let sessions = match collect_ducked_sessions(level) {
+        Ok(sessions) => sessions,
+        Err(err) => {
+            eprintln!("audio duck: {err}");
+            let _ = ready.send(false);
+            return;
+        }
+    };
+    if sessions.is_empty() {
+        let _ = ready.send(false);
+        return;
+    }
+    if ready.send(true).is_err() {
+        // The main thread gave up waiting; undo the duck immediately.
+        restore_sessions(&sessions);
+        return;
+    }
+
+    let _ = stop.recv();
+    restore_sessions(&sessions);
+}
+
+fn collect_ducked_sessions(level: f32) -> Result<Vec<DuckedSession>> {
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|err| anyhow!("MMDeviceEnumerator: {err}"))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+        .map_err(|err| anyhow!("default render device: {err}"))?;
+    let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|err| anyhow!("session manager: {err}"))?;
+    let sessions = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|err| anyhow!("session enumerator: {err}"))?;
+    let count = unsafe { sessions.GetCount() }.map_err(|err| anyhow!("session count: {err}"))?;
+
+    let self_pid = std::process::id();
+    let mut selected: Vec<DuckedSession> = Vec::new();
+    for index in 0..count {
+        let control = unsafe { sessions.GetSession(index) }
+            .map_err(|err| anyhow!("session {index}: {err}"))?;
+        let control2: IAudioSessionControl2 = control
+            .cast()
+            .map_err(|err| anyhow!("session control: {err}"))?;
+        let pid = unsafe { control2.GetProcessId() }.unwrap_or(0);
+        let active = unsafe { control2.GetState() }
+            .map(|state| state == AudioSessionStateActive)
+            .unwrap_or(false);
+        if !should_duck_session(pid, active, self_pid) {
+            continue;
+        }
+        let volume: ISimpleAudioVolume = control.cast()?;
+        let original =
+            unsafe { volume.GetMasterVolume() }.map_err(|err| anyhow!("session volume: {err}"))?;
+        selected.push(DuckedSession { volume, original });
+    }
+
+    for session in &selected {
+        let target = duck_volume(session.original, level);
+        if let Err(err) = unsafe { session.volume.SetMasterVolume(target, std::ptr::null()) } {
+            restore_sessions(&selected);
+            return Err(anyhow!("duck volume: {err}"));
+        }
+    }
+    Ok(selected)
+}
+
+fn restore_sessions(sessions: &[DuckedSession]) {
+    for session in sessions {
+        let _ = unsafe {
+            session
+                .volume
+                .SetMasterVolume(session.original, std::ptr::null())
+        };
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NowPlaying {
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub status: String,
+}
+
+impl NowPlaying {
+    pub fn is_spotify(&self) -> bool {
+        is_spotify_app(&self.app_id)
+    }
+}
+
+fn is_spotify_app(app_id: &str) -> bool {
+    app_id.to_ascii_lowercase().contains("spotify")
+}
+
+pub(crate) fn select_session(
+    app_ids: &[String],
+    playing: &[bool],
+    current: Option<usize>,
+    prefer_spotify: bool,
+) -> Option<usize> {
+    if app_ids.is_empty() {
+        return None;
+    }
+    if prefer_spotify {
+        if let Some(index) = app_ids.iter().enumerate().position(|(index, app)| {
+            playing.get(index).copied().unwrap_or(false) && is_spotify_app(app)
+        }) {
+            return Some(index);
+        }
+        if let Some(index) = app_ids.iter().position(|app| is_spotify_app(app)) {
+            return Some(index);
+        }
+    }
+    if let Some(index) = current.filter(|index| *index < app_ids.len()) {
+        return Some(index);
+    }
+    if let Some(index) = playing.iter().position(|playing| *playing) {
+        return Some(index);
+    }
+    Some(0)
+}
+
+async fn run_smtc<T, F, Fut>(operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T>>,
+{
+    tokio::task::spawn_blocking(move || {
+        let apartment = ComApartment::init_mta()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| anyhow!("SMTC runtime: {err}"))?;
+        let result = runtime.block_on(operation());
+        drop(apartment);
+        result
+    })
+    .await
+    .map_err(|err| anyhow!("SMTC worker: {err}"))?
+}
+
+pub async fn now_playing(prefer_spotify: bool) -> Result<Option<NowPlaying>> {
+    run_smtc(move || async move {
+        let Some(session) = selected_session(prefer_spotify).await? else {
+            return Ok(None);
+        };
+        let app_id = session
+            .SourceAppUserModelId()
+            .map(|value| value.to_string_lossy())
+            .unwrap_or_default();
+        let status = session
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|info| info.PlaybackStatus().ok())
+            .map(status_label)
+            .unwrap_or("unknown")
+            .to_string();
+        let (title, artist, album) = match session.TryGetMediaPropertiesAsync() {
+            Ok(operation) => match operation.await {
+                Ok(properties) => (
+                    properties
+                        .Title()
+                        .map(|value| value.to_string_lossy())
+                        .unwrap_or_default(),
+                    properties
+                        .Artist()
+                        .map(|value| value.to_string_lossy())
+                        .unwrap_or_default(),
+                    properties
+                        .AlbumTitle()
+                        .map(|value| value.to_string_lossy())
+                        .unwrap_or_default(),
+                ),
+                Err(_) => (String::new(), String::new(), String::new()),
+            },
+            Err(_) => (String::new(), String::new(), String::new()),
+        };
+        Ok(Some(NowPlaying {
+            app_id,
+            title,
+            artist,
+            album,
+            status,
+        }))
+    })
+    .await
+}
+
+pub async fn control(action: &str, prefer_spotify: bool) -> Result<bool> {
+    let action = action.to_string();
+    run_smtc(move || async move {
+        let Some(session) = selected_session(prefer_spotify).await? else {
+            return Ok(false);
+        };
+        let accepted = match action.as_str() {
+            "play" => session.TryPlayAsync()?.await?,
+            "pause" => session.TryPauseAsync()?.await?,
+            "toggle" => session.TryTogglePlayPauseAsync()?.await?,
+            "next" => session.TrySkipNextAsync()?.await?,
+            "previous" => session.TrySkipPreviousAsync()?.await?,
+            other => bail!("unknown SMTC action: {other}"),
+        };
+        Ok(accepted)
+    })
+    .await
+}
+
+async fn selected_session(
+    prefer_spotify: bool,
+) -> Result<Option<GlobalSystemMediaTransportControlsSession>> {
+    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .map_err(|err| anyhow!("SMTC manager: {err}"))?
+        .await
+        .map_err(|err| anyhow!("SMTC manager: {err}"))?;
+    let sessions = manager
+        .GetSessions()
+        .map_err(|err| anyhow!("SMTC sessions: {err}"))?;
+    let count = sessions
+        .Size()
+        .map_err(|err| anyhow!("SMTC session count: {err}"))?;
+
+    let mut entries = Vec::new();
+    let mut app_ids = Vec::new();
+    let mut playing = Vec::new();
+    for index in 0..count {
+        let session = sessions
+            .GetAt(index)
+            .map_err(|err| anyhow!("SMTC session {index}: {err}"))?;
+        let app_id = session
+            .SourceAppUserModelId()
+            .map(|value| value.to_string_lossy())
+            .unwrap_or_default();
+        let is_playing = session
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|info| info.PlaybackStatus().ok())
+            .is_some_and(|status| {
+                status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+            });
+        app_ids.push(app_id);
+        playing.push(is_playing);
+        entries.push(session);
+    }
+
+    let current = manager.GetCurrentSession().ok().and_then(|session| {
+        let app_id = session.SourceAppUserModelId().ok()?.to_string_lossy();
+        app_ids.iter().position(|candidate| candidate == &app_id)
+    });
+    Ok(select_session(&app_ids, &playing, current, prefer_spotify)
+        .and_then(|index| entries.into_iter().nth(index)))
+}
+
+fn status_label(status: GlobalSystemMediaTransportControlsSessionPlaybackStatus) -> &'static str {
+    match status.0 {
+        0 => "closed",
+        2 => "changing",
+        3 => "stopped",
+        4 => "playing",
+        5 => "paused",
+        _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{duck_volume, is_spotify_app, select_session, should_duck_session};
+
+    #[test]
+    fn filters_system_sounds_and_self() {
+        let self_pid = 4242;
+        assert!(should_duck_session(100, true, self_pid));
+        assert!(!should_duck_session(0, true, self_pid));
+        assert!(!should_duck_session(self_pid, true, self_pid));
+        assert!(!should_duck_session(100, false, self_pid));
+    }
+
+    #[test]
+    fn scales_session_volume() {
+        assert!((duck_volume(0.8, 0.25) - 0.2).abs() < 1e-6);
+        assert_eq!(duck_volume(1.0, 1.5), 1.0);
+        assert_eq!(duck_volume(1.0, -0.5), 0.0);
+    }
+
+    #[test]
+    fn prefers_spotify_only_when_requested() {
+        let apps = vec![
+            "MSEdge".to_string(),
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string(),
+        ];
+        assert!(is_spotify_app(&apps[1]));
+        assert_eq!(
+            select_session(&apps, &[true, false], Some(0), true),
+            Some(1)
+        );
+        assert_eq!(
+            select_session(&apps, &[true, false], Some(0), false),
+            Some(0)
+        );
+        assert_eq!(select_session(&apps, &[false, true], None, false), Some(1));
+        assert_eq!(select_session(&[], &[], None, true), None);
+    }
+}

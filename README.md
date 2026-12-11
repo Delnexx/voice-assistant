@@ -314,6 +314,8 @@ jarvis-rs --tool-search "запрос"  # проверить веб-поиск
 | Музыка | `sp.cmd`: play, очередь, плейлисты (свои/публичные), треки из плейлиста (включая локальные), альбомы с порогом уверенности, пауза/next/volume/shuffle/repeat/seek, устройства. Подборки: `play_set` → `sp build-set` (кандидаты проверяются, artist-сеты по альбомам). AI DJ: реальные промпты через `spotify_ai_dj_prompt` (ADB + Android-эмулятор/телефон), fallback — `spotify_dj` |
 | Агент | `read_file`, `write_file`, `list_dir`, `run_command` (30 с, блок-лист опасных), `open_url`; корень — `JARVIS_TOOL_ROOT` |
 | Звук | `audio_output`: список устройств, `system` или отдельное приложение → наушники/колонки через SoundVolumeView |
+| Ducking | WASAPI: активные сессии приложения (кроме JARVIS и system sounds) приглушаются на время голосового хода и восстанавливаются до точных исходных значений |
+| Медиа | Windows SMTC: `media_control` (`now_playing`, play/pause/toggle/next/previous); Spotify-команды сначала идут через SMTC, при отсутствии Spotify-сессии — через `sp.cmd` |
 | MCP | официальный `rmcp 3.x`, stdio-серверы из локального `mcp.json` (пример — `mcp.example.json`); инструменты `mcp__server__tool` |
 
 AI DJ — клиентская фича Spotify: публичного API для текстовых промптов нет.
@@ -456,6 +458,8 @@ ADB_SERIAL=
 SOUNDVOLUMEVIEW_BIN=tools/soundvolumeview/SoundVolumeView.exe
 AUDIO_DEVICE_HEADPHONES=
 AUDIO_DEVICE_SPEAKERS=
+AUDIO_DUCK_ENABLED=1
+AUDIO_DUCK_LEVEL=0.25
 BRIGHTDATA_API_KEY=
 BRIGHTDATA_ZONE=serp_api1
 ```
@@ -472,6 +476,14 @@ BRIGHTDATA_ZONE=serp_api1
 `--config` печатает только загруженные значения, а секреты — как `<set>` или
 `<unset>`: `LLM_API_KEY`, `BRIGHTDATA_API_KEY` и `ADB_SERIAL` никогда не
 выводятся в открытом виде.
+
+`AUDIO_DUCK_ENABLED=1` приглушает активные аудиосессии (Spotify, браузер, игры)
+на время голосового хода; `AUDIO_DUCK_LEVEL=0.25` задаёт множитель громкости
+(0.0–1.0). JARVIS и системные звуки не затрагиваются, исходные громкости
+восстанавливаются после ответа или прерывания. Команды Spotify pause/resume/
+next/prev/current и общий инструмент `media_control` используют Windows SMTC,
+поэтому срабатывают мгновенно; если Spotify-сессии нет, Spotify-команды
+откатываются на `sp.cmd`.
 
 `.env`, `system_prompt.txt`, `apps.json`, `mcp.json`, `aliases.json` и
 `user_context.txt` ищутся сначала в текущем каталоге, затем рядом с

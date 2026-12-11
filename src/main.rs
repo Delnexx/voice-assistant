@@ -9,6 +9,7 @@ mod stt;
 mod tools;
 mod tts;
 mod wake;
+mod windows_media;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -764,6 +765,18 @@ async fn run_voice_turn(
     println!("Ты: {text}");
     let turn_start = history.len();
     history.push(json!({"role": "user", "content": text}));
+
+    // Duck background playback while JARVIS runs this turn. The guard owns no
+    // COM pointers; a dedicated MTA thread restores exact volumes on drop.
+    let _duck = if cfg.audio_duck_enabled {
+        let level = cfg.audio_duck_level;
+        tokio::task::spawn_blocking(move || windows_media::AudioDuckGuard::acquire(level))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     let _ = tts.take_first_audio();
     let utterance_generation = tts.generation();
