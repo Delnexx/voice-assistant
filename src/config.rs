@@ -34,6 +34,7 @@ pub struct Config {
     pub wake_enabled: bool,
     pub continuous_chat: bool,
     pub barge_in: bool,
+    pub barge_in_min_rms: f32,
     pub wake_words: Vec<String>,
     pub wake_beep: bool,
     pub debug: bool,
@@ -160,6 +161,9 @@ impl Config {
             wake_enabled: env_bool("WAKE_ENABLED", true),
             continuous_chat: env_bool("CONTINUOUS_CHAT", true),
             barge_in: env_bool("BARGE_IN", true),
+            barge_in_min_rms: barge_in_min_rms_from(
+                std::env::var("BARGE_IN_MIN_RMS").ok().as_deref(),
+            ),
             wake_words,
             wake_beep: env_bool("WAKE_BEEP", false),
             debug,
@@ -293,6 +297,7 @@ impl Config {
             format!("SUPERTONIC_VOICE={}", self.supertonic_voice),
             format!("SUPERTONIC_PYTHON={}", self.supertonic_python.display()),
             format!("BARGE_IN={}", self.barge_in),
+            format!("BARGE_IN_MIN_RMS={}", self.barge_in_min_rms),
             format!("CONTINUOUS_CHAT={}", self.continuous_chat),
             format!("WAKE_WORDS={}", self.wake_words.join(",")),
             format!("WAKE_MIN_RMS={}", self.wake_min_rms),
@@ -500,6 +505,13 @@ fn wake_silence_ms_from(raw: Option<&str>) -> u64 {
     raw.and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(450)
         .clamp(200, 2_000)
+}
+
+fn barge_in_min_rms_from(raw: Option<&str>) -> f32 {
+    raw.and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.001, 0.1))
+        .unwrap_or(0.015)
 }
 
 fn env_i32(key: &str, default: i32) -> i32 {
@@ -715,6 +727,16 @@ mod tests {
         assert_eq!(wake_silence_ms_from(Some("bad")), 450);
         assert_eq!(wake_silence_ms_from(Some("100")), 200);
         assert_eq!(wake_silence_ms_from(Some("5000")), 2_000);
+    }
+
+    #[test]
+    fn barge_min_rms_defaults_and_clamps() {
+        assert_eq!(barge_in_min_rms_from(None), 0.015);
+        assert_eq!(barge_in_min_rms_from(Some("0.02")), 0.02);
+        assert_eq!(barge_in_min_rms_from(Some("bad")), 0.015);
+        assert_eq!(barge_in_min_rms_from(Some("0.0001")), 0.001);
+        assert_eq!(barge_in_min_rms_from(Some("5")), 0.1);
+        assert_eq!(barge_in_min_rms_from(Some("NaN")), 0.015);
     }
 
     #[test]

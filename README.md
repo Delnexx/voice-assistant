@@ -87,9 +87,11 @@ Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
 - **Continuous chat** — after a spoken voice answer, a follow-up window opens
   without the wake word for `WAKE_TIMEOUT_SECS`; silence returns to wake-word
   listening.
-- **Barge-in** — while JARVIS is speaking, the wake listener stays active.
-  The wake phrase or a stop phrase interrupts playback; a different command is
-  queued as the next user turn.
+- **Barge-in** — barge listening starts only when the first spoken sentence
+  begins. The wake phrase or an explicit leading stop phrase interrupts
+  playback; a different command is queued as the next user turn. A short
+  post-reply echo guard ignores trailing speaker reverb, and
+  `BARGE_IN_MIN_RMS` raises the RMS gate while JARVIS is speaking.
 - **Keyboard controls** — `Enter` arms the command listening window without the
   wake word, `M` toggles mute, `Space`/`Esc` interrupts speech, and `Q` quits.
   The wake word and barge-in phrases remain available while unmuted.
@@ -475,6 +477,7 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `WAKE_ENABLED` | `1` | Always-on wake listener. |
 | `CONTINUOUS_CHAT` | `1` | Follow-up window without the wake word. |
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
+| `BARGE_IN_MIN_RMS` | `0.015` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
 | `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
 | `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
 | `WAKE_SILENCE_MS` | `450` | Silence that closes a segment, clamped to 200–2000 ms. |
@@ -615,7 +618,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 85 tests). Four
+`cargo test --release` runs the unit suite (currently 90 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

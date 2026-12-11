@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -72,6 +72,25 @@ pub struct TurnCallbacks<'a> {
 fn noop_sentence(_: &str) {}
 fn noop_tool_started(_: &str) {}
 fn noop_tool_finished(_: &str, _: &str) {}
+
+/// Wrap a potentially long await so it is dropped as soon as the turn is
+/// interrupted. Atomic polling is enough for keyboard/barge cancellation and
+/// avoids adding a second notification channel to every caller.
+async fn cancellable<T>(
+    interrupted: &AtomicBool,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        value = future => Some(value),
+        _ = wait_for_interrupt(interrupted) => None,
+    }
+}
+
+async fn wait_for_interrupt(interrupted: &AtomicBool) {
+    while !interrupted.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 impl TurnCallbacks<'static> {
     pub fn noop() -> Self {
@@ -258,6 +277,9 @@ pub async fn run_turn_with_metrics(
     // Let the model pick and chain tools. Only the final safety round forbids
     // calls so the turn always ends with a spoken answer.
     for round in 0..MAX_TOOL_ROUNDS {
+        if interrupted.load(Ordering::Relaxed) {
+            return (Err(anyhow::anyhow!("interrupted")), metrics);
+        }
         let mode = round_mode(round);
         let final_round = mode == ToolMode::None;
         if final_round {
@@ -317,10 +339,21 @@ pub async fn run_turn_with_metrics(
         }));
 
         for call in &calls {
+            if interrupted.load(Ordering::Relaxed) {
+                return (Err(anyhow::anyhow!("interrupted")), metrics);
+            }
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
             let result = if seen.insert(key) {
                 (callbacks.on_tool_started)(&call.name);
-                let outcome = tools::execute_timed(client, cfg, &call.name, &call.args).await;
+                let outcome = match cancellable(
+                    interrupted,
+                    tools::execute_timed(client, cfg, &call.name, &call.args),
+                )
+                .await
+                {
+                    Some(outcome) => outcome,
+                    None => return (Err(anyhow::anyhow!("interrupted")), metrics),
+                };
                 let preview = outcome.output.lines().next().unwrap_or("");
                 let summary = match (outcome.capture_ms, outcome.vision_http_ms) {
                     (Some(cap), Some(http)) => format!(
@@ -608,7 +641,10 @@ async fn stream_once(
         request = request.header("x-opencode-session", "jarvis-voice");
     }
     let request_started = Instant::now();
-    let response = request.json(&body).send().await?;
+    let response = match cancellable(interrupted, request.json(&body).send()).await {
+        Some(response) => response?,
+        None => bail!("interrupted"),
+    };
 
     if !response.status().is_success() {
         let status = response.status();
@@ -628,7 +664,10 @@ async fn stream_once(
         say(sentence);
     };
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = match cancellable(interrupted, stream.next()).await {
+        Some(chunk) => chunk,
+        None => bail!("interrupted"),
+    } {
         if interrupted.load(Ordering::Relaxed) {
             bail!("interrupted");
         }
@@ -693,6 +732,10 @@ async fn stream_once(
                 }
             }
         }
+    }
+
+    if interrupted.load(Ordering::Relaxed) {
+        bail!("interrupted");
     }
 
     let mut calls: Vec<Call> = calls
@@ -936,5 +979,29 @@ mod tests {
         assert_eq!(calls[0].name, "play_playlist");
         assert!(calls[0].args.contains("Local Mix"));
         assert_eq!(strip_dsml(&text), "");
+    }
+
+    #[tokio::test]
+    async fn interrupt_cancels_pending_http_or_tool_await() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Same wrapper used around `.send()`, SSE chunk waits and tool calls:
+        // a pending future must be dropped as soon as the turn is interrupted.
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let flag = interrupted.clone();
+        let setter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::cancellable(&interrupted, std::future::pending::<()>()),
+        )
+        .await;
+        setter.await.unwrap();
+        assert!(matches!(result, Ok(None)));
     }
 }
