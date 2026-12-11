@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -264,7 +263,7 @@ async fn start_server(name: &str, cfg: &ServerConfig) -> Result<Server> {
 }
 
 async fn load() -> McpRegistry {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("mcp.json");
+    let path = crate::config::resolve_runtime_path("mcp.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return McpRegistry::empty();
     };
