@@ -65,24 +65,31 @@ check `$LASTEXITCODE` explicitly between steps.
 
 ## Workflow
 
-1. Start from up-to-date `main`:
-   `git fetch origin`
+1. Sync local `main` with GitHub and branch off it:
+   `git fetch origin main`
    `git switch main`
-   `git pull --ff-only`
+   `git pull --ff-only origin main`
    `git switch -c agent/<short-topic>`
+   (If the working tree has uncommitted local changes, stop and ask the user before switching.)
 2. Inspect the relevant code and existing patterns before editing.
 3. Make the change.
 4. Run `scripts/agent-check.ps1` (if missing, run `cargo fmt --all -- --check`,
    `cargo clippy --all-targets`, `cargo test --release`, `cargo build --release`).
 5. Commit with a clear Conventional Commit message, e.g.:
    `fix(wake): extend command window while speech is active`
-6. If remote push and `gh` are available:
+6. If remote push & `gh` are available:
    `git push -u origin HEAD`
    `gh pr create --base main --title "..." --body-file <path>`
    (If `gh` is not on `PATH`, check `tools/gh/bin/gh.exe`. Never paste tokens.
-   If working offline or without push access, stop after commit and output the
+   If working offline / without push access, stop after commit and output the
    PR description.)
-7. Report: PR URL (or branch/commit), checks run, manual tests, risks, rollback.
+7. Report in chat:
+   - PR URL (and branch/commit),
+   - checks run and manual tests,
+   - risks and rollback,
+   - **Changed files as raw GitHub URLs** from `git diff --name-status origin/main...HEAD` in two short plain lists (one for the PR branch before merge, one for `main` after merge; mark deleted files as `(deleted)`):
+     - Branch raw links: `https://raw.githubusercontent.com/Delnexx/voice-assistant/<branch>/<path>`
+     - Main raw links: `https://raw.githubusercontent.com/Delnexx/voice-assistant/main/<path>`
 
 ## Build and unit tests
 
@@ -134,7 +141,8 @@ If a runtime test cannot run, say so in the PR and describe the manual steps.
 When adding a new integration:
 
 1. add the variable to `.env.example` with a placeholder;
-2. read it in code with a clear error if missing;
+2. read it in code with a clear error if required and missing (or cleanly
+   disable only that optional feature if the key is optional);
 3. document it in `README.md`;
 4. ask the user to put the real value in `.env`.
 

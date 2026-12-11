@@ -164,6 +164,11 @@ SUPERTONIC_SPEED=1.0
 SUPERTONIC_STEPS=8       # 5 быстрее, 10–12 качественнее
 ```
 
+Ошибки handshake/синтеза Supertonic и Silero включают последние строки stderr
+Python-воркера, поэтому причина падения видна прямо в консоли. Фоновые
+helper-процессы (`sp.cmd`, Piper, воркеры, `cmd /C start`) на Windows
+запускаются без окна консоли.
+
 Установка Supertonic (один раз):
 
 ```powershell
@@ -217,6 +222,18 @@ GGUF, 258 МБ): WebRTC VAD режет поток по паузе, и готов
 Qwen3-ASR остаётся только fallback'ом (`STT_FALLBACK_QWEN=1`).
 `QWEN_ASR_LANGUAGE=Russian` — язык fallback'а по умолчанию; пустое значение
 включает автоопределение.
+
+Qwen3-ASR и `sherpa-onnx` можно не собирать вообще — feature `qwen-fallback`
+включена по умолчанию, поэтому обычная сборка ничего не меняет:
+
+```powershell
+cargo check --no-default-features
+cargo build --release --no-default-features
+```
+
+Без feature GigaAM работает как обычно; если она недоступна, STT вернёт ошибку
+с подсказкой пересобрать с `qwen-fallback`. Это ускоряет сборку и убирает
+зависимость от `sherpa-onnx`.
 
 Если нужен не только ru/en, а 21 язык (kk, ky, uz, be, de, fr, es и т.д.) —
 можно переключиться на GigaAM Multilingual-v2 e2e RNN-T Q8 (828 МБ, примерно

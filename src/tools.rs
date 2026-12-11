@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,13 +9,34 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use regex::Regex;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use crate::config::Config;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 const WIKI_UA: &str = "JarvisVoice/0.1 (local desktop assistant; contact: jarvis@example.com)";
+
+/// `cmd.exe` helper with the console window suppressed on Windows.
+fn cmd_helper(args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("cmd");
+    command.args(args);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+fn sp_command() -> tokio::process::Command {
+    cmd_helper(&["/C", "sp.cmd"])
+}
+
+fn shell_start(target: &str) -> tokio::process::Command {
+    cmd_helper(&["/C", "start", "", target])
+}
 
 fn cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
@@ -330,31 +350,46 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
 
     let result = match name {
         "web_search" => web_search(client, cfg, args["query"].as_str().unwrap_or("")).await,
-        "open_app" => open_app(cfg, args["name"].as_str().unwrap_or("")),
-        "play_music" => play_music(
-            args["query"].as_str().unwrap_or(""),
-            args["album"].as_bool().unwrap_or(false),
-        ),
-        "play_playlist" => play_playlist(
-            args["query"]
-                .as_str()
-                .or_else(|| args["playlist"].as_str())
-                .unwrap_or(""),
-        ),
-        "play_playlist_track" => play_playlist_track(
-            args["playlist"].as_str().unwrap_or(""),
-            args["track"].as_str().unwrap_or(""),
-        ),
-        "play_set" => play_set(&args),
-        "spotify_queue" => spotify_queue(
-            args["action"].as_str().unwrap_or("add"),
-            args["query"].as_str().unwrap_or(""),
-        ),
-        "spotify_control" => spotify_control(
-            args["command"].as_str().unwrap_or(""),
-            args["value"].as_i64(),
-        ),
-        "spotify_dj" => spotify_dj(args["prompt"].as_str().unwrap_or("")),
+        "open_app" => open_app(cfg, args["name"].as_str().unwrap_or("")).await,
+        "play_music" => {
+            play_music(
+                args["query"].as_str().unwrap_or(""),
+                args["album"].as_bool().unwrap_or(false),
+            )
+            .await
+        }
+        "play_playlist" => {
+            play_playlist(
+                args["query"]
+                    .as_str()
+                    .or_else(|| args["playlist"].as_str())
+                    .unwrap_or(""),
+            )
+            .await
+        }
+        "play_playlist_track" => {
+            play_playlist_track(
+                args["playlist"].as_str().unwrap_or(""),
+                args["track"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "play_set" => play_set(&args).await,
+        "spotify_queue" => {
+            spotify_queue(
+                args["action"].as_str().unwrap_or("add"),
+                args["query"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "spotify_control" => {
+            spotify_control(
+                args["command"].as_str().unwrap_or(""),
+                args["value"].as_i64(),
+            )
+            .await
+        }
+        "spotify_dj" => spotify_dj(args["prompt"].as_str().unwrap_or("")).await,
         "spotify_ai_dj_prompt" => {
             let bridge = crate::android_dj::AndroidDjBridge::from_env();
             let action = args["action"].as_str().unwrap_or("request");
@@ -370,8 +405,8 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
                 Err(err) => {
                     eprintln!("android_dj: {err}");
                     match action {
-                        "request" if !prompt.trim().is_empty() => spotify_dj(prompt),
-                        "start" => spotify_control("ai_dj", None),
+                        "request" if !prompt.trim().is_empty() => spotify_dj(prompt).await,
+                        "start" => spotify_control("ai_dj", None).await,
                         _ => Err(err),
                     }
                 }
@@ -379,14 +414,17 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
 
             if args["play_on_pc"].as_bool().unwrap_or(false) {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
-                let _ = spotify_devices("transfer", "pc");
+                let _ = spotify_devices("transfer", "pc").await;
             }
             result
         }
-        "spotify_devices" => spotify_devices(
-            args["action"].as_str().unwrap_or("list"),
-            args["target"].as_str().unwrap_or(""),
-        ),
+        "spotify_devices" => {
+            spotify_devices(
+                args["action"].as_str().unwrap_or("list"),
+                args["target"].as_str().unwrap_or(""),
+            )
+            .await
+        }
         "read_file" => read_file(cfg, args["path"].as_str().unwrap_or("")),
         "write_file" => write_file(
             cfg,
@@ -402,13 +440,16 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
             )
             .await
         }
-        "open_url" => open_url(args["url"].as_str().unwrap_or("")),
-        "audio_output" => crate::audio_output::run(
-            cfg,
-            args["action"].as_str().unwrap_or("list"),
-            args["target"].as_str().unwrap_or("system"),
-            args["device"].as_str().unwrap_or(""),
-        ),
+        "open_url" => open_url(args["url"].as_str().unwrap_or("")).await,
+        "audio_output" => {
+            run_audio_output(
+                cfg,
+                args["action"].as_str().unwrap_or("list"),
+                args["target"].as_str().unwrap_or("system"),
+                args["device"].as_str().unwrap_or(""),
+            )
+            .await
+        }
         "get_weather" => get_weather(client, args["city"].as_str().unwrap_or("")).await,
         "get_time" => Ok(get_time()),
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
@@ -418,6 +459,23 @@ pub async fn execute(client: &reqwest::Client, cfg: &Config, name: &str, raw_arg
         Ok(text) => text,
         Err(err) => format!("Ошибка инструмента {name}: {err}"),
     }
+}
+
+/// SoundVolumeView and the CSV read are blocking; keep them off the async
+/// worker so tool calls do not stall the voice/LLM loop.
+async fn run_audio_output(
+    cfg: &Config,
+    action: &str,
+    target: &str,
+    device: &str,
+) -> Result<String> {
+    let cfg = cfg.clone();
+    let action = action.to_string();
+    let target = target.to_string();
+    let device = device.to_string();
+    tokio::task::spawn_blocking(move || crate::audio_output::run(&cfg, &action, &target, &device))
+        .await
+        .context("audio_output task failed")?
 }
 
 async fn brightdata_search(
@@ -916,7 +974,7 @@ async fn bing_search(client: &reqwest::Client, query: &str) -> Result<Vec<String
     Ok(out)
 }
 
-fn open_app(cfg: &Config, name: &str) -> Result<String> {
+async fn open_app(cfg: &Config, name: &str) -> Result<String> {
     let raw = std::fs::read_to_string(&cfg.apps_file)
         .context("apps.json not found (create it next to the binary)")?;
     // Editors on Windows often save JSON with a UTF-8 BOM; serde_json rejects it.
@@ -933,8 +991,8 @@ fn open_app(cfg: &Config, name: &str) -> Result<String> {
         anyhow::bail!("«{key}» нет в списке. Доступно: {available}");
     };
 
-    Command::new("cmd")
-        .args(["/C", "start", "", target])
+    // `cmd /C start` is only a launcher: the GUI app itself must stay visible.
+    shell_start(target)
         .spawn()
         .context("failed to start process")?;
 
@@ -1023,7 +1081,7 @@ fn local_playlist_track(query: &str) -> Option<String> {
     }
 }
 
-fn play_music(query: &str, album: bool) -> Result<String> {
+async fn play_music(query: &str, album: bool) -> Result<String> {
     let query = query.trim();
     if query.is_empty() {
         anyhow::bail!("empty query");
@@ -1031,7 +1089,7 @@ fn play_music(query: &str, album: bool) -> Result<String> {
 
     if !album {
         if let Some(track) = local_playlist_track(query) {
-            match play_playlist_track("badCurt", &track) {
+            match play_playlist_track("badCurt", &track).await {
                 Ok(result) => return Ok(result),
                 Err(err) => anyhow::bail!(
                     "В плейлисте badCurt не нашёл «{track}»: {}",
@@ -1043,12 +1101,12 @@ fn play_music(query: &str, album: bool) -> Result<String> {
 
     // Wait for the CLI: it prints the track that actually started, which lets
     // the model tell the user the truth instead of a guessed title.
-    let mut command = Command::new("cmd");
-    command.args(["/C", "sp.cmd", "play", query]);
+    let mut command = sp_command();
+    command.args(["play", query]);
     if album {
         command.arg("--album");
     }
-    let output = command.output().context("failed to run sp.cmd")?;
+    let output = command.output().await.context("failed to run sp.cmd")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1067,24 +1125,24 @@ fn play_music(query: &str, album: bool) -> Result<String> {
     }
 }
 
-fn play_playlist(query: &str) -> Result<String> {
+async fn play_playlist(query: &str) -> Result<String> {
     let query = query.trim();
     if query.is_empty() {
         anyhow::bail!("empty playlist query");
     }
-    run_sp(&["playlist", query])
+    run_sp(&["playlist", query]).await
 }
 
-fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
+async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
     let playlist = playlist.trim();
     let track = track.trim();
     if playlist.is_empty() || track.is_empty() {
         anyhow::bail!("нужны название плейлиста и трека");
     }
-    run_sp(&["playlist-track", track, "--playlist", playlist])
+    run_sp(&["playlist-track", track, "--playlist", playlist]).await
 }
 
-fn play_set(args: &Value) -> Result<String> {
+async fn play_set(args: &Value) -> Result<String> {
     let brief = args["brief"].as_str().unwrap_or("").trim();
     let artist = args["artist"].as_str().unwrap_or("").trim();
     if brief.is_empty() && artist.is_empty() {
@@ -1102,7 +1160,7 @@ fn play_set(args: &Value) -> Result<String> {
         "era": args["era"].as_str().unwrap_or("any"),
         "year_max": args["year_max"].as_i64(),
     });
-    let stdout = run_sp_stdin(&["build-set"], &spec.to_string())?;
+    let stdout = run_sp_stdin(&["build-set"], &spec.to_string()).await?;
     let value: Value = serde_json::from_str(stdout.trim()).with_context(|| {
         format!(
             "sp build-set вернул не JSON: {}",
@@ -1162,11 +1220,11 @@ fn get_time() -> String {
     chrono::Local::now().format("%H:%M, %d %B %Y").to_string()
 }
 
-fn run_sp(args: &[&str]) -> Result<String> {
-    let output = Command::new("cmd")
-        .args(["/C", "sp.cmd"])
+async fn run_sp(args: &[&str]) -> Result<String> {
+    let output = sp_command()
         .args(args)
         .output()
+        .await
         .context("failed to run sp.cmd")?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1183,19 +1241,18 @@ fn run_sp(args: &[&str]) -> Result<String> {
     }
 }
 
-fn run_sp_stdin(args: &[&str], input: &str) -> Result<String> {
-    let mut child = Command::new("cmd")
-        .args(["/C", "sp.cmd"])
+async fn run_sp_stdin(args: &[&str], input: &str) -> Result<String> {
+    let mut command = sp_command();
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to run sp.cmd")?;
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("failed to run sp.cmd")?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes())?;
+        stdin.write_all(input.as_bytes()).await?;
     }
-    let output = child.wait_with_output()?;
+    let output = child.wait_with_output().await?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     // build-set reports failures as JSON on stdout; keep it for the caller.
@@ -1208,49 +1265,48 @@ fn run_sp_stdin(args: &[&str], input: &str) -> Result<String> {
     Ok(stdout)
 }
 
-fn spotify_queue(action: &str, query: &str) -> Result<String> {
+async fn spotify_queue(action: &str, query: &str) -> Result<String> {
     match action {
-        "list" => run_sp(&["queue-list"]),
+        "list" => run_sp(&["queue-list"]).await,
         _ => {
             if query.trim().is_empty() {
                 anyhow::bail!("не указан трек для очереди");
             }
-            run_sp(&["queue", query.trim()])
+            run_sp(&["queue", query.trim()]).await
         }
     }
 }
 
-fn spotify_control(command: &str, value: Option<i64>) -> Result<String> {
+async fn spotify_control(command: &str, value: Option<i64>) -> Result<String> {
     match command {
-        "pause" => run_sp(&["pause"]),
-        "resume" => run_sp(&["resume"]),
-        "next" => run_sp(&["next"]),
-        "prev" => run_sp(&["prev"]),
-        "current" => run_sp(&["current"]),
+        "pause" => run_sp(&["pause"]).await,
+        "resume" => run_sp(&["resume"]).await,
+        "next" => run_sp(&["next"]).await,
+        "prev" => run_sp(&["prev"]).await,
+        "current" => run_sp(&["current"]).await,
         "volume" => {
             let volume = value.ok_or_else(|| anyhow::anyhow!("volume требует value 0..100"))?;
             if !(0..=100).contains(&volume) {
                 anyhow::bail!("volume должен быть 0..100");
             }
-            run_sp(&["volume", &volume.to_string()])
+            run_sp(&["volume", &volume.to_string()]).await
         }
         "seek" => {
             let seconds = value.ok_or_else(|| anyhow::anyhow!("seek требует value в секундах"))?;
             let position = format!("{}ms", seconds.max(0) * 1000);
-            run_sp(&["seek", &position])
+            run_sp(&["seek", &position]).await
         }
-        "shuffle_on" => run_sp(&["shuffle", "on"]),
-        "shuffle_off" => run_sp(&["shuffle", "off"]),
-        "repeat_track" => run_sp(&["repeat", "track"]),
-        "repeat_context" => run_sp(&["repeat", "context"]),
-        "repeat_off" => run_sp(&["repeat", "off"]),
+        "shuffle_on" => run_sp(&["shuffle", "on"]).await,
+        "shuffle_off" => run_sp(&["shuffle", "off"]).await,
+        "repeat_track" => run_sp(&["repeat", "track"]).await,
+        "repeat_context" => run_sp(&["repeat", "context"]).await,
+        "repeat_off" => run_sp(&["repeat", "off"]).await,
         "ai_dj" => {
-            Command::new("cmd")
-                .args(["/C", "start", "", "spotify:playlist:37i9dQZF1EYkqdzj48dyYq"])
+            shell_start("spotify:playlist:37i9dQZF1EYkqdzj48dyYq")
                 .spawn()
                 .context("failed to open Spotify AI DJ")?;
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let _ = run_sp(&["resume"]);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = run_sp(&["resume"]).await;
             Ok("AI DJ включён, всё работает.".to_string())
         }
         "automix" | "crossfade" | "smart_shuffle" => Ok(
@@ -1260,7 +1316,7 @@ fn spotify_control(command: &str, value: Option<i64>) -> Result<String> {
     }
 }
 
-fn spotify_dj(prompt: &str) -> Result<String> {
+async fn spotify_dj(prompt: &str) -> Result<String> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
         anyhow::bail!("пустой запрос к DJ");
@@ -1315,18 +1371,18 @@ fn spotify_dj(prompt: &str) -> Result<String> {
         None => prompt.to_string(),
     };
 
-    let result = run_sp(&["play", query.as_str()])?;
+    let result = run_sp(&["play", query.as_str()]).await?;
     Ok(format!("DJ принял запрос «{prompt}». {result}"))
 }
 
-fn spotify_devices(action: &str, target: &str) -> Result<String> {
+async fn spotify_devices(action: &str, target: &str) -> Result<String> {
     match action {
-        "list" => run_sp(&["devices"]),
+        "list" => run_sp(&["devices"]).await,
         "transfer" => {
             if target.trim().is_empty() {
                 anyhow::bail!("укажи target: pc, phone или имя устройства");
             }
-            run_sp(&["transfer", target.trim()])
+            run_sp(&["transfer", target.trim()]).await
         }
         other => anyhow::bail!("неизвестное действие: {other}"),
     }
@@ -1450,15 +1506,13 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str) -> Result<String> {
     // cmd.exe writes Cyrillic in the OEM code page; decode as UTF-8 after
     // switching the console to 65001, otherwise `dir` output is all "????".
     let command_line = format!("chcp 65001>nul & {command}");
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new("cmd")
-            .args(["/C", &command_line])
-            .current_dir(&workdir)
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("команда превысила 30 секунд"))??;
+    let mut process = tokio::process::Command::new("cmd");
+    process.args(["/C", &command_line]).current_dir(&workdir);
+    #[cfg(windows)]
+    process.creation_flags(CREATE_NO_WINDOW);
+    let output = tokio::time::timeout(Duration::from_secs(30), process.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("команда превысила 30 секунд"))??;
 
     let mut text = String::new();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1478,15 +1532,12 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str) -> Result<String> {
     Ok(truncate(&text, 4000))
 }
 
-fn open_url(url: &str) -> Result<String> {
+async fn open_url(url: &str) -> Result<String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         anyhow::bail!("разрешены только http/https ссылки");
     }
-    Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn()
-        .context("failed to open URL")?;
+    shell_start(url).spawn().context("failed to open URL")?;
     Ok(format!("Открыл {url}"))
 }
 
