@@ -2628,6 +2628,90 @@ pub(crate) fn encode_powershell_command(command: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
+fn xml_unescape(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find(';') else {
+            output.push_str(rest);
+            return output;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(ch) => output.push(ch),
+            None => output.push_str(&rest[..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn decode_clixml_text(text: &str) -> String {
+    xml_unescape(text)
+        .replace("_x000D__x000A_", "\n")
+        .replace("_x000D_", "\r")
+        .replace("_x000A_", "\n")
+        .replace("_x0009_", "\t")
+}
+
+/// PowerShell serializes stderr as CLIXML when it is redirected. Decode the
+/// textual error records so the model sees the message, not XML noise.
+fn strip_clixml(text: &str) -> String {
+    let text = text.trim_start_matches('\u{feff}');
+    if !text.contains("#< CLIXML") && !text.contains("<Objs") {
+        return text.to_string();
+    }
+
+    static RECORD: OnceLock<Regex> = OnceLock::new();
+    let record = RECORD.get_or_init(|| Regex::new(r"(?s)<S(?:\s[^>]*)?>(.*?)</S>").unwrap());
+    let mut decoded = String::new();
+    for capture in record.captures_iter(text) {
+        let line = decode_clixml_text(&capture[1]);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !decoded.is_empty() {
+            decoded.push('\n');
+        }
+        decoded.push_str(line);
+    }
+    if !decoded.trim().is_empty() {
+        return decoded.trim().to_string();
+    }
+
+    let without_marker = text.replace("#< CLIXML", "");
+    let Some(start) = without_marker.find("<Objs") else {
+        return without_marker.trim().to_string();
+    };
+    let end = without_marker
+        .rfind("</Objs>")
+        .map(|index| index + "</Objs>".len())
+        .unwrap_or(without_marker.len());
+    format!("{}{}", &without_marker[..start], &without_marker[end..])
+        .trim()
+        .to_string()
+}
+
 async fn run_command(cfg: &Config, command: &str, cwd: &str, shell: &str) -> Result<String> {
     let command = command.trim();
     if command.is_empty() {
@@ -2705,7 +2789,7 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str, shell: &str) -> Res
 
     let mut text = String::new();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr = strip_clixml(String::from_utf8_lossy(&output.stderr).trim());
     if !stdout.is_empty() {
         text.push_str(&stdout);
     }
@@ -2924,7 +3008,7 @@ fn truncate(text: &str, max: usize) -> String {
 mod tests {
     use super::{
         encode_powershell_command, html_to_text, local_playlist_track_with,
-        playlist_hints_from_context, resolve_playlist_name_from, validate_http_url,
+        playlist_hints_from_context, resolve_playlist_name_from, strip_clixml, validate_http_url,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -2995,6 +3079,28 @@ mod tests {
             None
         );
         assert_eq!(local_playlist_track_with(&playlists, "Local Mix"), None);
+    }
+
+    #[test]
+    fn strips_powershell_clixml_noise() {
+        let raw = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+                   <S S=\"Error\">open_url : Не удалось открыть &lt;url&gt;</S>\
+                   <S S=\"Error\">_x000D__x000A_At line:1 char:1</S>\
+                   <S S=\"Error\">+ open_url 'https://example.com'</S>\
+                   <S S=\"Error\">+ ~~~~~~~~</S>\
+                   <S S=\"Error\">    + CategoryInfo          : ObjectNotFound</S></Objs>";
+        let cleaned = strip_clixml(raw);
+        assert!(!cleaned.contains("CLIXML"));
+        assert!(!cleaned.contains("<Objs"));
+        assert!(!cleaned.contains("_x000D_"));
+        assert!(cleaned.contains("open_url : Не удалось открыть <url>"));
+        assert!(cleaned.contains("\nAt line:1 char:1"));
+
+        assert_eq!(strip_clixml("обычная ошибка"), "обычная ошибка");
+        assert_eq!(
+            strip_clixml("#< CLIXML\r\n<Objs Version=\"1.1\"></Objs>"),
+            ""
+        );
     }
 
     #[test]

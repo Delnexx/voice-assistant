@@ -1494,6 +1494,16 @@ fn is_filler(token: &str) -> bool {
     )
 }
 
+fn devoice_final(word: &str) -> String {
+    let mut chars: Vec<char> = word.chars().collect();
+    if let Some(last) = chars.last_mut()
+        && *last == 'z'
+    {
+        *last = 's';
+    }
+    chars.into_iter().collect()
+}
+
 fn word_eq(expected: &str, actual: &str) -> bool {
     if expected == actual {
         return true;
@@ -1502,7 +1512,19 @@ fn word_eq(expected: &str, actual: &str) -> bool {
     if longest <= 3 {
         return false;
     }
-    levenshtein(expected, actual) <= 1
+    if levenshtein(expected, actual) <= 1 {
+        return true;
+    }
+
+    // GigaAM often replaces the middle "ви" with a vowel and voices the final
+    // "с" ("джарас", "джараз", "джарайс"). Accept only close variants sharing
+    // the three-letter stem, so unrelated words stay rejected.
+    if longest < 5 {
+        return false;
+    }
+    let prefix: String = expected.chars().take(3).collect();
+    let actual_prefix: String = actual.chars().take(3).collect();
+    prefix == actual_prefix && levenshtein(&devoice_final(expected), &devoice_final(actual)) <= 2
 }
 
 fn word_tokens(text: &str) -> Vec<String> {
@@ -2103,8 +2125,18 @@ mod tests {
     #[test]
     fn matches_qwen_wake_variants() {
         let wake = words(&["джарвис"]);
-        for variant in ["Джарвис", "Джарис", "Джорвис", "Джарвес", "Jarvis"]
-        {
+        for variant in [
+            "Джарвис",
+            "Джарис",
+            "Джорвис",
+            "Джарвес",
+            "Джараз",
+            "Джарас",
+            "Джервис",
+            "Джаравис",
+            "Джарайс",
+            "Jarvis",
+        ] {
             assert!(
                 match_wake(variant, &wake).is_some(),
                 "не распознан вариант {variant}"
@@ -2129,6 +2161,13 @@ mod tests {
         assert_eq!(match_wake("привет, как дела?", &wake), None);
         assert_eq!(match_wake("это не джарвис", &wake), None);
         assert_eq!(match_wake("джар", &wake), None);
+        for unrelated in ["джаз", "жара", "джем", "джаргон", "джара"] {
+            assert_eq!(
+                match_wake(unrelated, &wake),
+                None,
+                "ложное срабатывание на {unrelated}"
+            );
+        }
     }
 
     #[test]
