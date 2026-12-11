@@ -257,7 +257,113 @@ pub fn record_diagnostic(cfg: &Config, duration: Duration, path: &Path) -> Resul
     write_wav(path, &mono)
 }
 
-/// Downmix to mono and linearly resample to 16 kHz.
+/// Second-order Butterworth low-pass biquad (Direct Form II transposed).
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn low_pass(sample_rate: f32, cutoff: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * cutoff / sample_rate;
+        let cos = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Biquad {
+            b0: (1.0 - cos) * 0.5 / a0,
+            b1: (1.0 - cos) / a0,
+            b2: (1.0 - cos) * 0.5 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, sample: f32) -> f32 {
+        let out = self.b0 * sample + self.z1;
+        self.z1 = self.b1 * sample - self.a1 * out + self.z2;
+        self.z2 = self.b2 * sample - self.a2 * out;
+        out
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// Streaming resampler to 16 kHz with an anti-aliasing low-pass before
+/// decimation. Used by both the wake listener and the one-shot WAV path.
+pub struct Resampler {
+    step: f64,
+    pos: f64,
+    buffer: Vec<f32>,
+    filter: Option<Biquad>,
+}
+
+impl Resampler {
+    pub fn new(input_rate: u32) -> Self {
+        let step = if input_rate == 0 {
+            1.0
+        } else {
+            input_rate as f64 / TARGET_RATE as f64
+        };
+        // 7.2 kHz leaves a guard band below the 8 kHz Nyquist limit of the
+        // 16 kHz output. The filter is only useful when decimating.
+        let filter = (input_rate as f64 > TARGET_RATE as f64 * 1.1)
+            .then(|| Biquad::low_pass(input_rate as f32, 7_200.0));
+        Resampler {
+            step,
+            pos: 0.0,
+            buffer: Vec::new(),
+            filter,
+        }
+    }
+
+    pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        if let Some(filter) = &mut self.filter {
+            self.buffer
+                .extend(input.iter().map(|&sample| filter.process(sample)));
+        } else {
+            self.buffer.extend_from_slice(input);
+        }
+
+        while self.pos + 1.0 < self.buffer.len() as f64 {
+            let index = self.pos.floor() as usize;
+            let fraction = (self.pos - index as f64) as f32;
+            let a = self.buffer[index];
+            let b = self.buffer[index + 1];
+            out.push(a + (b - a) * fraction);
+            self.pos += self.step;
+        }
+
+        let consumed = self.pos.floor() as usize;
+        if consumed > 0 {
+            let consumed = consumed.min(self.buffer.len());
+            self.buffer.drain(..consumed);
+            self.pos -= consumed as f64;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buffer.clear();
+        self.pos = 0.0;
+        if let Some(filter) = &mut self.filter {
+            filter.reset();
+        }
+    }
+}
+
+/// Downmix to mono and resample to 16 kHz with anti-aliasing.
 pub fn resample_mono(samples: &[f32], rate: u32, channels: usize) -> Vec<f32> {
     let frames = samples.len() / channels.max(1);
     let mut mono = Vec::with_capacity(frames);
@@ -267,21 +373,15 @@ pub fn resample_mono(samples: &[f32], rate: u32, channels: usize) -> Vec<f32> {
         mono.push(sum / channels as f32);
     }
 
-    if rate == TARGET_RATE {
+    if rate == TARGET_RATE || rate == 0 {
         return mono;
     }
 
-    let out_len = (mono.len() as u64 * TARGET_RATE as u64 / rate as u64) as usize;
-    let step = rate as f64 / TARGET_RATE as f64;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * step;
-        let idx = pos as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = mono.get(idx).copied().unwrap_or(0.0);
-        let b = mono.get(idx + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
-    }
+    let expected = (mono.len() as u64 * TARGET_RATE as u64 / rate as u64) as usize;
+    let mut out = Vec::with_capacity(expected);
+    let mut resampler = Resampler::new(rate);
+    resampler.push(&mono, &mut out);
+    out.truncate(expected);
     out
 }
 
@@ -478,5 +578,101 @@ pub fn wait_enter() -> Result<bool> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Resampler, resample_mono};
+    use std::f32::consts::PI;
+
+    const RATE_48K: u32 = 48_000;
+    const TARGET: u32 = 16_000;
+
+    fn sine(freq: f32, rate: u32, samples: usize, amplitude: f32) -> Vec<f32> {
+        (0..samples)
+            .map(|i| (2.0 * PI * freq * i as f32 / rate as f32).sin() * amplitude)
+            .collect()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn resampler_output_length_matches_target_rate() {
+        let input = vec![0.0f32; RATE_48K as usize];
+        let mut out = Vec::new();
+        let mut resampler = Resampler::new(RATE_48K);
+        resampler.push(&input, &mut out);
+        assert_eq!(out.len(), TARGET as usize);
+
+        let mut chunked = Vec::new();
+        let mut resampler = Resampler::new(RATE_48K);
+        for chunk in input.chunks(480) {
+            resampler.push(chunk, &mut chunked);
+        }
+        assert_eq!(chunked.len(), TARGET as usize);
+    }
+
+    #[test]
+    fn resampler_preserves_silence_and_dc() {
+        let mut resampler = Resampler::new(RATE_48K);
+        let mut silence = Vec::new();
+        resampler.push(&vec![0.0f32; RATE_48K as usize], &mut silence);
+        assert!(silence.iter().all(|sample| *sample == 0.0));
+
+        let mut dc = Vec::new();
+        resampler.push(&vec![0.5f32; RATE_48K as usize], &mut dc);
+        let settled = &dc[100..];
+        assert!(
+            settled.iter().all(|sample| (sample - 0.5).abs() < 0.01),
+            "DC should pass through the low-pass, got {:?}",
+            &settled[..settled.len().min(4)]
+        );
+    }
+
+    #[test]
+    fn resampler_attenuates_high_frequencies_before_downsampling() {
+        let input = sine(12_000.0, RATE_48K, RATE_48K as usize, 0.8);
+        let input_rms = rms(&input);
+
+        let mut out = Vec::new();
+        let mut resampler = Resampler::new(RATE_48K);
+        resampler.push(&input, &mut out);
+
+        // Skip the filter's start-up transient (0.1 s at 16 kHz).
+        let settled = &out[1_600..];
+        let output_rms = rms(settled);
+        assert!(
+            output_rms < input_rms * 0.5,
+            "12 kHz should be attenuated: in {input_rms:.3}, out {output_rms:.3}"
+        );
+    }
+
+    #[test]
+    fn resampler_reset_clears_filter_and_buffer_state() {
+        let mut resampler = Resampler::new(RATE_48K);
+        let mut warmup = Vec::new();
+        resampler.push(&vec![0.5f32; RATE_48K as usize / 10], &mut warmup);
+        warmup.clear();
+
+        resampler.reset();
+        resampler.push(&vec![0.0f32; RATE_48K as usize / 10], &mut warmup);
+        assert!(warmup.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn resample_mono_handles_passthrough_and_downsampling() {
+        assert_eq!(resample_mono(&[0.2, -0.2], TARGET, 1), vec![0.2, -0.2]);
+
+        let stereo = vec![0.25f32; RATE_48K as usize * 2];
+        let mono = resample_mono(&stereo, RATE_48K, 2);
+        assert_eq!(mono.len(), TARGET as usize);
+        assert!(
+            mono[100..]
+                .iter()
+                .all(|sample| (sample - 0.25).abs() < 0.01)
+        );
     }
 }
