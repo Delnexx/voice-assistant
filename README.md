@@ -311,7 +311,10 @@ jarvis-rs --tool-search "запрос"  # проверить веб-поиск
 | Инструменты | до 2 поисков на вопрос, повторные запросы отсекаются, финальный ответ генерируется всегда |
 | История | только реплики диалога; дампы поиска не переносятся в следующие ходы |
 | Память | SQLite (`JARVIS_DB_PATH`): долговременные факты, заметки, таймеры/напоминания; WAL, база в `.gitignore` |
-| Программы | `apps.json` — белый список приложений |
+| Программы | `open_app`: `apps.json` (приоритетные алиасы) + автообнаружение меню Пуск и Windows App Paths, fuzzy-поиск; пустой запрос — список |
+| Окна | `window_control`: active/list/focus/minimize/maximize/restore/close по части заголовка или имени процесса |
+| Буфер обмена | `clipboard`: read/write UTF-8 текста через `arboard` |
+| Система | `system_info`: CPU %, ядра, RAM, свободное место по дискам, топ-5 процессов по памяти/CPU (`sysinfo`) |
 | Музыка | `sp.cmd`: play, очередь, плейлисты (свои/публичные), треки из плейлиста (включая локальные), альбомы с порогом уверенности, пауза/next/volume/shuffle/repeat/seek, устройства. Подборки: `play_set` → `sp build-set` (кандидаты проверяются, artist-сеты по альбомам). AI DJ: реальные промпты через `spotify_ai_dj_prompt` (ADB + Android-эмулятор/телефон), fallback — `spotify_dj` |
 | Агент | `read_file`, `write_file`, `list_dir`, `run_command` (30 с, блок-лист опасных), `open_url`; корень — `JARVIS_TOOL_ROOT` |
 | Звук | `audio_output`: список устройств, `system` или отдельное приложение → наушники/колонки через SoundVolumeView |
@@ -320,6 +323,13 @@ jarvis-rs --tool-search "запрос"  # проверить веб-поиск
 | Зрение | `see_screen`: захват активного окна/экрана, downscale до 1280 px, JPEG → vision LLM (`VISION_*`, fallback на LLM); только по просьбе пользователя |
 | Веб-страницы | `fetch_page`: полный текст http/https-страницы (10 с, 512 КБ, без script/style) вместо одних сниппетов |
 | MCP | официальный `rmcp 3.x`, stdio-серверы из локального `mcp.json` (пример — `mcp.example.json`); инструменты `mcp__server__tool` |
+
+`open_app` больше не требует вручную прописывать каждое приложение: алиасы из
+`apps.json` имеют приоритет, затем сканируются ярлыки меню Пуск и ветки
+`App Paths` реестра, а частичные имена сопоставляются нечётко. Для окон есть
+`window_control` (active/list/focus/minimize/maximize/restore/close), для текста —
+`clipboard` (read/write), для нагрузки — `system_info` (CPU/RAM/диски/топ
+процессов). Все Win32-вызовы выполняются в `spawn_blocking`.
 
 AI DJ — клиентская фича Spotify: публичного API для текстовых промптов нет.
 `spotify_dj` эмулирует запрос — подбирает трек/плейлист по настроению, жанру
@@ -623,6 +633,7 @@ jarvis-rs/
 │   ├── llm.rs       # стриминг, tool calls, разбиение на фразы
 │   ├── mcp.rs       # MCP-клиент (rmcp)
 │   ├── memory.rs    # SQLite: память, заметки, таймеры
+│   ├── pc_control.rs # приложения, окна, буфер обмена, система
 │   ├── vision.rs    # захват окна/экрана + JPEG для vision LLM
 │   ├── windows_media.rs # WASAPI ducking + SMTC
 │   ├── android_dj.rs # ADB-мост к AI DJ
