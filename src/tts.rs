@@ -1,5 +1,8 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +17,52 @@ use rodio::source::{SineWave, Source};
 use serde_json::Value;
 
 use crate::config::Config;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Bounded capture of a worker's stderr. A reader thread drains the pipe so the
+/// child never blocks on a full stderr buffer, and failures can quote the last
+/// lines instead of losing them to `Stdio::null()`.
+struct StderrTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl StderrTail {
+    fn spawn(reader: impl std::io::Read + Send + 'static) -> Self {
+        const MAX_LINES: usize = 40;
+        const MAX_LINE_CHARS: usize = 500;
+
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let sink = lines.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                let line: String = line.chars().take(MAX_LINE_CHARS).collect();
+                if let Ok(mut buffer) = sink.lock() {
+                    if buffer.len() >= MAX_LINES {
+                        buffer.pop_front();
+                    }
+                    buffer.push_back(line);
+                }
+            }
+        });
+        Self { lines }
+    }
+
+    fn suffix(&self) -> String {
+        let Ok(buffer) = self.lines.lock() else {
+            return String::new();
+        };
+        if buffer.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\nstderr:\n{}",
+            buffer.iter().cloned().collect::<Vec<_>>().join("\n")
+        )
+    }
+}
 
 enum Cmd {
     Say(String),
@@ -401,7 +450,8 @@ fn synthesize_piper(
     length_scale: &str,
     sentence_silence: &str,
 ) -> Result<()> {
-    let mut child = Command::new(&cfg.piper_bin)
+    let mut command = Command::new(&cfg.piper_bin);
+    command
         .arg("--model")
         .arg(voice)
         .arg("--output_file")
@@ -418,15 +468,22 @@ fn synthesize_piper(
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command.spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(text.as_bytes())?;
     }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("piper exited with {status}");
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            bail!("piper exited with {}", output.status);
+        }
+        bail!("piper exited with {}: {stderr}", output.status);
     }
     Ok(())
 }
@@ -435,11 +492,13 @@ struct SileroWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr: StderrTail,
 }
 
 impl SileroWorker {
     fn start(cfg: &Config) -> Result<Self> {
-        let mut child = Command::new(&cfg.silero_python)
+        let mut command = Command::new(&cfg.silero_python);
+        command
             .arg(&cfg.silero_script)
             .arg(&cfg.silero_speaker)
             .arg("48000")
@@ -447,23 +506,47 @@ impl SileroWorker {
             .env("PYTHONUTF8", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command
             .spawn()
             .with_context(|| format!("failed to start {}", cfg.silero_python.display()))?;
 
         let stdin = child.stdin.take().context("silero stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("silero stdout")?);
+        let stderr = StderrTail::spawn(child.stderr.take().context("silero stderr")?);
         let mut worker = SileroWorker {
             child,
             stdin,
             stdout,
+            stderr,
         };
 
         let mut line = String::new();
-        worker.stdout.read_line(&mut line)?;
-        let value: Value = serde_json::from_str(line.trim()).context("silero handshake")?;
+        worker
+            .stdout
+            .read_line(&mut line)
+            .with_context(|| format!("silero handshake read{}", worker.stderr.suffix()))?;
+        if line.trim().is_empty() {
+            bail!(
+                "silero worker exited during handshake{}",
+                worker.stderr.suffix()
+            );
+        }
+        let value: Value = serde_json::from_str(line.trim()).with_context(|| {
+            format!(
+                "silero handshake (got {:?}){}",
+                line.trim(),
+                worker.stderr.suffix()
+            )
+        })?;
         if !value["ready"].as_bool().unwrap_or(false) {
-            bail!("silero worker did not start");
+            bail!(
+                "silero worker did not start: {}{}",
+                value["error"].as_str().unwrap_or("no ready flag"),
+                worker.stderr.suffix()
+            );
         }
         Ok(worker)
     }
@@ -477,12 +560,25 @@ impl SileroWorker {
         self.stdin.flush()?;
 
         let mut line = String::new();
-        self.stdout.read_line(&mut line)?;
-        let value: Value = serde_json::from_str(line.trim()).context("silero reply")?;
+        self.stdout
+            .read_line(&mut line)
+            .with_context(|| format!("silero reply read{}", self.stderr.suffix()))?;
+        if line.trim().is_empty() {
+            bail!(
+                "silero worker exited during synthesis{}",
+                self.stderr.suffix()
+            );
+        }
+        let value: Value = serde_json::from_str(line.trim())
+            .with_context(|| format!("silero reply{}", self.stderr.suffix()))?;
         if value["ok"].as_bool().unwrap_or(false) {
             Ok(())
         } else {
-            bail!("silero: {}", value["error"].as_str().unwrap_or("unknown"))
+            bail!(
+                "silero: {}{}",
+                value["error"].as_str().unwrap_or("unknown"),
+                self.stderr.suffix()
+            )
         }
     }
 }
@@ -497,6 +593,7 @@ struct SupertonicWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr: StderrTail,
 }
 
 impl SupertonicWorker {
@@ -512,10 +609,12 @@ impl SupertonicWorker {
             .env("PYTHONUTF8", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(parent) = cfg.supertonic_script.parent() {
             command.current_dir(parent);
         }
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().with_context(|| {
             format!(
                 "failed to start {} (создай venv: python -m venv supertonic-venv)",
@@ -525,17 +624,38 @@ impl SupertonicWorker {
 
         let stdin = child.stdin.take().context("supertonic stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("supertonic stdout")?);
+        let stderr = StderrTail::spawn(child.stderr.take().context("supertonic stderr")?);
         let mut worker = SupertonicWorker {
             child,
             stdin,
             stdout,
+            stderr,
         };
 
         let mut line = String::new();
-        worker.stdout.read_line(&mut line)?;
-        let value: Value = serde_json::from_str(line.trim()).context("supertonic handshake")?;
+        worker
+            .stdout
+            .read_line(&mut line)
+            .with_context(|| format!("supertonic handshake read{}", worker.stderr.suffix()))?;
+        if line.trim().is_empty() {
+            bail!(
+                "supertonic worker exited during handshake{}",
+                worker.stderr.suffix()
+            );
+        }
+        let value: Value = serde_json::from_str(line.trim()).with_context(|| {
+            format!(
+                "supertonic handshake (got {:?}){}",
+                line.trim(),
+                worker.stderr.suffix()
+            )
+        })?;
         if !value["ready"].as_bool().unwrap_or(false) {
-            bail!("supertonic worker did not start");
+            bail!(
+                "supertonic worker did not start: {}{}",
+                value["error"].as_str().unwrap_or("no ready flag"),
+                worker.stderr.suffix()
+            );
         }
         Ok(worker)
     }
@@ -550,14 +670,24 @@ impl SupertonicWorker {
         self.stdin.flush()?;
 
         let mut line = String::new();
-        self.stdout.read_line(&mut line)?;
-        let value: Value = serde_json::from_str(line.trim()).context("supertonic reply")?;
+        self.stdout
+            .read_line(&mut line)
+            .with_context(|| format!("supertonic reply read{}", self.stderr.suffix()))?;
+        if line.trim().is_empty() {
+            bail!(
+                "supertonic worker exited during synthesis{}",
+                self.stderr.suffix()
+            );
+        }
+        let value: Value = serde_json::from_str(line.trim())
+            .with_context(|| format!("supertonic reply{}", self.stderr.suffix()))?;
         if value["ok"].as_bool().unwrap_or(false) {
             Ok(())
         } else {
             bail!(
-                "supertonic: {}",
-                value["error"].as_str().unwrap_or("unknown")
+                "supertonic: {}{}",
+                value["error"].as_str().unwrap_or("unknown"),
+                self.stderr.suffix()
             )
         }
     }
@@ -573,13 +703,12 @@ impl Drop for SupertonicWorker {
 mod tests {
     use super::SupertonicWorker;
     use crate::config::Config;
-    use std::path::PathBuf;
 
     /// Manual smoke test: `cargo test --release supertonic_worker_smoke -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn supertonic_worker_smoke() {
-        let env_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env");
+        let env_file = crate::config::resolve_runtime_path(".env");
         let _ = dotenvy::from_path(env_file);
         let cfg = Config::from_env().unwrap();
         let mut worker = SupertonicWorker::start(&cfg).unwrap();
@@ -598,7 +727,7 @@ mod tests {
     #[test]
     #[ignore]
     fn supertonic_engine_routes() {
-        let env_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env");
+        let env_file = crate::config::resolve_runtime_path(".env");
         let _ = dotenvy::from_path(env_file);
         let cfg = Config::from_env().unwrap();
         let mut silero = None;

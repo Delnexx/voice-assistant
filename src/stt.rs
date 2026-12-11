@@ -1,10 +1,13 @@
 use std::path::Path;
 use std::process::Command;
+#[cfg(feature = "qwen-fallback")]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
+#[cfg(feature = "qwen-fallback")]
 use sherpa_onnx::{OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig, Wave};
 
 use crate::config::Config;
@@ -56,6 +59,15 @@ pub fn warmup(cfg: &Config) {
             return;
         }
     }
+
+    #[cfg(not(feature = "qwen-fallback"))]
+    {
+        eprintln!(
+            "stt: Qwen3-ASR fallback отключён при сборке (feature `qwen-fallback` выключена)"
+        );
+    }
+
+    #[cfg(feature = "qwen-fallback")]
     match qwen_engine(cfg) {
         Ok(_) => eprintln!("stt: Qwen3-ASR 1.7B INT8 ready"),
         Err(err) => eprintln!("stt: Qwen3-ASR недоступен: {err}"),
@@ -125,12 +137,15 @@ fn transcribe_gigaam(cfg: &Config, wav: &Path) -> Result<String> {
     Ok(fix_asr(&filter_hallucinations(&cleaned)))
 }
 
+#[cfg(feature = "qwen-fallback")]
 struct QwenEngine {
     recognizer: OfflineRecognizer,
 }
 
+#[cfg(feature = "qwen-fallback")]
 static QWEN_ENGINE: OnceLock<std::result::Result<Mutex<QwenEngine>, String>> = OnceLock::new();
 
+#[cfg(feature = "qwen-fallback")]
 fn qwen_engine(cfg: &Config) -> Result<&'static Mutex<QwenEngine>> {
     match QWEN_ENGINE.get_or_init(|| {
         QwenEngine::new(cfg)
@@ -142,6 +157,7 @@ fn qwen_engine(cfg: &Config) -> Result<&'static Mutex<QwenEngine>> {
     }
 }
 
+#[cfg(feature = "qwen-fallback")]
 impl QwenEngine {
     fn new(cfg: &Config) -> Result<Self> {
         let dir = &cfg.qwen_asr_dir;
@@ -182,6 +198,7 @@ impl QwenEngine {
     }
 }
 
+#[cfg(feature = "qwen-fallback")]
 fn transcribe_qwen(cfg: &Config, wav: &Path) -> Result<String> {
     let wave_path = wav.to_string_lossy();
     let wave = Wave::read(wave_path.as_ref()).with_context(|| format!("WAV {}", wav.display()))?;
@@ -202,6 +219,17 @@ fn transcribe_qwen(cfg: &Config, wav: &Path) -> Result<String> {
     Ok(fix_asr(&text))
 }
 
+/// Without the `qwen-fallback` feature the binary has no sherpa-onnx at all.
+/// Keep the call site intact and return an actionable error instead.
+#[cfg(not(feature = "qwen-fallback"))]
+fn transcribe_qwen(_cfg: &Config, _wav: &Path) -> Result<String> {
+    bail!(
+        "Qwen3-ASR fallback отключён при сборке. Пересобери с feature `qwen-fallback` \
+         (по умолчанию включена) или используй GigaAM."
+    )
+}
+
+#[cfg(feature = "qwen-fallback")]
 fn clean_qwen_text(text: &str) -> String {
     // The model can return "language Russian<asr_text>actual text".
     let text = text

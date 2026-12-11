@@ -221,6 +221,8 @@ pub fn set(cfg: &Config, target: &str, device: &str) -> Result<String> {
     ))
 }
 
+/// Blocking: `SoundVolumeView` runs synchronously. Call via
+/// `tokio::task::spawn_blocking` when invoked from async code.
 pub fn run(cfg: &Config, action: &str, target: &str, device: &str) -> Result<String> {
     match action {
         "list" => list_text(cfg),
