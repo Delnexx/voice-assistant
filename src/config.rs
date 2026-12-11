@@ -1,6 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
+
+/// Process-wide config, published by `main`. The Android DJ bridge is built
+/// from a tool call site that has no `&Config`, so it reads this instead of
+/// touching `std::env` itself.
+static ACTIVE: OnceLock<Config> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct Config {
@@ -38,6 +44,8 @@ pub struct Config {
     pub audio_headphones: Option<String>,
     pub audio_speakers: Option<String>,
     pub input_device: Option<String>,
+    pub adb_bin: String,
+    pub adb_serial: Option<String>,
     pub brightdata_api_key: Option<String>,
     pub brightdata_zone: String,
     pub piper_length: String,
@@ -60,7 +68,8 @@ impl Config {
             .context("OPENCODE_API_KEY is not set (put it in .env)")?;
         let base_url = std::env::var("OPENCODE_BASE_URL")
             .unwrap_or_else(|_| "https://opencode.ai/inference/go".to_string());
-        let model = std::env::var("JARVIS_MODEL").unwrap_or_else(|_| "glm-5.3-flash".to_string());
+        let model =
+            std::env::var("JARVIS_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".to_string());
         let wake_words = parse_wake_words(
             &std::env::var("WAKE_WORDS").unwrap_or_else(|_| "джарвис,jarvis".to_string()),
         );
@@ -99,9 +108,11 @@ impl Config {
                 .to_lowercase(),
             qwen_asr_threads: env_i32("QWEN_ASR_THREADS", 8),
             qwen_asr_max_new_tokens: env_i32("QWEN_ASR_MAX_NEW_TOKENS", 256),
-            qwen_asr_language: std::env::var("QWEN_ASR_LANGUAGE")
-                .ok()
-                .filter(|value| !value.trim().is_empty()),
+            qwen_asr_language: match std::env::var("QWEN_ASR_LANGUAGE") {
+                Ok(value) if value.trim().is_empty() => None,
+                Ok(value) => Some(value.trim().to_string()),
+                Err(_) => Some("Russian".to_string()),
+            },
             qwen_asr_debug: env_bool("QWEN_ASR_DEBUG", false),
             wake_enabled: env_bool("WAKE_ENABLED", true),
             continuous_chat: env_bool("CONTINUOUS_CHAT", true),
@@ -136,6 +147,14 @@ impl Config {
             input_device: std::env::var("JARVIS_INPUT_DEVICE")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            adb_bin: std::env::var("ADB_BIN")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "adb".to_string()),
+            adb_serial: std::env::var("ADB_SERIAL")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             brightdata_api_key: std::env::var("BRIGHTDATA_API_KEY")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -146,7 +165,7 @@ impl Config {
             piper_silence: std::env::var("PIPER_SENTENCE_SILENCE")
                 .unwrap_or_else(|_| "0.05".to_string()),
             tts_engine: std::env::var("TTS_ENGINE")
-                .unwrap_or_else(|_| "silero".to_string())
+                .unwrap_or_else(|_| "supertonic".to_string())
                 .trim()
                 .to_lowercase(),
             silero_python: env_path("SILERO_PYTHON", "silero-venv/Scripts/python.exe"),
@@ -155,7 +174,7 @@ impl Config {
             supertonic_python: env_path("SUPERTONIC_PYTHON", "supertonic-venv/Scripts/python.exe"),
             supertonic_script: env_path("SUPERTONIC_SCRIPT", "supertonic_worker.py"),
             supertonic_voice: std::env::var("SUPERTONIC_VOICE")
-                .unwrap_or_else(|_| "M1".to_string())
+                .unwrap_or_else(|_| "M3".to_string())
                 .trim()
                 .to_uppercase(),
             supertonic_lang: std::env::var("SUPERTONIC_LANG")
@@ -172,15 +191,144 @@ impl Config {
     pub fn chat_url(&self) -> String {
         format!("{}/openai/v1/chat/completions", self.base_url)
     }
+
+    /// Publish the active config so components built without a `&Config`
+    /// handle (the Android DJ bridge) can read the same settings.
+    pub fn publish(&self) {
+        let _ = ACTIVE.set(self.clone());
+    }
+
+    pub fn active() -> Option<&'static Self> {
+        ACTIVE.get()
+    }
+
+    /// Lines printed by `--config`. Secrets are always masked as
+    /// `<set>`/`<unset>`; raw keys and tokens never reach stdout.
+    pub fn config_report(&self) -> Vec<String> {
+        vec![
+            format!("JARVIS_MODEL={}", self.model),
+            format!("STT_ENGINE={}", self.stt_engine),
+            format!("STT_FALLBACK_QWEN={}", self.stt_fallback_qwen),
+            format!("GIGAAM_BIN={}", self.gigaam_bin.display()),
+            format!("GIGAAM_MODEL={}", self.gigaam_model.display()),
+            format!("GIGAAM_THREADS={}", self.gigaam_threads),
+            format!("GIGAAM_LANGUAGE={}", self.gigaam_language),
+            format!("QWEN_ASR_DIR={}", self.qwen_asr_dir.display()),
+            format!("QWEN_ASR_PROVIDER={}", self.qwen_asr_provider),
+            format!("QWEN_ASR_THREADS={}", self.qwen_asr_threads),
+            format!("QWEN_ASR_MAX_NEW_TOKENS={}", self.qwen_asr_max_new_tokens),
+            format!("QWEN_ASR_DEBUG={}", self.qwen_asr_debug),
+            format!(
+                "QWEN_ASR_LANGUAGE={}",
+                self.qwen_asr_language.as_deref().unwrap_or("auto")
+            ),
+            format!("PIPER_LENGTH_SCALE={}", self.piper_length),
+            format!("TTS_ENGINE={}", self.tts_engine),
+            format!("SUPERTONIC_VOICE={}", self.supertonic_voice),
+            format!("SUPERTONIC_PYTHON={}", self.supertonic_python.display()),
+            format!("BARGE_IN={}", self.barge_in),
+            format!("CONTINUOUS_CHAT={}", self.continuous_chat),
+            format!("WAKE_WORDS={}", self.wake_words.join(",")),
+            format!("WAKE_MIN_RMS={}", self.wake_min_rms),
+            format!("WAKE_SILENCE_MS={}", self.wake_silence_ms),
+            format!("WAKE_TIMEOUT_SECS={}", self.wake_timeout_secs),
+            format!("WAKE_DEBUG={}", self.wake_debug),
+            format!("ADB_BIN={}", self.adb_bin),
+            secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
+            secret_line("OPENCODE_API_KEY", Some(self.api_key.as_str())),
+            secret_line("BRIGHTDATA_API_KEY", self.brightdata_api_key.as_deref()),
+        ]
+    }
+}
+
+fn secret_line(key: &str, value: Option<&str>) -> String {
+    format!("{key}={}", mask_secret(value))
+}
+
+fn mask_secret(value: Option<&str>) -> &'static str {
+    match value {
+        Some(value) if !value.trim().is_empty() => "<set>",
+        _ => "<unset>",
+    }
+}
+
+/// Resolve a runtime file without depending on the build directory.
+///
+/// Lookup order:
+/// 1. current working directory;
+/// 2. the executable's directory;
+/// 3. the repository root when the executable lives in `target\debug` or
+///    `target\release`;
+/// 4. the compile-time manifest directory, as a development-only fallback.
+pub fn resolve_runtime_path(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_with_bases(
+        path,
+        &cwd,
+        exe_dir.as_deref(),
+        option_env!("CARGO_MANIFEST_DIR").map(Path::new),
+    )
+}
+
+fn candidates_for(
+    path: &Path,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+    manifest: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    push_unique(&mut candidates, cwd.join(path));
+    if let Some(exe_dir) = exe_dir {
+        push_unique(&mut candidates, exe_dir.join(path));
+        if is_cargo_profile(exe_dir)
+            && let Some(root) = exe_dir.parent().and_then(Path::parent)
+        {
+            push_unique(&mut candidates, root.join(path));
+        }
+    }
+    if let Some(manifest) = manifest {
+        push_unique(&mut candidates, manifest.join(path));
+    }
+    candidates
+}
+
+fn resolve_with_bases(
+    path: &Path,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+    manifest: Option<&Path>,
+) -> PathBuf {
+    let candidates = candidates_for(path, cwd, exe_dir, manifest);
+    candidates
+        .iter()
+        .find(|candidate| candidate.exists())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
+}
+
+fn push_unique(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidates.contains(&candidate) {
+        candidates.push(candidate);
+    }
+}
+
+fn is_cargo_profile(dir: &Path) -> bool {
+    matches!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some("debug" | "release")
+    )
 }
 
 fn env_path(key: &str, default: &str) -> PathBuf {
-    let path = PathBuf::from(std::env::var(key).unwrap_or_else(|_| default.to_string()));
-    if path.is_absolute() {
-        path
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)
-    }
+    let value = std::env::var(key).unwrap_or_else(|_| default.to_string());
+    resolve_runtime_path(value)
 }
 
 fn env_bool(key: &str, default: bool) -> bool {
@@ -224,4 +372,137 @@ fn parse_wake_words(raw: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-config-test-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn path_candidates_follow_runtime_fallback_order() {
+        let cwd = Path::new("work");
+        let exe_dir = Path::new("repo").join("target").join("release");
+        let manifest = Path::new("build").join("manifest");
+
+        let candidates = candidates_for(
+            Path::new("apps.json"),
+            cwd,
+            Some(exe_dir.as_path()),
+            Some(manifest.as_path()),
+        );
+
+        assert_eq!(
+            candidates,
+            vec![
+                cwd.join("apps.json"),
+                exe_dir.join("apps.json"),
+                Path::new("repo").join("apps.json"),
+                manifest.join("apps.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn repo_root_is_only_added_for_cargo_profile_dirs() {
+        let exe_dir = Path::new("repo").join("bin");
+        let candidates = candidates_for(
+            Path::new("apps.json"),
+            Path::new("work"),
+            Some(exe_dir.as_path()),
+            None,
+        );
+
+        assert_eq!(
+            candidates,
+            vec![
+                Path::new("work").join("apps.json"),
+                exe_dir.join("apps.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_candidate_wins_in_lookup_order() {
+        let root = test_dir("lookup");
+        let cwd = root.join("work");
+        let exe_dir = root.join("repo").join("target").join("release");
+        let repo_root = root.join("repo");
+        let manifest = root.join("manifest");
+        for dir in [&cwd, &exe_dir, &repo_root, &manifest] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let relative = Path::new("apps.json");
+        let resolve = || {
+            resolve_with_bases(
+                relative,
+                &cwd,
+                Some(exe_dir.as_path()),
+                Some(manifest.as_path()),
+            )
+        };
+
+        // Nothing exists yet: the working directory candidate is used.
+        assert_eq!(resolve(), cwd.join(relative));
+
+        // Executable directory is next.
+        fs::write(exe_dir.join(relative), "{}").unwrap();
+        assert_eq!(resolve(), exe_dir.join(relative));
+
+        // Working directory wins over the executable directory.
+        fs::write(cwd.join(relative), "{}").unwrap();
+        assert_eq!(resolve(), cwd.join(relative));
+
+        // For target\release builds the repo root wins over the manifest dir.
+        fs::remove_file(cwd.join(relative)).unwrap();
+        fs::remove_file(exe_dir.join(relative)).unwrap();
+        fs::write(repo_root.join(relative), "{}").unwrap();
+        assert_eq!(resolve(), repo_root.join(relative));
+
+        // The compile-time manifest dir is the last resort.
+        fs::remove_file(repo_root.join(relative)).unwrap();
+        fs::write(manifest.join(relative), "{}").unwrap();
+        assert_eq!(resolve(), manifest.join(relative));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn absolute_paths_are_not_rewritten() {
+        let path = std::env::temp_dir().join("jarvis-absolute-apps.json");
+        assert_eq!(resolve_runtime_path(path.clone()), path);
+    }
+
+    #[test]
+    fn secret_masking_never_prints_values() {
+        assert_eq!(mask_secret(Some("sk-live-secret")), "<set>");
+        assert_eq!(mask_secret(Some("")), "<unset>");
+        assert_eq!(mask_secret(Some("   ")), "<unset>");
+        assert_eq!(mask_secret(None), "<unset>");
+
+        let line = secret_line("OPENCODE_API_KEY", Some("sk-live-secret"));
+        assert_eq!(line, "OPENCODE_API_KEY=<set>");
+        assert!(!line.contains("sk-live-secret"));
+
+        assert_eq!(
+            secret_line("BRIGHTDATA_API_KEY", None),
+            "BRIGHTDATA_API_KEY=<unset>"
+        );
+    }
 }

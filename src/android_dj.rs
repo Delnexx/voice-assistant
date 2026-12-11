@@ -4,6 +4,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::process::Command;
 
+use crate::config::Config;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -14,6 +16,7 @@ const SPOTIFY_PKG: &str = "com.spotify.music";
 /// Spotify exposes DJ text requests only in the mobile app, so the assistant
 /// talks to the Android client exactly like a phone would.
 pub struct AndroidDjBridge {
+    adb_bin: String,
     serial: Option<String>,
 }
 
@@ -29,17 +32,27 @@ struct UiNode {
 }
 
 impl AndroidDjBridge {
+    /// Tool dispatch constructs the bridge without a `&Config`, so use the
+    /// config published by `main`. Falls back to bare `adb` before startup.
     pub fn from_env() -> Self {
+        match Config::active() {
+            Some(cfg) => Self::from_config(cfg),
+            None => AndroidDjBridge {
+                adb_bin: "adb".to_string(),
+                serial: None,
+            },
+        }
+    }
+
+    pub fn from_config(cfg: &Config) -> Self {
         AndroidDjBridge {
-            serial: std::env::var("ADB_SERIAL")
-                .ok()
-                .filter(|value| !value.trim().is_empty()),
+            adb_bin: cfg.adb_bin.clone(),
+            serial: cfg.adb_serial.clone(),
         }
     }
 
     fn command(&self) -> Command {
-        let adb = std::env::var("ADB_BIN").unwrap_or_else(|_| "adb".to_string());
-        let mut command = Command::new(adb);
+        let mut command = Command::new(&self.adb_bin);
         if let Some(serial) = &self.serial {
             command.args(["-s", serial]);
         }

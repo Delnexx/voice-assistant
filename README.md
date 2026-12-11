@@ -215,6 +215,8 @@ GGUF, 258 МБ): WebRTC VAD режет поток по паузе, и готов
 после закрытия сегмента. Модель отдаёт текст с пунктуацией и заглавными, хорошо
 слышит русские имена и работает ~0.25 с на фразу. Whisper не используется;
 Qwen3-ASR остаётся только fallback'ом (`STT_FALLBACK_QWEN=1`).
+`QWEN_ASR_LANGUAGE=Russian` — язык fallback'а по умолчанию; пустое значение
+включает автоопределение.
 
 Если нужен не только ru/en, а 21 язык (kk, ky, uz, be, de, fr, es и т.д.) —
 можно переключиться на GigaAM Multilingual-v2 e2e RNN-T Q8 (828 МБ, примерно
@@ -375,7 +377,7 @@ GIGAAM_THREADS=8
 GIGAAM_LANGUAGE=auto
 QWEN_ASR_DIR=models/qwen3-asr-1.7b-int8
 QWEN_ASR_PROVIDER=cpu
-QWEN_ASR_THREADS=12
+QWEN_ASR_THREADS=8
 QWEN_ASR_MAX_NEW_TOKENS=256
 QWEN_ASR_LANGUAGE=Russian
 QWEN_ASR_DEBUG=0
@@ -396,8 +398,12 @@ SUPERTONIC_LANG=ru
 SUPERTONIC_SPEED=1.0
 SUPERTONIC_STEPS=8
 PIPER_VOICE=models/ru_RU-irina-medium.onnx
+PIPER_LENGTH_SCALE=0.85
+PIPER_SENTENCE_SILENCE=0.05
 JARVIS_INPUT_DEVICE=your_microphone
 JARVIS_TOOL_ROOT=C:/Users/YourName
+ADB_BIN=adb
+ADB_SERIAL=
 SOUNDVOLUMEVIEW_BIN=tools/soundvolumeview/SoundVolumeView.exe
 AUDIO_DEVICE_HEADPHONES=
 AUDIO_DEVICE_SPEAKERS=
@@ -413,6 +419,17 @@ BRIGHTDATA_ZONE=serp_api1
 строки после него молча не загружаются, и JARVIS остаётся на дефолтном TTS.
 Проверка: `jarvis-rs --config` должен показать `TTS_ENGINE=supertonic` и
 `SUPERTONIC_VOICE=M3`.
+
+`--config` печатает только загруженные значения, а секреты — как `<set>` или
+`<unset>`: `OPENCODE_API_KEY`, `BRIGHTDATA_API_KEY` и `ADB_SERIAL` никогда не
+выводятся в открытом виде.
+
+`.env`, `system_prompt.txt`, `apps.json` и `mcp.json` ищутся сначала в текущем
+каталоге, затем рядом с `jarvis-rs.exe`, затем в корне репозитория (если бинарник
+лежит в `target\debug` или `target\release`). Встроенный при сборке путь — только
+последний fallback для разработки, поэтому готовый бинарник можно запускать не из
+каталога сборки. Относительные пути из `.env` (`GIGAAM_BIN`, `JARVIS_APPS` и т. п.)
+резолвятся по тому же порядку.
 
 `apps.json` — что разрешено открывать:
 

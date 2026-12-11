@@ -22,7 +22,7 @@ use tts::Tts;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let env_file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env");
+    let env_file = config::resolve_runtime_path(".env");
     // The project .env is canonical: it must win over a stale TTS_ENGINE or
     // other variable inherited from the terminal that launched JARVIS.
     if let Err(err) = dotenvy::from_path_override(&env_file) {
@@ -34,39 +34,16 @@ async fn main() -> Result<()> {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = Config::from_env()?;
+    cfg.publish();
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
 
     if args.first().map(String::as_str) == Some("--config") {
-        println!("JARVIS_MODEL={}", cfg.model);
-        println!("STT_ENGINE={}", cfg.stt_engine);
-        println!("STT_FALLBACK_QWEN={}", cfg.stt_fallback_qwen);
-        println!("GIGAAM_BIN={}", cfg.gigaam_bin.display());
-        println!("GIGAAM_MODEL={}", cfg.gigaam_model.display());
-        println!("GIGAAM_THREADS={}", cfg.gigaam_threads);
-        println!("GIGAAM_LANGUAGE={}", cfg.gigaam_language);
-        println!("QWEN_ASR_DIR={}", cfg.qwen_asr_dir.display());
-        println!("QWEN_ASR_PROVIDER={}", cfg.qwen_asr_provider);
-        println!("QWEN_ASR_THREADS={}", cfg.qwen_asr_threads);
-        println!("QWEN_ASR_MAX_NEW_TOKENS={}", cfg.qwen_asr_max_new_tokens);
-        println!("QWEN_ASR_DEBUG={}", cfg.qwen_asr_debug);
-        println!(
-            "QWEN_ASR_LANGUAGE={}",
-            cfg.qwen_asr_language.as_deref().unwrap_or("auto")
-        );
-        println!("PIPER_LENGTH_SCALE={}", cfg.piper_length);
-        println!("TTS_ENGINE={}", cfg.tts_engine);
-        println!("SUPERTONIC_VOICE={}", cfg.supertonic_voice);
-        println!("SUPERTONIC_PYTHON={}", cfg.supertonic_python.display());
-        println!("BARGE_IN={}", cfg.barge_in);
-        println!("CONTINUOUS_CHAT={}", cfg.continuous_chat);
-        println!("WAKE_WORDS={}", cfg.wake_words.join(","));
-        println!("WAKE_MIN_RMS={}", cfg.wake_min_rms);
-        println!("WAKE_SILENCE_MS={}", cfg.wake_silence_ms);
-        println!("WAKE_TIMEOUT_SECS={}", cfg.wake_timeout_secs);
-        println!("WAKE_DEBUG={}", cfg.wake_debug);
+        for line in cfg.config_report() {
+            println!("{line}");
+        }
         return Ok(());
     }
 
@@ -910,7 +887,7 @@ const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../system_prompt.txt");
 fn system_message() -> Value {
     let now = chrono::Local::now();
     let stamp = now.format("%d.%m.%Y, %H:%M").to_string();
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("system_prompt.txt");
+    let path = config::resolve_runtime_path("system_prompt.txt");
     let template =
         std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string());
     let prompt = template.replace("{now}", &stamp);
