@@ -1,680 +1,647 @@
-# JARVIS — голосовой ассистент на Rust
+# JARVIS
 
-Локальный голосовой ассистент для Windows: микрофон → GigaAM-v4 (ru/en) → DeepSeek V4.1 Flash
-(через OpenCode Go) → Supertonic/Silero/Piper → динамики. С фоновым wake word: скажи
-«Джарвис» (или любую свою фразу) — и следующая фраза сразу уходит в обработку,
-без Enter. С инструментами: поиск в сети, погода, запуск программ, музыка через
-Spotify CLI.
+A local, voice-first Windows 11 assistant written in Rust. JARVIS listens for a
+wake phrase, transcribes complete speech segments, streams answers from any
+OpenAI-compatible chat endpoint, executes tools and MCP calls, and speaks the
+reply sentence by sentence. Desktop control is native Windows; Python is used
+only by the optional Supertonic and Silero TTS workers.
 
-Всё на Rust. Python-версия на Pipecat осталась в `C:\Users\YourName\pipecat`
-как запасной вариант и для экспериментов.
+---
 
-## Быстрый старт
+## 1. Overview & Architecture
+
+JARVIS is a Tokio application with three kinds of execution contexts:
+
+- **Async core** — HTTP streaming, LLM turns, tool dispatch, MCP lifecycle.
+- **Audio threads** — cpal capture, WebRTC VAD segmentation, STT worker, TTS
+  synthesis, TTS playback.
+- **Blocking helpers** — Win32 window/registry/clipboard access, GDI screen
+  capture, `sysinfo`, SoundVolumeView, and WASAPI ducking run through
+  `spawn_blocking` or dedicated OS threads.
+
+### Pipeline
+
+```text
+ microphone
+     |
+     v   cpal: default input or JARVIS_INPUT_DEVICE
+ +--------------------------------------+
+ | mono downmix                         |
+ | anti-aliased resampler -> 16 kHz PCM |  Butterworth LPF at 7.2 kHz
+ +--------------------------------------+
+     |
+     v
+ WebRTC VAD: 20 ms frames, 300 ms preroll, 200 ms min speech, 15 s max segment
+     |
+     v   complete utterance only; no partial/streaming STT
+ STT worker (dedicated thread): GigaAM-v4 e2e RNN-T CLI -> optional Qwen3-ASR fallback
+     |
+     v
+ wake/command matcher: wake phrase, stop phrases, filler rejection
+     |
+     v
+ OpenAI-compatible streaming LLM (SSE)
+     |   up to 5 LLM rounds; final round forbids tool calls
+     +--> built-in tools
+     +--> MCP servers over stdio
+     |
+     v
+ sentence splitter -> TTS: Supertonic 3 -> Silero -> Piper
+     |
+     v
+ rodio playback -> WASAPI
+     |
+     +--> AudioDuckGuard: lower other active sessions, restore exact volumes on drop
+```
+
+### Design invariants
+
+| Area | Behavior |
+| --- | --- |
+| Capture | cpal stream stays open; mono downmix then anti-aliased resampling to 16 kHz. |
+| Wake | Only complete VAD segments reach STT; wake phrases are matched from text, not an acoustic model. |
+| STT | GigaAM-v4 through `tools/audio-cpp/audiocpp_cli.exe`; Qwen3-ASR via `sherpa-onnx` is a fallback and can be compiled out. |
+| LLM | SSE streaming, at most 5 LLM rounds with the final round forbidding tool calls, duplicate tool calls suppressed, history compacted to 24 dialogue messages plus a tool summary. |
+| Streaming quirks | DeepSeek DSML tool calls returned as plain text are parsed and stripped before TTS. |
+| TTS | Synthesis and playback are separate threads with a bounded look-ahead queue (8); sentence N+1 is synthesized while sentence N plays. |
+| Barge-in | A generation counter invalidates queued and in-flight TTS; playback stops without waiting for synthesis to drain. |
+| Windows calls | Win32, registry, clipboard, screen capture, `sysinfo`, and SoundVolumeView work runs off async workers. |
+| Console windows | Background helpers are spawned with `CREATE_NO_WINDOW`; GUI apps stay visible. |
+
+Key crates: `tokio`, `reqwest`, `cpal`, `webrtc-vad`, `rodio`, `rusqlite`,
+`rmcp`, `windows`/`windows-sys`, `arboard`, `sysinfo`, and optional
+`sherpa-onnx`.
+
+---
+
+## 2. Capabilities
+
+### Voice loop
+
+- **Wake word** — configurable phrases (`WAKE_WORDS`), matched after
+  transliteration, optional leading fillers, and one-edit tolerance for words
+  longer than three characters. Cyrillic and Latin spellings of the same phrase
+  match the same configured word.
+- **Complete-utterance STT** — the wake listener cuts speech on VAD silence and
+  transcribes the whole segment. There is no partial recognition.
+- **Continuous chat** — after an answer, a follow-up window opens without the
+  wake word for `WAKE_TIMEOUT_SECS`; silence returns to wake-word listening.
+- **Barge-in** — while JARVIS is speaking, the wake listener stays active.
+  The wake phrase or a stop phrase interrupts playback; a different command is
+  queued as the next user turn.
+- **Manual mode** — `Enter` records from the microphone until `Enter`; at the
+  main prompt, `q`/`Q`/`Esc` quits. `Enter`/`Esc`/`Space` interrupts an answer.
+- **Spoken budget** — voice output is capped by `TTS_MAX_SENTENCES` and
+  `TTS_MAX_CHARS`; explicit detail requests raise the budget to at least 8
+  sentences / 1,200 characters. The console always receives the full text.
+
+### LLM, tools, and vision
+
+- Any OpenAI-compatible chat endpoint: OpenCode, OpenAI, DeepSeek, OpenRouter,
+  Ollama, LM Studio, and similar. `LLM_URL` takes precedence over
+  `OPENCODE_BASE_URL`; `LLM_API_KEY` may be empty for local endpoints.
+- Streaming SSE with tool calls, a five-round LLM loop, duplicate-call
+  suppression, and a final `tool_choice: none` round so every turn ends with an
+  answer.
+- Optional separate vision endpoint (`VISION_URL`, `VISION_MODEL`,
+  `VISION_API_KEY`). `see_screen` captures the active window or primary screen,
+  downscales to 1280 px wide, encodes JPEG at quality 80, and sends it as a
+  base64 data URL.
+- Live system prompt: `system_prompt.txt` is re-read on every turn; the
+  compiled-in copy is only a fallback. `{now}` is replaced with local time.
+
+### Windows media and Spotify
+
+- **WASAPI ducking** — `AudioDuckGuard` lowers every active render session
+  except JARVIS's own during a turn, then restores the exact original volumes.
+  Controlled by `AUDIO_DUCK_ENABLED` and `AUDIO_DUCK_LEVEL`.
+- **SMTC media control** — read the current track and control play/pause,
+  next/previous through the Windows Global System Media Transport Controls API.
+- **Spotify CLI** — `sp.cmd` drives search/play, playlists, playlist tracks,
+  curated sets, queue, devices, and playback control. The `play_set` tool
+  validates candidate tracks and supports artist sets, mood briefs, queue-only
+  planning, and era filters.
+- **Spotify AI DJ over ADB** — `spotify_ai_dj_prompt` drives the real Spotify
+  Android client in an emulator/device via `adb` + UIAutomator, because DJ text
+  prompts are client-only. It falls back to the Spotify CLI for prompt requests
+  when ADB is unavailable. `play_on_pc` transfers playback back to the desktop.
+- **Audio routing** — `audio_output` uses SoundVolumeView to list render
+  devices and set the default for the whole system or a specific process.
+
+### Windows PC control
+
+- **`open_app`** — configured aliases in `apps.json` have priority, then
+  Windows `App Paths` registry entries (HKLM and HKCU), then Start Menu `.lnk`
+  shortcuts. Partial and misspelled names are fuzzy-matched; an empty name or
+  `list` returns available apps. Discovery is bounded and runs in
+  `spawn_blocking`.
+- **`window_control`** — `active`, `list`, `focus`, `minimize`, `maximize`,
+  `restore`, and `close` by title or process substring. Visible, titled,
+  non-tool windows are enumerated; ambiguous matches are reported instead of
+  guessed. `close` posts `WM_CLOSE` and is only used on an explicit user
+  request.
+- **`clipboard`** — read or write text through `arboard`.
+- **`system_info`** — CPU usage and core count, RAM used/total, free/total
+  space per volume, and top-5 processes by memory and CPU through `sysinfo`.
+
+### Memory, notes, and reminders
+
+- SQLite database at `JARVIS_DB_PATH` (default `data/jarvis.db`) with WAL and a
+  5-second busy timeout.
+- Tables: `memories`, `notes`, `reminders`.
+- The 12 most recent memories are injected into the system prompt each turn.
+- Voice mode polls due reminders once per second; due reminders are claimed
+  atomically so they fire exactly once. Reminders are spoken with ducking
+  active and the wake listener paused.
+
+### Web, files, and shell
+
+- `web_search` — optional Bright Data SERP (5 s timeout, cooldown on
+  auth/server errors), then DuckDuckGo and Bing in parallel, Google News for
+  news queries, and Wikipedia for encyclopedic queries. Results are cached for
+  5 minutes; Bright Data returns up to six entries, fallback lists are capped
+  at five.
+- `fetch_page` — HTTP/HTTPS only, 10 s timeout, 512 KiB download cap, strips
+  scripts/styles/comments, returns up to ~6,000 characters.
+- `get_weather` — Open-Meteo geocoding and current conditions; `get_time` —
+  local date/time.
+- File tools are confined to `JARVIS_TOOL_ROOT` (default `%USERPROFILE%`):
+  `read_file` returns up to 20,000 characters, `write_file` is capped at
+  100 KB, and `list_dir` lists only inside the root.
+- `run_command` runs through `cmd.exe` with UTF-8 code page, a 30 s timeout,
+  and a small dangerous-command block list. `open_url` accepts only HTTP/HTTPS.
+
+### MCP
+
+- `rmcp` client with stdio child-process transport.
+- Servers are loaded from `mcp.json` when MCP initializes: the voice loop,
+  `--ask`, or `--wav`. `servers` and `mcpServers` are both accepted.
+- Tools are exposed as `mcp__<server>__<tool>` (sanitized, truncated to 64
+  characters, collision suffix `_2`, `_3`, ...). Output is capped at 20,000
+  characters.
+- Per-server fields: `command`, `args`, `env` (`${VAR}` expansion),
+  `startupTimeoutSecs` (default 45), `callTimeoutSecs` (default 30),
+  `allowedTools`, and `disabled`.
+- Startup diagnostics go to stderr: `MCP <name>: N tools` on success,
+  `MCP <name>: <error>` on failure.
+
+### Personal overrides
+
+The repository keeps personal data out of source:
+
+| File | Purpose |
+| --- | --- |
+| `aliases.json` | Gitignored. ASR regex replacements and local playlist aliases. Loaded once; missing or invalid files disable the overrides. |
+| `user_context.txt` | Gitignored. Free-form personal instructions appended to the system prompt on every turn. |
+| `.env` | Gitignored. Local configuration and keys. |
+| `mcp.json` | Gitignored. Local MCP server configuration. |
+
+`system_prompt.txt` is tracked and can be edited while JARVIS runs.
+`apps.json` is a tracked alias template and can be replaced locally.
+
+### Built-in tool reference
+
+| Tool | Purpose |
+| --- | --- |
+| `web_search` | Fresh web/news results with provider fallbacks and cache. |
+| `fetch_page` | Full readable page text for a URL. |
+| `get_weather` | Current weather for a city via Open-Meteo. |
+| `get_time` | Current local date and time. |
+| `open_app` | Launch an app/URI/URL with registry and Start Menu discovery. |
+| `window_control` | Inspect, focus, minimize, maximize, restore, or close windows. |
+| `clipboard` | Read or write clipboard text. |
+| `system_info` | CPU, RAM, disks, and top processes. |
+| `see_screen` | Answer a question about the active window or screen. |
+| `play_music` | Play a track, artist, or album through Spotify. |
+| `play_playlist` | Play a named Spotify playlist. |
+| `play_playlist_track` | Play a specific track from a named playlist. |
+| `play_set` | Build and validate a curated Spotify set. |
+| `spotify_queue` | Add to or list the Spotify queue. |
+| `spotify_control` | Pause/resume/next/previous/volume/shuffle/repeat/seek/current and client modes. |
+| `spotify_dj` | Natural-language mood request through the Spotify CLI. |
+| `spotify_ai_dj_prompt` | Real Spotify AI DJ prompt through ADB. |
+| `spotify_devices` | List or transfer Spotify Connect playback. |
+| `media_control` | SMTC now-playing and transport control for any player. |
+| `audio_output` | List render devices or set system/app output. |
+| `read_file` | Read a text file under `JARVIS_TOOL_ROOT`. |
+| `write_file` | Create or replace a text file under `JARVIS_TOOL_ROOT`. |
+| `list_dir` | List a directory under `JARVIS_TOOL_ROOT`. |
+| `run_command` | Run a shell command with a 30 s timeout. |
+| `open_url` | Open an HTTP/HTTPS URL in the default browser. |
+| `memory` | Save, search, list, or delete durable user memories. |
+| `notes` | Add, list, complete, or delete voice notes. |
+| `timers` | Set timers/reminders, list them, or cancel by id. |
+| `mcp__*` | Dynamically exposed MCP server tools. |
+
+---
+
+## 3. Project Structure
+
+```text
+jarvis-rs/
+├── src/
+│   ├── main.rs             # CLI, voice loop, wake/continuous/barge-in, prompt assembly
+│   ├── config.rs           # env loading, runtime path resolution, masked config report
+│   ├── audio.rs            # cpal capture, anti-aliased resampler, WAV I/O, diagnostics
+│   ├── wake.rs             # always-on VAD listener, STT worker, wake phrase matching
+│   ├── stt.rs              # GigaAM-v4 CLI, Qwen3-ASR fallback, ASR cleanup
+│   ├── tts.rs              # worker threads, Supertonic/Silero/Piper, prefetch, interrupts
+│   ├── llm.rs              # streaming SSE, tool calls, DSML parser, vision request
+│   ├── tools.rs            # tool schemas and implementations
+│   ├── pc_control.rs       # apps, windows, clipboard, system info
+│   ├── vision.rs           # GDI screen/window capture and JPEG encoding
+│   ├── memory.rs           # SQLite memories, notes, reminders
+│   ├── windows_media.rs    # WASAPI ducking and SMTC media control
+│   ├── mcp.rs              # rmcp client registry and server lifecycle
+│   ├── aliases.rs          # aliases.json loading
+│   ├── audio_output.rs     # SoundVolumeView device routing
+│   └── android_dj.rs       # ADB + UIAutomator Spotify AI DJ bridge
+├── scripts/
+│   └── agent-check.ps1     # fmt, clippy, release tests, release build, --config
+├── supertonic_worker.py    # persistent Supertonic 3 TTS worker
+├── silero_worker.py        # persistent Silero v5 TTS worker
+├── tts_text.py             # shared Russian text normalization for TTS workers
+├── system_prompt.txt       # live persona and tool rules
+├── apps.json               # app alias map
+├── mcp.example.json        # MCP server configuration template
+├── aliases.example.json    # ASR/playlist override template
+├── user_context.example.txt # personal context template
+├── .env.example            # configuration template
+├── run.cmd                 # release launcher
+└── docs/TESTING.md         # manual runtime test checklist
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `main` | Hand-rolled CLI, voice state machine, TTS limiter, reminder loop, system prompt assembly. |
+| `config` | Clamps and defaults for every environment variable; resolves relative runtime files; masks secrets for `--config`. |
+| `audio` | Captures F32/I16/U16 devices, downmixes, resamples with a second-order Butterworth low-pass, writes/reads 16 kHz WAVs. |
+| `wake` | Owns the cpal stream, VAD segmenter, bounded STT job queue, wake/filler/stop matching, barge-in event channel. |
+| `stt` | GigaAM-v4 subprocess (`audiocpp_cli`), optional Qwen3-ASR `sherpa-onnx` engine, hallucination filter, built-in and `aliases.json` corrections. |
+| `tts` | Synthetic speech workers and prefetch playback; Supertonic -> Silero -> Piper fallback; English Piper for Latin-only sentences; generation-based cancel. |
+| `llm` | OpenAI-compatible SSE client, tool-call accumulation, DSML fallback parser, vision payload, history compaction. |
+| `tools` | Tool registry, web search providers, Spotify CLI, file/shell tools, memory tools, screen capture entry point. |
+| `pc_control` | Start Menu/registry discovery, fuzzy app ranking, window enumeration/actions, clipboard, `sysinfo` snapshot. |
+| `vision` | GDI capture, BGRA -> RGBA, downscale to 1280 px, JPEG quality 80, base64. |
+| `memory` | SQLite schema, CRUD, atomic reminder claim, local time parsing. |
+| `windows_media` | MTA COM worker for WASAPI session ducking and SMTC sessions. |
+| `mcp` | Loads `mcp.json`, spawns servers, lists tools, routes calls with per-server timeouts. |
+| `aliases` | Parses `aliases.json` once and exposes ASR rules and playlist aliases. |
+| `audio_output` | SoundVolumeView CSV parsing and `SetDefault`/`SetAppDefault`. |
+| `android_dj` | ADB device check, UIAutomator XML parsing, taps and text entry for Spotify AI DJ. |
+
+---
+
+## 4. Prerequisites & Build
+
+### Platform
+
+- Windows 11 x64.
+- Rust stable with edition 2024 support.
+- Visual Studio Build Tools with the MSVC toolchain (required by the bundled
+  SQLite build and native dependencies).
+- PowerShell 5.1+ for `scripts/agent-check.ps1`; `run.cmd` is a batch launcher.
+- Python 3 virtual environments for the Supertonic and Silero workers when
+  those engines are used.
+
+The native Windows APIs used here (WASAPI, SMTC, GDI, registry, window
+messages) are not portable; this is a Windows-only build.
+
+### Features
+
+| Build | Command | Notes |
+| --- | --- | --- |
+| Default | `cargo build --release` | Includes `qwen-fallback` and `sherpa-onnx`. |
+| GigaAM only | `cargo build --release --no-default-features` | Qwen3-ASR fallback is compiled out; GigaAM must be available. |
+
+### Runtime assets
+
+`tools/`, `models/`, `supertonic-venv/`, `silero-venv/`, and `data/` are
+gitignored. Paths are resolved relative to the working directory, executable
+directory, repository root, or (in development) the compile-time manifest
+directory.
+
+| Asset | Default path / command | Used by |
+| --- | --- | --- |
+| GigaAM CLI | `tools/audio-cpp/audiocpp_cli.exe` | `stt`, `wake` |
+| GigaAM GGUF | `models/gigaam-v4-audiocpp/gigaam-v4-rnnt-q8_0.gguf` | `stt`, `wake` |
+| Qwen3-ASR model | `models/qwen3-asr-1.7b-int8/` (`conv_frontend.onnx`, `encoder.int8.onnx`, `decoder.int8.onnx`, `tokenizer/`) | optional STT fallback |
+| Supertonic venv | `supertonic-venv/Scripts/python.exe` | `supertonic_worker.py` |
+| Silero venv | `silero-venv/Scripts/python.exe` | `silero_worker.py` |
+| Piper | `tools/piper/piper/piper.exe` + `models/ru_RU-irina-medium.onnx`, `models/en_US-lessac-medium.onnx` | TTS fallback |
+| SoundVolumeView | `tools/soundvolumeview/SoundVolumeView.exe` | `audio_output` only |
+| Spotify CLI | `sp.cmd` on `PATH` or in the working directory | Spotify tools |
+| ADB | `adb` on `PATH` or `ADB_BIN` | Spotify AI DJ |
+
+Supertonic 3 is a persistent Python worker (44.1 kHz output; 10 voices and 31
+languages). Silero is a persistent v5_ru worker with an optional English model.
+Piper is invoked per sentence. `tts_text.py` normalizes digits, dates, and Latin
+text for the Russian workers.
+
+### Build and run
 
 ```powershell
-cd C:\Users\YourName\jarvis-rs
-cargo run --release
+cargo build --release
+.\target\release\jarvis-rs.exe --config
+.\target\release\jarvis-rs.exe
+# or
+.\run.cmd
 ```
 
-Или двойным кликом `run.cmd`.
+---
 
-Управление: скажи **«Джарвис»** — ассистент проснётся и примет следующую фразу
-без Enter. После ответа можно продолжить говорить без wake word
-(`CONTINUOUS_CHAT=1`). **Enter** остаётся ручным режимом: начать говорить / стоп.
-Пока ассистент говорит, **Enter / Space / Esc** или голосом **«Джарвис, стоп» /
-«стоп»** прерывают ответ мгновенно. **Q** — выход; **Esc** — отмена ожидания
-команды.
+## 5. CLI Reference
 
-## Wake word (фоновое прослушивание)
+CLI parsing is hand-rolled and positional. Most flags are only recognized as
+the first argument; `--ask` is the exception and may appear anywhere in the
+argument list.
 
-Wake word работает всегда, пока открыт голосовой цикл. Микрофон открывается
-один раз в отдельном потоке, поэтому перезапуска записи после каждого ответа нет.
+| Flag | Arguments | Behavior |
+| --- | --- | --- |
+| `--config` | none | Print the resolved configuration with keys masked as `<set>`/`<unset>`, then exit. |
+| `--ask` | `<question...>` | Run one LLM turn with tools and MCP, print the answer, no TTS. |
+| `--wav` | `[path]` (default `test.wav`) | Transcribe a WAV, run one LLM turn with MCP, print both sides. |
+| `--stt-bench` | `<wav...>` | Warm up STT, transcribe each file, print latency and text. |
+| `--stt` | `[path]` (default `test.wav`) | Transcribe one WAV. |
+| `--wake-test` | `[path]` (default `test.wav`) | Segment a WAV and print wake/command matches. |
+| `--tts-bench` | `<sentence...>` | Warm up TTS, synthesize each argument as a separate sentence, print total time. |
+| `--tts-test` | none | Warm up, speak a long test phrase, stop mid-playback, print stop latency. |
+| `--say` | `<text...>` | Speak the text and exit. |
+| `--monitor` | `[seconds]` (default `10`) | Live microphone level meter. |
+| `--scan` | `[seconds]` (default `1`) | Record each input device briefly and report peak/RMS. |
+| `--record` | `[seconds] [path]` (defaults `3`, `rec.wav`) | Write a diagnostic WAV from the selected microphone. |
+| `--tool-search` | `<query...>` | Call `web_search` directly and print the tool result. |
+| `--http-test` | `[url]` | Send a GET request with the browser user agent and print the status. |
 
-Как это устроено:
+There is no separate `--mcp-test` flag in the current code. Use `--ask` or
+`--wav` to initialize MCP servers and watch stderr for `MCP <name>: N tools`
+or `MCP <name>: <error>`.
 
-1. `cpal` непрерывно пишет 16 кГц моно.
-2. WebRTC VAD режет поток на фразы (старт после 60 мс речи, конец после
-   `WAKE_SILENCE_MS` тишины).
-3. Закрытый сегмент целиком уходит в **GigaAM-v4 e2e RNN-T** (ru/en). Никакого
-   потокового распознавания и промежуточных подсказок нет: текст появляется
-   только после паузы.
-4. Если в тексте есть wake word, команда сразу уходит в LLM. Если сказано
-   только wake word, ассистент ждёт следующую фразу.
-5. Whisper не используется; Qwen3-ASR остаётся только аварийным fallback.
+### Interactive controls
 
-Слова не зашиты в акустическую модель: `WAKE_WORDS` — обычный список фраз.
-`Джарвис` и `Jarvis` сравниваются после транслитерации, поэтому неважно, как
-GigaAM запишет имя — кириллицей или латиницей. Опечатка в один символ
-допускается, но короткие слова должны совпадать точно.
+| Context | Keys | Action |
+| --- | --- | --- |
+| Main prompt | `Enter` | Record manually until the next `Enter`. |
+| Main prompt | `q`, `Q`, `Esc` | Quit. |
+| Manual recording | `Enter` | Stop recording and transcribe. |
+| Manual recording | `q`, `Q`, `Esc` | Cancel recording. |
+| Waiting for a wake command | `Enter`, `Esc` | Cancel the command window. |
+| Waiting for a wake command | `q`, `Q` | Quit. |
+| Answer playback | `Enter`, `Esc`, `Space` | Interrupt the answer. |
 
-```ini
-WAKE_ENABLED=1
-CONTINUOUS_CHAT=1
-BARGE_IN=1
-WAKE_WORDS=джарвис,jarvis
-WAKE_BEEP=0
-WAKE_SILENCE_MS=700
-WAKE_TIMEOUT_SECS=8
-WAKE_MIN_RMS=0.01
-WAKE_DEBUG=0
-```
-
-- `WAKE_WORDS` — фразы через запятую или точку с запятой. Можно указать
-  несколько вариантов: `джарвис,jarvis,эй джарвис`.
-- `CONTINUOUS_CHAT=1` — после ответа ассистент ещё `WAKE_TIMEOUT_SECS` секунд
-  слушает **без wake word**. Можно просто продолжить разговор. Если тишина —
-  возвращается к режиму wake word. Для старого поведения поставь `0`.
-- `BARGE_IN=1` — микрофон слушает и во время ответа: «Джарвис» или «стоп/хватит»
-  останавливают TTS и LLM. Шумовой порог отсекает тишину и тихую музыку; на
-  громких колонках без эхоподавления всё ещё возможны ложные срабатывания,
-  тогда `BARGE_IN=0` или наушники.
-- `WAKE_SILENCE_MS=700` — сколько тишины считать концом фразы. 700 мс не
-  режет команду на коротких паузах; 550 мс было быстрее, но рвало фразы.
-- Командное окно продлевается, пока VAD слышит речь, поэтому 8 секунд — это
-  тишина, а не общий лимит на фразу. Короткие «м», «э», «ну» не уходят в LLM:
-  окно остаётся открытым, и следующая фраза распознаётся целиком.
-- `WAKE_MIN_RMS=0.01` — нижний порог громкости. Тихая музыка, шум комнаты и
-  случайные блипы (RMS 0.001–0.008) не запускают распознавание и не
-  превращаются в «Редактор субтитров…».
-- `WAKE_BEEP=0` — короткий сигнал после wake word выключен по умолчанию: он
-  попадал в VAD и мог закрыть командное окно. Включай `1`, только если он не
-  мешает распознаванию.
-- `WAKE_DEBUG=1` — печатать VAD-сегменты, RMS и распознанный текст.
-
-Проверить wake-пайплайн без микрофона:
+### Examples
 
 ```powershell
-jarvis-rs --wake-test C:\path\to\phrase.wav
+.\target\release\jarvis-rs.exe --config
+.\target\release\jarvis-rs.exe --ask "What is the active window and how much RAM is free?"
+.\target\release\jarvis-rs.exe --stt-bench .\your-recording.wav
+.\target\release\jarvis-rs.exe --wake-test .\your-wake-recording.wav
+.\target\release\jarvis-rs.exe --tts-bench "First sentence." "Second sentence."
+.\target\release\jarvis-rs.exe --monitor 5
 ```
 
-Команда прогоняет WAV через тот же VAD, GigaAM и матчер. В выводе видно каждый
-сегмент, его STT и найденную команду.
-
-GigaAM работает как CLI с mmap-моделью (~0.25 с на вызов), фоновых
-`whisper-server` больше нет. Если микрофон замолчал, слушатель перезапускается сам.
-
-### Непрерывный диалог и распознавание после паузы
-
-При `CONTINUOUS_CHAT=1` цикл выглядит как голосовой чат:
-
-1. Сказал «Джарвис» — попал в режим слушания.
-2. Говоришь команду; VAD ждёт паузу, затем GigaAM распознаёт **всю фразу
-   целиком** и отправляет её в LLM. Промежуточного текста в консоли больше
-   нет — только финальный результат после паузы.
-3. Ответ генерируется потоком; TTS начинает звучать с первого полного
-   предложения, не дожидаясь конца ответа. Внутри предложения пауз нет —
-   дробление по запятым убрали.
-4. После ответа снова открыто окно на `WAKE_TIMEOUT_SECS` секунд — можно
-   говорить без «Джарвис». Перед открытием окна есть 350 мс паузы, чтобы
-   микрофон не поймал хвост собственной озвучки. Если не сказал ничего —
-   возврат к wake word.
-
-В модель отправляется **финальная** фраза после паузы, а не каждое слово
-черновика. Иначе незаконченные команды и tool-calls (`play_music`,
-`audio_output`) рвались бы на середине.
-
-При `BARGE_IN=1` микрофон продолжает слушать во время ответа. Перебить можно
-словом «Джарвис» или коротким «стоп / хватит / замолчи / тихо». TTS останавливается
-в течение ~50 мс, LLM-стрим прерывается, и JARVIS ждёт команду. Без
-эхоподавления громкие колонки могут ложно сработать на собственную озвучку;
-если это мешает — `BARGE_IN=0` или наушники. Очередь старого аудио очищается.
-
-Если wake word «сработал только в начале», проверь: при `BARGE_IN=1` он должен
-слышать и во время ответа; если нет — `WAKE_DEBUG=1` покажет `barge-in listening`
-и VAD-сегменты. Дождись паузы в озвучке и скажи «Джарвис, стоп» или просто
-«стоп». Для диагностики также помогает `CONTINUOUS_CHAT=0`.
-
-## Голос
-
-Сейчас по умолчанию — **Supertonic 3, голос `M3`** (глубокий мужской):
-~99M параметров, ONNX на CPU, 44.1 кГц, без VRAM, около 0.4–0.55 ГБ RAM. На
-этой машине синтез идёт примерно в 5–6 раз быстрее реального времени
-(RTF ~0.17). Модель первый раз скачивается в `~/.cache/supertonic3/` (~400 МБ).
-Это заметно живее Silero/Piper, но всё ещё не полноценный клон живого человека.
-
-Старый голос **Silero v5_ru `baya`** остался и включается одной строкой.
-
-Перед синтезом текст нормализуется: числа, даты и проценты читаются словами
-(`7.42` → «семь точка сорок два», `18 ноября 2026` → «восемнадцатого ноября две
-тысячи двадцать шестого», `192.168.0.1` → «... точка ...»), сокращения
-раскрываются (`60 км/ч` → «шестьдесят километров в час», `240 Гц` → «двести
-сорок герц», `0,03 мс` → «ноль целых ноль три миллисекунды», `350 Вт` →
-«триста пятьдесят ватт»), латиница транслитерируется (`The Weeknd` → «зэ
-уикенд», `Blinding Lights` → «блайдинг лайтс»). Чисто английские фразы идут в
-английскую ветку Supertonic; для Silero/Piper — в Piper `en_US-lessac-medium`.
-Озвучивается максимум 2 предложения или ~300 символов ответа — полный текст
-всегда остаётся в консоли.
-
-Провайдеры:
-
-```ini
-TTS_ENGINE=supertonic   # Supertonic 3, M3, CPU ~0.5 ГБ RAM
-# TTS_ENGINE=silero     # Silero v5_ru baya, CPU
-# TTS_ENGINE=piper      # Piper ru_RU-irina, самый лёгкий
-TTS_MAX_SENTENCES=2
-TTS_MAX_CHARS=300
-```
-
-`TTS_MAX_SENTENCES` и `TTS_MAX_CHARS` ограничивают озвучку обычного ответа
-(по умолчанию 2 предложения / 300 символов). Если в запросе есть «подробно»,
-«подробнее», «полностью», «целиком», «детально» или «перечисли», лимит
-автоматически поднимается до 8 предложений / 1200 символов. Markdown и длинные
-URL вычищаются перед синтезом (важно для Piper, у которого нет Python-
-нормализации). Barge-in останавливает текущую фразу и инвалидирует очередь
-синтеза через generation-счётчик, не дожидаясь её. В голосовом режиме каждый
-ход печатает `[perf] llm_ttft=...ms tts_first=...ms total=...ms interrupted=...`.
-
-Настройки Supertonic:
-
-```ini
-SUPERTONIC_PYTHON=supertonic-venv/Scripts/python.exe
-SUPERTONIC_SCRIPT=supertonic_worker.py
-SUPERTONIC_VOICE=M3      # M1–M5 мужские, F1–F5 женские
-SUPERTONIC_LANG=ru
-SUPERTONIC_SPEED=1.0
-SUPERTONIC_STEPS=8       # 5 быстрее, 10–12 качественнее
-```
-
-Ошибки handshake/синтеза Supertonic и Silero включают последние строки stderr
-Python-воркера, поэтому причина падения видна прямо в консоли. Фоновые
-helper-процессы (`sp.cmd`, Piper, воркеры, `cmd /C start`) на Windows
-запускаются без окна консоли.
-
-Установка Supertonic (один раз):
-
-```powershell
-python -m venv supertonic-venv
-.\supertonic-venv\Scripts\python.exe -m pip install supertonic
-```
-
-Модель Supertonic 3 — OpenRAIL-M, код MIT. Проект архивирован в 2026 году, но
-веса и Python-пакет продолжают работать; для более «живого» и поддерживаемого
-варианта смотри Qwen3-TTS ниже.
-
-Сравнить голоса можно на готовых WAV:
-`C:\Users\YourName\Music\jarvis-tts-samples` — `silero_baya_*.wav`,
-`piper_irina_*.wav`, `supertonic_M1_*.wav`, `supertonic_M2_*.wav`,
-`supertonic_M3_*.wav`, `supertonic_M4_*.wav`, `supertonic_M5_*.wav`,
-`supertonic_F1_*.wav`.
-
-Если Supertonic не установлен или упал, JARVIS автоматически откатывается на
-Silero, а потом на Piper.
-
-### Что ещё есть под <1 ГБ
-
-- **Supertonic 3** — 99M, CPU, ~0.4–0.55 ГБ RAM, 31 язык, 10 голосов; выбран
-  сейчас.
-- **Kokoro-RU** — 82M, CPU, ~0.56 ГБ RAM, 3 русских голоса; звучит живее Piper,
-  но stress/ударения иногда ошибаются, весит ~310 МБ.
-- **Tiny Vanya** — 36M, 150 МБ на голос, CPU, русский + английский, очень
-  быстрый; качество ниже Kokoro, зато почти не ест ресурсы.
-- **Qwen3-TTS 0.6B Q5** — ~0.99 ГБ VRAM в GGUF-сборке speech.cpp, Apache 2.0,
-  русский, 9 готовых голосов, streaming; звучит наиболее «живо» из этого
-  списка, но требует отдельный C++/GGUF-рантайм.
-- **Chatterbox Multilingual V3** — 0.5B, очень выразительный, MIT, но ~3–4 ГБ
-  VRAM; под лимит «меньше гига» не проходит.
-- **Qwen3-TTS 1.7B** — ~4–6 ГБ VRAM, ещё качественнее, но уже другой класс.
-
-Если нужен максимально живой голос при ~1 ГБ VRAM — следующим шагом можно
-подключить Qwen3-TTS 0.6B через speech.cpp; если важнее не трогать GPU —
-Supertonic остаётся лучшим практичным вариантом.
-
-## Микрофон и языки
-
-Запись проверяется по RMS, а не по одиночному пику: щелчок клавиши или шум
-комнаты больше не считается речью. Тихий, но реальный голос мягко
-нормализуется (не более x6), тишина не усиливается никогда.
-
-И wake word, и команды идут через **GigaAM-v4 e2e RNN-T** (ru/en, Q8_0
-GGUF, 258 МБ): WebRTC VAD режет поток по паузе, и готовый 16 кГц WAV целиком
-уходит в `audiocpp_cli`. Потокового распознавания нет — текст появляется только
-после закрытия сегмента. Модель отдаёт текст с пунктуацией и заглавными, хорошо
-слышит русские имена и работает ~0.25 с на фразу. Whisper не используется;
-Qwen3-ASR остаётся только fallback'ом (`STT_FALLBACK_QWEN=1`).
-`QWEN_ASR_LANGUAGE=Russian` — язык fallback'а по умолчанию; пустое значение
-включает автоопределение.
-
-Qwen3-ASR и `sherpa-onnx` можно не собирать вообще — feature `qwen-fallback`
-включена по умолчанию, поэтому обычная сборка ничего не меняет:
-
-```powershell
-cargo check --no-default-features
-cargo build --release --no-default-features
-```
-
-Без feature GigaAM работает как обычно; если она недоступна, STT вернёт ошибку
-с подсказкой пересобрать с `qwen-fallback`. Это ускоряет сборку и убирает
-зависимость от `sherpa-onnx`.
-
-Если нужен не только ru/en, а 21 язык (kk, ky, uz, be, de, fr, es и т.д.) —
-можно переключиться на GigaAM Multilingual-v2 e2e RNN-T Q8 (828 МБ, примерно
-в 3 раза медленнее). Для текущего сценария ru/en v4 — лучший баланс.
-
-Хотwords отключены: на тишине и шуме Qwen иногда декодировал сам список
-вместо речи. Универсальные ослышки техники исправляет regex-фильтр `fix_asr`;
-личные имена и алиасы берутся из необязательного `aliases.json` (см. ниже).
-WebRTC VAD + RMS-порог `WAKE_MIN_RMS` не пускают в модель тишину, тихую музыку
-и короткие блипы, а `stt.rs` фильтрует известные стоковые фразы и зацикливания.
-
-Если уровень микрофона стоит на нуле — проверь входы:
-
-```powershell
-jarvis-rs --scan 1
-jarvis-rs --monitor 15
-```
-
-`--monitor` показывает живой уровень: говори и смотри, двигаются ли полоски.
-Устройство с сигналом помечается `<-- signal`. Выбор микрофона — по части имени
-в `.env`:
-
-```ini
-JARVIS_INPUT_DEVICE=your_microphone
-```
-
-GigaAM-v4 сам различает русский и английский; `GIGAAM_LANGUAGE=auto` (можно
-жёстко задать `ru` или `en`). Язык Qwen-fallback'а — `QWEN_ASR_LANGUAGE=Russian`.
-Для проверки файла:
-
-```powershell
-jarvis-rs --wav file.wav
-```
-
-Модель видит только VAD-сегмент с реальной речью, поэтому шум и тишина не
-попадают в декодер.
-
-## Режимы
-
-```powershell
-jarvis-rs --config                # показать, что реально загрузилось из .env
-jarvis-rs --ask "вопрос"          # текстовый ответ, без микрофона и озвучки
-jarvis-rs --stt test.wav          # только распознать файл (GigaAM-v4)
-jarvis-rs --stt-bench a.wav b.wav # распознать несколько WAV и показать время каждого
-jarvis-rs --wake-test test.wav    # проверить VAD + wake word на WAV, без микрофона
-jarvis-rs --wav test.wav          # распознать файл и ответить
-jarvis-rs --say "текст"           # проверить синтез и воспроизведение
-jarvis-rs --tts-bench "фраза 1" "фраза 2" # проверить префетч TTS на нескольких фразах
-jarvis-rs --tool-search "запрос"  # проверить веб-поиск
-```
-
-## Что под капотом
-
-| Слой | Решение |
-|---|---|
-| Запись | `cpal`, 16 кГц моно WAV, VAD-гейт и мягкая нормализация только реальной речи |
-| Wake word | фоновая запись + WebRTC VAD + **GigaAM-v4 e2e RNN-T** для детекта любой фразы из `WAKE_WORDS` |
-| Распознавание | **GigaAM-v4 e2e RNN-T** (ru/en, Q8 GGUF) через `audiocpp_cli`; Qwen3-ASR — только fallback; Whisper не используется |
-| Мозг | любой OpenAI-совместимый endpoint (по умолчанию DeepSeek V4.1 Flash через OpenCode Go) |
-| Синтез | **Supertonic 3**, голос **M3**, CPU-only (~0.5 ГБ RAM); Silero/Piper — запасной |
-| Воспроизведение | `rodio`, префетч синтеза следующей фразы во время звучания текущей; прерывание по Enter/Space/Esc за ~50 мс |
-| Поиск | Bright Data SERP (Google, зона `serp_api1`) → DuckDuckGo + Bing + Wikipedia/Google News; версии нормализуются (`7.42а` → `7.42a`); свежие факты, патчи и игровые запросы идут через `web_search` |
-| Погода | Open-Meteo (без ключа, точные данные) |
-| Инструменты | до 2 поисков на вопрос, повторные запросы отсекаются, финальный ответ генерируется всегда |
-| История | только реплики диалога; дампы поиска не переносятся в следующие ходы |
-| Память | SQLite (`JARVIS_DB_PATH`): долговременные факты, заметки, таймеры/напоминания; WAL, база в `.gitignore` |
-| Программы | `open_app`: `apps.json` (приоритетные алиасы) + автообнаружение меню Пуск и Windows App Paths, fuzzy-поиск; пустой запрос — список |
-| Окна | `window_control`: active/list/focus/minimize/maximize/restore/close по части заголовка или имени процесса |
-| Буфер обмена | `clipboard`: read/write UTF-8 текста через `arboard` |
-| Система | `system_info`: CPU %, ядра, RAM, свободное место по дискам, топ-5 процессов по памяти/CPU (`sysinfo`) |
-| Музыка | `sp.cmd`: play, очередь, плейлисты (свои/публичные), треки из плейлиста (включая локальные), альбомы с порогом уверенности, пауза/next/volume/shuffle/repeat/seek, устройства. Подборки: `play_set` → `sp build-set` (кандидаты проверяются, artist-сеты по альбомам). AI DJ: реальные промпты через `spotify_ai_dj_prompt` (ADB + Android-эмулятор/телефон), fallback — `spotify_dj` |
-| Агент | `read_file`, `write_file`, `list_dir`, `run_command` (30 с, блок-лист опасных), `open_url`; корень — `JARVIS_TOOL_ROOT` |
-| Звук | `audio_output`: список устройств, `system` или отдельное приложение → наушники/колонки через SoundVolumeView |
-| Ducking | WASAPI: активные сессии приложения (кроме JARVIS и system sounds) приглушаются на время голосового хода и восстанавливаются до точных исходных значений |
-| Медиа | Windows SMTC: `media_control` (`now_playing`, play/pause/toggle/next/previous); Spotify-команды сначала идут через SMTC, при отсутствии Spotify-сессии — через `sp.cmd` |
-| Зрение | `see_screen`: захват активного окна/экрана, downscale до 1280 px, JPEG → vision LLM (`VISION_*`, fallback на LLM); только по просьбе пользователя |
-| Веб-страницы | `fetch_page`: полный текст http/https-страницы (10 с, 512 КБ, без script/style) вместо одних сниппетов |
-| MCP | официальный `rmcp 3.x`, stdio-серверы из локального `mcp.json` (пример — `mcp.example.json`); инструменты `mcp__server__tool` |
-
-`open_app` больше не требует вручную прописывать каждое приложение: алиасы из
-`apps.json` имеют приоритет, затем сканируются ярлыки меню Пуск и ветки
-`App Paths` реестра, а частичные имена сопоставляются нечётко. Для окон есть
-`window_control` (active/list/focus/minimize/maximize/restore/close), для текста —
-`clipboard` (read/write), для нагрузки — `system_info` (CPU/RAM/диски/топ
-процессов). Все Win32-вызовы выполняются в `spawn_blocking`.
-
-AI DJ — клиентская фича Spotify: публичного API для текстовых промптов нет.
-`spotify_dj` эмулирует запрос — подбирает трек/плейлист по настроению, жанру
-или артисту через Spotify CLI, а ассистент говорит, что диджей принял запрос.
-
-Альбомы: `play_music` с `album=true`; CLI пробует варианты запроса и требует
-уверенного совпадения — иначе честно говорит «не нашёл», а не включает
-случайный альбом. Плейлисты: `play_playlist` → `sp playlist` (включая локальные плейлисты).
-Для приватных плейлистов добавлен scope `playlist-read-private`; после
-`sp login` они тоже будут видны.
-
-Треки из плейлиста: `play_playlist_track(playlist, track)` →
-`sp playlist-track`. Для локальных файлов (`spotify:local:...`) используется
-`context_uri` + `offset.position`, потому что `offset.uri` API отклоняет.
-
-Подборки: `play_set` → `sp build-set`. LLM передаёт 10–20 реальных кандидатов
-`Artist - Title`, инструмент проверяет каждый через Spotify search и
-отбрасывает выдуманные. Для `mode=artist` собирает оригиналы с нескольких
-альбомов (без live/remix/bonus/skit, если их не просили) и играет через
-`PUT /me/player/play {uris}`. `queue_only=true` только добавляет треки в
-очередь, не прерывая текущее воспроизведение; `era=old/new` фильтрует по году
-релиза. Дубли с уже стоящими в очереди треками пропускаются. Это playable
-set/очередь, а не сохранённый плейлист в Spotify; сохранить его можно отдельным
-шагом, если понадобится.
-
-Локальные плейлисты подключаются через `aliases.json`: для каждого плейлиста
-задаются алиасы, и `play_music` с таким алиасом автоматически перенаправляется
-в `play_playlist_track`. Там же задаются STT-исправления имён и произношение
-для TTS; без файла работают только универсальные правила.
-
-Если DeepSeek печатает tool-call разметку `<|DSML|...>` текстом, `llm.rs`
-парсит её в вызов инструмента, убирает из ответа и не озвучивает.
-
-Звук: `audio_output` (`list`/`set`). `target=system` — на всё устройство,
-`target=spotify.exe` — только для приложения. `device` — наушники, колонки
-или точное имя из списка. Если «Speakers» несколько, задай
-`AUDIO_DEVICE_HEADPHONES` / `AUDIO_DEVICE_SPEAKERS` точным
-`Command-Line Friendly ID` из `audio_output list`.
-
-Thinking у модели отключён по умолчанию: `LLM_REASONING_EFFORT=none`, поле
-`reasoning_content` в ответе пустое. Пустое значение переменной убирает
-`reasoning_effort` из запроса целиком.
-
-## Замеры на этой машине
-
-- GigaAM-v4 e2e RNN-T Q8_0 (CPU, Ryzen 7 7800X3D, 8 потоков): **~0.22–0.31 с** на фразу 1–3 с, включая запуск CLI и mmap модели. Пик RSS ~520 МБ, модель 258 МБ.
-- Wake word теперь тоже GigaAM: после паузы `WAKE_SILENCE_MS` (0.7 с) уходит ~0.25 с, итого **~1 с** до «Слушаю…».
-- Qwen3-ASR fallback (если GigaAM недоступен): ~0.9–1.2 с на «Джарвис» и ~2.1–3.0 с на фразу 3–5 с, ~4 ГБ RAM.
-- Тишина и тихая музыка (RMS ниже `WAKE_MIN_RMS`) вообще не доходят до STT.
-- TTS на фразе ~7 с (CPU, без воспроизведения):
-  - **Supertonic 3 M3** (текущий): **~1.4 с**, RTF 0.18. Граф прогревается при старте, поэтому первый ответ не платит лишний ~1.6 с.
-  - **Silero v5 baya**: **~0.20 с** после прогрева, RTF 0.03. Тоже прогревается при старте.
-  - **Piper Irina**: **~0.52 с**, RTF 0.08 (модель грузится на каждую фразу); первый ~1.5 с.
-- Supertonic 3 M3: следующая фраза синтезируется, пока звучит текущая — паузы между
-  предложениями не слышны. Первая фраза ждёт синтез: ~1.4 с у Supertonic, ~0.2 с у Silero.
-- DeepSeek V4.1 Flash: первый токен **~1.2–1.8 с** через шлюз Go.
-- Полный цикл «пауза → GigaAM → первый токен ответа»: **~2.5–4 с**.
-
-Скорость Qwen зависит от `QWEN_ASR_THREADS`: на 8 ядрах/16 потоках оптимум — 12;
-16 потоков медленнее из-за конкуренции с остальными процессами. Готовые библиотеки
-`sherpa-onnx` для Rust собраны только с CPU-провайдером, CUDA требует отдельной
-сборки C++ рантайма.
-
-## Настройка
-
-`system_prompt.txt` — системный промпт. Читается на каждом ходу, поэтому правки
-применяются без пересборки; `{now}` заменяется на текущие дату и время. Если
-файла нет, используется версия, встроенная при сборке.
-
-### Провайдеры LLM
-
-JARVIS говорит с любым OpenAI-совместимым endpoint. `OPENCODE_BASE_URL` — это
-базовый URL без `/chat/completions`; итоговый путь собирается автоматически.
-`LLM_URL` — алиас с приоритетом, если он задан (удобно для не-OpenCode
-провайдеров); `VISION_URL` при отсутствии наследует его.
-
-- OpenCode Go: `https://opencode.ai/inference/go` → `/openai/v1/chat/completions`
-- DeepSeek: `https://api.deepseek.com` → `/v1/chat/completions`
-- OpenAI: `https://api.openai.com/v1` → `/chat/completions`
-- OpenRouter: `https://openrouter.ai/api/v1` → `/chat/completions`
-- Ollama: `http://localhost:11434` → `/v1/chat/completions`
-- LM Studio: `http://localhost:1234/v1` → `/chat/completions`
-
-`LLM_API_KEY` — основной ключ. Пустое значение отключает заголовок
-`Authorization`, поэтому локальные Ollama/LM Studio работают без заглушки.
-Если `LLM_API_KEY` вообще не задан, используется старый `OPENCODE_API_KEY`.
-`JARVIS_MODEL` — имя модели у выбранного провайдера.
-
-`JARVIS_MAX_TOKENS` (по умолчанию `800`), `LLM_TEMPERATURE` (`0.7`) и
-`LLM_REASONING_EFFORT` (`none`) задают параметры генерации. Пустой
-`LLM_REASONING_EFFORT` убирает это поле из JSON-запроса — так удобнее для
-локальных серверов, которые не знают такой параметр. Заголовок
-`x-opencode-session` отправляется только на URL, содержащий `opencode`.
-
-Multimodal-модель для `see_screen` настраивается отдельно:
-`VISION_URL` (иначе `LLM_URL`/`OPENCODE_BASE_URL`), `VISION_MODEL` (иначе
-`JARVIS_MODEL`) и `VISION_API_KEY` (иначе основной LLM-ключ; в `--config`
-показывается только `<set>`/`<unset>`). `see_screen` вызывается только по
-просьбе «что на экране/в окне»; снимок уходит на указанный vision-endpoint.
-`fetch_page` читает полный текст http/https-страницы (10 с, до 512 КБ, без
-script/style) для случаев, когда сниппетов поиска мало.
-
-`.env`:
-
-```ini
-LLM_API_KEY=your_llm_api_key
-OPENCODE_BASE_URL=https://opencode.ai/inference/go
-JARVIS_MODEL=deepseek-v4.1-flash
-JARVIS_MAX_TOKENS=800
-LLM_TEMPERATURE=0.7
-LLM_REASONING_EFFORT=none
-VISION_URL=
-VISION_MODEL=
-VISION_API_KEY=
-STT_ENGINE=gigaam
-STT_FALLBACK_QWEN=1
-GIGAAM_BIN=tools/audio-cpp/audiocpp_cli.exe
-GIGAAM_MODEL=models/gigaam-v4-audiocpp/gigaam-v4-rnnt-q8_0.gguf
-GIGAAM_THREADS=8
-GIGAAM_LANGUAGE=auto
-QWEN_ASR_DIR=models/qwen3-asr-1.7b-int8
-QWEN_ASR_PROVIDER=cpu
-QWEN_ASR_THREADS=8
-QWEN_ASR_MAX_NEW_TOKENS=256
-QWEN_ASR_LANGUAGE=Russian
-QWEN_ASR_DEBUG=0
-WAKE_ENABLED=1
-CONTINUOUS_CHAT=1
-BARGE_IN=1
-WAKE_WORDS=джарвис,jarvis
-WAKE_BEEP=0
-WAKE_SILENCE_MS=700
-WAKE_TIMEOUT_SECS=8
-WAKE_MIN_RMS=0.01
-WAKE_DEBUG=0
-TTS_ENGINE=supertonic
-TTS_MAX_SENTENCES=2
-TTS_MAX_CHARS=300
-SUPERTONIC_PYTHON=supertonic-venv/Scripts/python.exe
-SUPERTONIC_SCRIPT=supertonic_worker.py
-SUPERTONIC_VOICE=M3
-SUPERTONIC_LANG=ru
-SUPERTONIC_SPEED=1.0
-SUPERTONIC_STEPS=8
-PIPER_VOICE=models/ru_RU-irina-medium.onnx
-PIPER_LENGTH_SCALE=0.85
-PIPER_SENTENCE_SILENCE=0.05
-JARVIS_INPUT_DEVICE=your_microphone
-JARVIS_TOOL_ROOT=C:/Users/YourName
-JARVIS_DB_PATH=data/jarvis.db
-ADB_BIN=adb
-ADB_SERIAL=
-SOUNDVOLUMEVIEW_BIN=tools/soundvolumeview/SoundVolumeView.exe
-AUDIO_DEVICE_HEADPHONES=
-AUDIO_DEVICE_SPEAKERS=
-AUDIO_DUCK_ENABLED=1
-AUDIO_DUCK_LEVEL=0.25
-BRIGHTDATA_API_KEY=
-BRIGHTDATA_ZONE=serp_api1
-```
-
-Голоса Piper можно заменить на `ru_RU-dmitri-medium` (мужской) или
-`ru_RU-ruslan-medium`. Скачивать сюда: `models/`.
-
-Важно: в `.env` пути пиши через прямой слэш (`C:/Users/YourName`) или в
-кавычках. Одиночный обратный слэш (`C:\Users\...`) ломает парсер dotenvy —
-строки после него молча не загружаются, и JARVIS остаётся на дефолтном TTS.
-Проверка: `jarvis-rs --config` должен показать `TTS_ENGINE=supertonic` и
-`SUPERTONIC_VOICE=M3`.
-
-`--config` печатает только загруженные значения, а секреты — как `<set>` или
-`<unset>`: `LLM_API_KEY`, `BRIGHTDATA_API_KEY` и `ADB_SERIAL` никогда не
-выводятся в открытом виде.
-
-`AUDIO_DUCK_ENABLED=1` приглушает активные аудиосессии (Spotify, браузер, игры)
-на время голосового хода; `AUDIO_DUCK_LEVEL=0.25` задаёт множитель громкости
-(0.0–1.0). JARVIS и системные звуки не затрагиваются, исходные громкости
-восстанавливаются после ответа или прерывания. Команды Spotify pause/resume/
-next/prev/current и общий инструмент `media_control` используют Windows SMTC,
-поэтому срабатывают мгновенно; если Spotify-сессии нет, Spotify-команды
-откатываются на `sp.cmd`.
-
-Долговременная память, заметки и напоминания хранятся в SQLite по
-`JARVIS_DB_PATH` (по умолчанию `data/jarvis.db`, WAL). Папка `data/` и файлы
-`*.db`, `*.db-wal`, `*.db-shm` добавлены в `.gitignore` — личные записи не
-попадают в репозиторий. Инструменты `memory`, `notes`, `timers` доступны и в
-`--ask`. Фоновый планировщик напоминаний работает только в голосовом режиме:
-раз в секунду он забирает наступившие напоминания и озвучивает
-`Напоминание: <label>`, приглушая фон и временно останавливая wake-listener.
-Одноразовый `--ask` завершается сразу, не дожидаясь таймеров.
-
-`.env`, `system_prompt.txt`, `apps.json`, `mcp.json`, `aliases.json` и
-`user_context.txt` ищутся сначала в текущем каталоге, затем рядом с
-`jarvis-rs.exe`, затем в корне репозитория (если бинарник лежит в `target\debug`
-или `target\release`). Встроенный при сборке путь — только последний fallback для
-разработки, поэтому готовый бинарник можно запускать не из каталога сборки.
-Относительные пути из `.env` (`GIGAAM_BIN`, `JARVIS_APPS` и т. п.) резолвятся по
-тому же порядку.
-
-### Личные настройки: aliases.json и user_context.txt
-
-Оба файла необязательны и в git не попадают; шаблоны лежат рядом:
-`aliases.example.json` и `user_context.example.txt`.
-
-- `aliases.json`:
-  - `asr_replacements` — список `{"pattern": "<regex>", "replacement": "<text>",
-    "requires_any": ["..."]}`. Исправляет личные имена и термины после STT;
-    `requires_any` применяет правило только если в тексте есть одно из слов.
-  - `local_playlists` — список `{"playlist": "<имя>", "aliases": ["..."]}`.
-    Если фраза содержит алиас, `play_music` идёт в `play_playlist_track` для
-    этого плейлиста.
-  - `tts_words` — `{"<слово>": "<произношение>"}`; `tts_text.py` накладывает
-    этот словарь поверх встроенных технических сокращений.
-- `user_context.txt` — произвольный текст, который добавляется в конец
-  системного промпта на каждом ходу: локальные плейлисты, алиасы, правила
-  поиска и личные предпочтения.
-
-Без этих файлов JARVIS работает с универсальными правилами; некорректный
-`aliases.json` игнорируется с предупреждением.
-
-`apps.json` — что разрешено открывать:
+---
+
+## 6. Configuration
+
+`.env` is resolved with the same runtime path search as other files and is
+loaded with `dotenvy::from_path_override`, so values in `.env` override
+variables inherited from the terminal.
+
+Relative runtime paths are resolved in this order:
+
+1. current working directory;
+2. executable directory;
+3. repository root when the executable is in `target\debug` or
+   `target\release`;
+4. compile-time manifest directory (development fallback only).
+
+`--config` prints the resolved values without secrets. Boolean variables accept
+`1`, `true`, `yes`, or `on` (case-insensitive), plus the Russian word for yes.
+
+### LLM and vision
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LLM_API_KEY` | unset/empty | Bearer token. Empty means no Authorization header (Ollama/LM Studio). `OPENCODE_API_KEY` is a legacy fallback used only when `LLM_API_KEY` is unset. |
+| `LLM_URL` | — | Preferred OpenAI-compatible base URL; takes precedence over `OPENCODE_BASE_URL`. |
+| `OPENCODE_BASE_URL` | `https://opencode.ai/inference/go` | Base URL when `LLM_URL` is unset. |
+| `JARVIS_MODEL` | `deepseek-v4.1-flash` | Chat model. |
+| `JARVIS_MAX_TOKENS` | `800` | Max output tokens, clamped to 1–32768. |
+| `LLM_TEMPERATURE` | `0.7` | Clamped to 0–2. |
+| `LLM_REASONING_EFFORT` | `none` | Empty value omits the field entirely. |
+| `VISION_URL` | LLM URL | Optional vision base URL. |
+| `VISION_API_KEY` | LLM key | Optional vision key. |
+| `VISION_MODEL` | LLM model | Optional vision model. |
+
+Base URL handling: a base ending in `/v1` gets `/chat/completions`; an OpenCode
+host gets `/openai/v1/chat/completions`; everything else gets
+`/v1/chat/completions`.
+
+### STT
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `STT_ENGINE` | `gigaam` | Accepts `gigaam`, `gigaam_v4`, `gigaam-v4`, `gigaam4`; any other value routes to Qwen. |
+| `STT_FALLBACK_QWEN` | `1` | Fall back to Qwen3-ASR when GigaAM fails. |
+| `GIGAAM_BIN` | `tools/audio-cpp/audiocpp_cli.exe` | GigaAM CLI binary. |
+| `GIGAAM_MODEL` | `models/gigaam-v4-audiocpp/gigaam-v4-rnnt-q8_0.gguf` | GigaAM GGUF model. |
+| `GIGAAM_THREADS` | `8` | CPU threads for the CLI. |
+| `GIGAAM_LANGUAGE` | `auto` | `auto` omits the language flag. |
+| `QWEN_ASR_DIR` | `models/qwen3-asr-1.7b-int8` | Qwen model directory. |
+| `QWEN_ASR_PROVIDER` | `cpu` | `sherpa-onnx` provider. |
+| `QWEN_ASR_THREADS` | `8` | Inference threads. |
+| `QWEN_ASR_MAX_NEW_TOKENS` | `256` | Decoder limit. |
+| `QWEN_ASR_LANGUAGE` | `Russian` | Empty value disables the language option. |
+| `QWEN_ASR_DEBUG` | `0` | `sherpa-onnx` debug output. |
+
+### Wake and conversation
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WAKE_ENABLED` | `1` | Always-on wake listener. |
+| `CONTINUOUS_CHAT` | `1` | Follow-up window without the wake word. |
+| `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
+| `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
+| `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
+| `WAKE_SILENCE_MS` | `700` | Silence that closes a segment, clamped to 200–2000 ms. |
+| `WAKE_TIMEOUT_SECS` | `8` | Command/follow-up window, clamped to 2–60 s. |
+| `WAKE_MIN_RMS` | `0.01` | Speech gate, clamped to 0.0005–0.05. |
+| `WAKE_DEBUG` | `0` | Listener state diagnostics. |
+
+### TTS
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TTS_ENGINE` | `supertonic` | `supertonic`, `silero`, or any other value -> Piper. |
+| `TTS_MAX_SENTENCES` | `2` | Spoken sentence cap, clamped to 1–32. |
+| `TTS_MAX_CHARS` | `300` | Spoken character cap, clamped to 50–5000. |
+| `SUPERTONIC_PYTHON` | `supertonic-venv/Scripts/python.exe` | Supertonic interpreter. |
+| `SUPERTONIC_SCRIPT` | `supertonic_worker.py` | Persistent worker script. |
+| `SUPERTONIC_VOICE` | `M3` | Supertonic voice. |
+| `SUPERTONIC_LANG` | `ru` | Supertonic language. |
+| `SUPERTONIC_SPEED` | `1.0` | Speed passed to the worker. |
+| `SUPERTONIC_STEPS` | `8` | Denoising steps. |
+| `SILERO_PYTHON` | `silero-venv/Scripts/python.exe` | Silero interpreter. |
+| `SILERO_SCRIPT` | `silero_worker.py` | Persistent worker script. |
+| `SILERO_SPEAKER` | `baya` | Silero speaker. |
+| `PIPER_BIN` | `tools/piper/piper/piper.exe` | Piper executable. |
+| `PIPER_VOICE` | `models/ru_RU-irina-medium.onnx` | Russian Piper voice. |
+| `PIPER_VOICE_EN` | `models/en_US-lessac-medium.onnx` | English Piper voice for Latin-only text. |
+| `PIPER_LENGTH_SCALE` | `0.85` | Piper length scale. |
+| `PIPER_SENTENCE_SILENCE` | `0.05` | Piper sentence silence. |
+
+Engine fallback order is Supertonic -> Silero -> Piper. Supertonic handles
+Latin text natively; Silero/Piper use the English Piper voice for fully Latin
+sentences when available.
+
+### Audio, paths, and integrations
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `JARVIS_INPUT_DEVICE` | empty | Case-insensitive substring of the microphone name; empty uses the system default. |
+| `SOUNDVOLUMEVIEW_BIN` | `tools/soundvolumeview/SoundVolumeView.exe` | Device listing/routing helper. |
+| `AUDIO_DEVICE_HEADPHONES` | empty | Friendly-name hint for "headphones" requests. |
+| `AUDIO_DEVICE_SPEAKERS` | empty | Friendly-name hint for "speakers" requests. |
+| `AUDIO_DUCK_ENABLED` | `1` | Duck other sessions during a turn. |
+| `AUDIO_DUCK_LEVEL` | `0.25` | Multiplier applied to original session volume, clamped to 0–1. |
+| `JARVIS_APPS` | `apps.json` | App alias file. |
+| `JARVIS_DB_PATH` | `data/jarvis.db` | SQLite database. |
+| `JARVIS_TOOL_ROOT` | `%USERPROFILE%` | Root for file and shell tools. |
+| `ADB_BIN` | `adb` | ADB executable. |
+| `ADB_SERIAL` | empty | Device serial for ADB. |
+| `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. |
+| `BRIGHTDATA_ZONE` | `serp_api1` | Bright Data zone. |
+
+### Local files
+
+| File | Resolution | Format / notes |
+| --- | --- | --- |
+| `apps.json` | `JARVIS_APPS` | JSON object mapping an alias to an executable, URI, URL, or `.lnk` path. UTF-8 BOM tolerated; missing file is allowed. |
+| `mcp.json` | fixed `mcp.json` | `servers` or `mcpServers` object. UTF-8 BOM tolerated. |
+| `aliases.json` | fixed `aliases.json` | `asr_replacements` (`pattern`, `replacement`, optional `requires_any`) and `local_playlists` (`playlist`, `aliases`). |
+| `user_context.txt` | fixed `user_context.txt` | Appended to the system prompt as a separate personal-context section. |
+| `system_prompt.txt` | fixed `system_prompt.txt` | Re-read every turn; `{now}` placeholder. |
+| `.env` | resolved path | Loaded before configuration; project values override the shell. |
+
+Example `apps.json`:
 
 ```json
 {
-  "spotify": "spotify:",
   "notepad": "notepad.exe",
   "calculator": "calc.exe",
-  "browser": "https://ya.ru",
-  "telegram": "tg://"
+  "browser": "https://example.com",
+  "explorer": "explorer.exe"
 }
 ```
 
-## MCP
-
-`mcp.json` — stdio-серверы MCP. При старте ассистент поднимает их через
-официальный Rust SDK **`rmcp 3.x`**, читает `tools/list` и добавляет инструменты
-к LLM с префиксом `mcp__server__tool` (например,
-`mcp__filesystem__list_directory`). Вызовы идут через `rmcp` (JSON-RPC 2.0),
-с таймаутами 45 с на старт и 30 с на вызов (настраиваются в `mcp.json`).
-
-`mcp.json` — локальный файл и в git не попадает. Скопируй пример и поправь путь:
-
-```powershell
-copy mcp.example.json mcp.json
-```
+Example `mcp.json`:
 
 ```json
 {
   "servers": {
     "filesystem": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\YourName\\Documents"],
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "path/to/allowed/dir"],
+      "env": {"EXAMPLE_TOKEN": "${EXAMPLE_TOKEN}"},
       "startupTimeoutSecs": 45,
       "callTimeoutSecs": 30,
-      "allowedTools": ["read_text_file", "list_directory", "search_files"]
+      "allowedTools": ["read_file", "list_directory"],
+      "disabled": false
     }
   }
 }
 ```
 
-Поддерживаются ключи `servers` и `mcpServers`, `env` (с `${VAR}`),
-`allowedTools`, `disabled`, `startupTimeoutSecs`, `callTimeoutSecs`.
-`npx` на Windows запускается через `npx.cmd` без лишнего окна консоли,
-stderr серверов подавляется. Сервер работает с правами пользователя —
-добавляй только проверенные серверы. `mcp_test_server.py` — минимальный
-тестовый сервер (эхо), в `mcp.json` он отключён.
+Example `aliases.json` shape (values are placeholders):
 
-## AI DJ через Android-эмулятор
-
-Spotify отдаёт текстовые запросы AI DJ только мобильному клиенту, поэтому
-JARVIS поднимает фоновый Android-эмулятор и отправляет промпты через
-ADB + UIAutomator (`src/android_dj.rs`).
-
-1. Установи Android SDK Platform-Tools + Emulator, создай AVD `jarvis_spotify`
-   на Android 14/15 x86_64 с Google Play.
-2. Поставь в эмулятор Spotify, войди в Premium-аккаунт (регион с AI DJ),
-   проверь, что по поиску `DJ` открывается DJ и есть кнопка запросов.
-3. Запускай без окна:
-   `emulator -avd jarvis_spotify -no-window -no-boot-anim -gpu swiftshader_indirect`
-   (без `-no-audio`, если хочешь слышать голос диджея).
-4. В `.env`: `ADB_BIN` (если adb не в PATH) и `ADB_SERIAL` (если устройств
-   несколько).
-5. Если кнопки не находятся, сними разметку:
-   `adb shell uiautomator dump /sdcard/ui.xml; adb exec-out cat /sdcard/ui.xml`
-   и добавь `resource-id`/`content-desc` в `android_dj.rs`.
-
-`spotify_ai_dj_prompt` сам переводит запрос на английский ASCII, находит
-`EditText`, кнопку DJ и Send. Если эмулятор не запущен, инструмент логирует
-ошибку и откатывается на `spotify_dj` — подбор музыки по настроению.
-
-## Структура
-
-```
-jarvis-rs/
-├── src/
-│   ├── main.rs      # цикл диалога, режимы
-│   ├── config.rs    # .env
-│   ├── audio.rs     # запись, ресемплинг, WAV
-│   ├── stt.rs       # GigaAM-v4 + Qwen3-ASR fallback
-│   ├── tts.rs       # Supertonic/Silero/Piper + префетч и очередь воспроизведения
-│   ├── llm.rs       # стриминг, tool calls, разбиение на фразы
-│   ├── mcp.rs       # MCP-клиент (rmcp)
-│   ├── memory.rs    # SQLite: память, заметки, таймеры
-│   ├── pc_control.rs # приложения, окна, буфер обмена, система
-│   ├── vision.rs    # захват окна/экрана + JPEG для vision LLM
-│   ├── windows_media.rs # WASAPI ducking + SMTC
-│   ├── android_dj.rs # ADB-мост к AI DJ
-│   ├── audio_output.rs # смена устройства вывода (SoundVolumeView)
-│   ├── wake.rs      # фоновый wake word (VAD + GigaAM-v4)
-│   └── tools.rs     # поиск, погода, программы, музыка
-├── data/            # jarvis.db и WAL (gitignored)
-├── tools/audio-cpp/ # audiocpp_cli + DLL для GigaAM
-├── tools/piper/     # Piper + espeak-ng-data
-├── tools/soundvolumeview/ # SoundVolumeView.exe
-├── models/          # gigaam-v4-audiocpp/, qwen3-asr-1.7b-int8/, ru_RU-irina-medium.onnx
-├── tts_text.py      # общая нормализация текста для TTS
-├── silero_worker.py # Silero TTS worker
-├── supertonic_worker.py # Supertonic 3 worker
-├── supertonic-venv/ # Python-окружение Supertonic
-├── apps.json
-├── mcp.example.json # шаблон; локальный mcp.json в .gitignore
-├── mcp_test_server.py
-├── system_prompt.txt
-├── .env
-└── run.cmd
+```json
+{
+  "asr_replacements": [
+    {
+      "pattern": "(?i)\\bexample\\b",
+      "replacement": "Example",
+      "requires_any": []
+    }
+  ],
+  "local_playlists": [
+    {
+      "playlist": "<playlist name>",
+      "aliases": ["<alias>"]
+    }
+  ]
+}
 ```
 
-## Разработка с агентом
+Copy the tracked templates to their local names, replace placeholder values
+with your own, and keep the local files gitignored: `.env.example` -> `.env`,
+`mcp.example.json` -> `mcp.json`, `aliases.example.json` -> `aliases.json`,
+`user_context.example.txt` -> `user_context.txt`.
 
-- `AGENTS.md` — правила для локального кодинг-агента: архитектура, запреты,
-  ветки, тесты, PR.
-- `scripts/agent-check.ps1` — `cargo fmt`, `cargo test --release`,
-  `cargo build --release` и `--config`, если есть `.env`.
-- `.github/workflows/ci.yml` — те же проверки на `windows-latest` для push/PR.
-- `.github/pull_request_template.md` — чеклист PR.
-- `docs/TESTING.md` — ручной тест голосового цикла.
+---
 
-Рабочий цикл: агент делает ветку `agent/<topic>`, коммитит, пушит и открывает
-PR; `main` защищён и принимает изменения только через PR. `.env`, `mcp.json`,
-модели, `tools/`, venv'ы и WAV в git не попадают.
+## 7. Verification & Development
 
-## Что дальше
+### Local gate
 
-- Полноценный echo cancellation, чтобы barge-in работал даже на громких колонках.
-- Постоянный in-process GigaAM через `transcribe-cpp` Rust binding: сейчас CLI грузит mmap-модель на каждый вызов (~0.25 с), но этого уже хватает.
-- CUDA/Vulkan-бэкенд для GigaAM, если захочется ещё быстрее; CPU уже ~22–30× realtime.
-- Потоковый TTS уже есть: ответ озвучивается по фразам, а префетч синтезирует
-  следующую фразу во время звучания текущей.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\agent-check.ps1
+```
+
+The script runs, in order:
+
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --all-targets`
+3. `cargo test --release`
+4. `cargo build --release`
+5. `.\target\release\jarvis-rs.exe --config` when `.env` exists
+
+It exits non-zero on the first failure. CI (`.github/workflows/ci.yml`) runs
+the format, release test, and release build steps on `windows-latest`.
+
+### Tests
+
+`cargo test --release` runs the unit suite (currently 73 tests). Four
+`#[ignore]` tests require live hardware and are not part of CI:
+
+- two Supertonic worker smoke/routing tests;
+- live desktop capture (`vision`);
+- live WASAPI ducking against active sessions (`windows_media`).
+
+Run ignored tests explicitly with:
+
+```powershell
+cargo test --release -- --ignored --nocapture
+```
+
+### Manual runtime checks
+
+Use `docs/TESTING.md` for the full checklist. Minimum smoke test:
+
+```powershell
+.\target\release\jarvis-rs.exe --config
+.\target\release\jarvis-rs.exe --ask "What is the active window and how much RAM is free?"
+.\target\release\jarvis-rs.exe --stt-bench .\your-recording.wav
+.\target\release\jarvis-rs.exe --wake-test .\your-wake-recording.wav
+.\target\release\jarvis-rs.exe --tts-bench "First sentence." "Second sentence."
+.\run.cmd
+```
+
+In the live loop, verify:
+
+- wake word after a pause, and no expiry while speaking;
+- filler words do not become commands;
+- Russian names survive STT;
+- TTS starts without long gaps and no console flashes;
+- barge-in with the wake word and stop phrases;
+- Spotify playlist/track/set/queue behavior;
+- web search for fresh facts;
+- `open_app`, `window_control`, `clipboard`, and `system_info`;
+- MCP startup lines and absence of `MCP <name>: <error>`.
+
+### Contribution workflow
+
+Repository rules and the full agent workflow live in `AGENTS.md`. In short:
+branch from `main` as `agent/<topic>`, keep `.env`, `mcp.json`, `models/`,
+`tools/`, venvs, WAVs, logs, and caches out of commits, run the local gate, and
+use Conventional Commit messages.
