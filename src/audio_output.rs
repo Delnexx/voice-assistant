@@ -16,6 +16,7 @@ pub struct AudioDevice {
     pub adapter: String,
     pub friendly_id: String,
     pub is_default: bool,
+    pub volume_percent: u8,
 }
 
 pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
@@ -42,7 +43,7 @@ pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
     let mut reader = csv::Reader::from_path(&csv_path)?;
     let headers = reader.headers()?.clone();
     let column = |name: &str| headers.iter().position(|header| header == name);
-    let (name_col, type_col, dir_col, dev_col, def_col, defm_col, state_col, id_col) = (
+    let (name_col, type_col, dir_col, dev_col, def_col, defm_col, state_col, id_col, volume_col) = (
         column("Name").context("Name column")?,
         column("Type").context("Type column")?,
         column("Direction").context("Direction column")?,
@@ -51,6 +52,7 @@ pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
         column("Default Multimedia").context("Default Multimedia column")?,
         column("Device State").context("Device State column")?,
         column("Command-Line Friendly ID").context("Friendly ID column")?,
+        column("Volume Percent").context("Volume Percent column")?,
     );
 
     let mut devices = Vec::new();
@@ -70,6 +72,7 @@ pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
             adapter: get(dev_col),
             friendly_id: get(id_col),
             is_default: default,
+            volume_percent: parse_volume_percent(&get(volume_col)),
         });
     }
 
@@ -275,6 +278,80 @@ fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
     }
 }
 
+fn parse_volume_percent(raw: &str) -> u8 {
+    raw.trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(|value| value.round().clamp(0.0, 100.0) as u8)
+        .unwrap_or(0)
+}
+
+fn clamp_volume_percent(value: i64) -> u8 {
+    value.clamp(0, 100) as u8
+}
+
+fn is_default_query(query: &str) -> bool {
+    matches!(
+        query.to_lowercase().as_str(),
+        "" | "default" | "system" | "all" | "система" | "по умолчанию" | "все"
+    )
+}
+
+fn is_assistant_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_lowercase().as_str(),
+        "jarvis" | "assistant" | "tts" | "voice" | "джарвис" | "ассистент" | "голос"
+    )
+}
+
+fn default_device(cfg: &Config) -> Result<AudioDevice> {
+    let devices = list(cfg)?;
+    let index = devices
+        .iter()
+        .position(|device| device.is_default)
+        .or_else(|| (!devices.is_empty()).then_some(0))
+        .context("устройства вывода не найдены")?;
+    Ok(devices[index].clone())
+}
+
+pub fn get_volume(cfg: &Config, device: Option<&str>) -> Result<u8> {
+    let device = match device.map(str::trim).filter(|query| !query.is_empty()) {
+        Some(query) if !is_default_query(query) => resolve(cfg, query)?,
+        _ => default_device(cfg)?,
+    };
+    Ok(device.volume_percent)
+}
+
+pub fn set_volume(cfg: &Config, target: &str, device: Option<&str>, percent: u8) -> Result<String> {
+    let percent = percent.min(100);
+    if is_assistant_target(target) {
+        crate::tts::set_volume(percent as f32 / 100.0);
+        return Ok(format!("Громкость JARVIS: {percent}%."));
+    }
+
+    let device = match device.map(str::trim).filter(|query| !query.is_empty()) {
+        Some(query) if !is_default_query(query) => resolve(cfg, query)?,
+        _ => default_device(cfg)?,
+    };
+    let mut command = Command::new(&cfg.soundvolumeview_bin);
+    command.args(["/SetVolume", &device.friendly_id, &percent.to_string()]);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = command
+        .output()
+        .with_context(|| format!("failed to run {}", cfg.soundvolumeview_bin.display()))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        bail!("SoundVolumeView: {}", error.trim());
+    }
+
+    let actual = get_volume(cfg, Some(&device.friendly_id)).unwrap_or(percent);
+    Ok(format!("Громкость «{}»: {actual}%.", device.name))
+}
+
 fn process_name(target: &str) -> String {
     let target = target
         .trim()
@@ -344,10 +421,27 @@ pub fn set(cfg: &Config, target: &str, device: &str) -> Result<String> {
 
 /// Blocking: `SoundVolumeView` runs synchronously. Call via
 /// `tokio::task::spawn_blocking` when invoked from async code.
-pub fn run(cfg: &Config, action: &str, target: &str, device: &str) -> Result<String> {
+pub fn run(
+    cfg: &Config,
+    action: &str,
+    target: &str,
+    device: &str,
+    value: Option<i64>,
+) -> Result<String> {
+    let device = (!device.trim().is_empty()).then_some(device);
+    let percent = value.map(clamp_volume_percent);
     match action {
         "list" => list_text(cfg),
-        "set" => set(cfg, target, device),
+        "set" => set(cfg, target, device.unwrap_or("")),
+        "get_volume" => Ok(format!("Громкость вывода: {}%.", get_volume(cfg, device)?)),
+        "volume" => match percent {
+            Some(percent) => set_volume(cfg, target, device, percent),
+            None if is_assistant_target(target) => Ok(format!(
+                "Громкость JARVIS: {}%.",
+                (crate::tts::volume() * 100.0).round() as u8
+            )),
+            None => Ok(format!("Громкость вывода: {}%.", get_volume(cfg, device)?)),
+        },
         other => bail!("неизвестное действие audio_output: {other}"),
     }
 }
@@ -355,7 +449,8 @@ pub fn run(cfg: &Config, action: &str, target: &str, device: &str) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioDevice, DeviceClass, classify_device_query, device_matches, device_needles,
+        AudioDevice, DeviceClass, clamp_volume_percent, classify_device_query, device_matches,
+        device_needles, is_assistant_target, is_default_query, parse_volume_percent,
         preferred_match, process_name, split_device_hints,
     };
 
@@ -365,7 +460,25 @@ mod tests {
             adapter: adapter.to_string(),
             friendly_id: format!("{{0.0.0.00000000}}.{name}"),
             is_default: false,
+            volume_percent: 0,
         }
+    }
+
+    #[test]
+    fn parses_and_clamps_device_volume_percent() {
+        assert_eq!(parse_volume_percent(" 42.4% "), 42);
+        assert_eq!(parse_volume_percent("100%"), 100);
+        assert_eq!(parse_volume_percent("-5"), 0);
+        assert_eq!(parse_volume_percent("150"), 100);
+        assert_eq!(parse_volume_percent("bad"), 0);
+        assert_eq!(clamp_volume_percent(-5), 0);
+        assert_eq!(clamp_volume_percent(42), 42);
+        assert_eq!(clamp_volume_percent(150), 100);
+        assert!(is_default_query("system"));
+        assert!(is_default_query("по умолчанию"));
+        assert!(is_assistant_target("JARVIS"));
+        assert!(is_assistant_target("голос"));
+        assert!(!is_assistant_target("spotify"));
     }
 
     #[test]

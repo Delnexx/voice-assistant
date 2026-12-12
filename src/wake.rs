@@ -41,9 +41,19 @@ const MIN_SPEECH_MS: u64 = 200;
 const UNBOUNDED_SEGMENT_CAP_SECS: u64 = 180;
 /// AEC frames are normalized to this RMS for the desktop input meter.
 const INPUT_LEVEL_RMS_REFERENCE: f32 = 0.12;
+/// RMS below this is microphone noise floor, not useful level telemetry.
+const INPUT_LEVEL_NOISE_FLOOR_RMS: f32 = 0.004;
 /// Ignore microphone input briefly after a spoken reply so the room's echo tail
 /// of the last TTS word does not become a ghost follow-up command.
 const ECHO_TAIL_MS: u64 = 180;
+
+fn normalize_input_level(frame_rms: f32) -> f32 {
+    if !frame_rms.is_finite() || frame_rms < INPUT_LEVEL_NOISE_FLOOR_RMS {
+        0.0
+    } else {
+        (frame_rms / INPUT_LEVEL_RMS_REFERENCE).clamp(0.0, 1.0)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct WakeMetrics {
@@ -760,12 +770,7 @@ fn run_listener(
                     let frame_rms = (aec_frame.iter().map(|sample| sample * sample).sum::<f32>()
                         / aec_frame.len() as f32)
                         .sqrt();
-                    let input_level = if frame_rms < 0.0005 {
-                        0.0
-                    } else {
-                        (frame_rms / INPUT_LEVEL_RMS_REFERENCE).clamp(0.0, 1.0)
-                    };
-                    audio::set_input_level(input_level);
+                    audio::set_input_level(normalize_input_level(frame_rms));
 
                     capture_buf.extend_from_slice(&aec_frame);
                     if capture_buf.len() < FRAME_SAMPLES {
@@ -2276,6 +2281,15 @@ mod tests {
 
     fn frame(amplitude: f32) -> Vec<f32> {
         vec![amplitude; FRAME_SAMPLES]
+    }
+
+    #[test]
+    fn input_meter_gates_noise_floor() {
+        assert_eq!(super::normalize_input_level(0.0), 0.0);
+        assert_eq!(super::normalize_input_level(0.0039), 0.0);
+        assert!((super::normalize_input_level(0.006) - 0.05).abs() < 1e-6);
+        assert!((super::normalize_input_level(0.12) - 1.0).abs() < 1e-6);
+        assert_eq!(super::normalize_input_level(f32::NAN), 0.0);
     }
 
     #[test]

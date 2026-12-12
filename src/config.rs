@@ -101,6 +101,7 @@ pub struct Config {
     pub tts_engine: String,
     pub tts_max_sentences: usize,
     pub tts_max_chars: usize,
+    pub tts_volume: f32,
     pub audio_duck_enabled: bool,
     pub audio_duck_level: f32,
     pub silero_python: PathBuf,
@@ -274,6 +275,7 @@ impl Config {
                 .to_lowercase(),
             tts_max_sentences: env_u64("TTS_MAX_SENTENCES", 2).clamp(1, 32) as usize,
             tts_max_chars: env_u64("TTS_MAX_CHARS", 300).clamp(50, 5_000) as usize,
+            tts_volume: tts_volume_from(std::env::var("TTS_VOLUME").ok().as_deref()),
             audio_duck_enabled: env_bool("AUDIO_DUCK_ENABLED", true),
             audio_duck_level: duck_level_from(std::env::var("AUDIO_DUCK_LEVEL").ok().as_deref()),
             silero_python: env_path("SILERO_PYTHON", "silero-venv/Scripts/python.exe"),
@@ -363,6 +365,7 @@ impl Config {
             format!("TTS_ENGINE={}", self.tts_engine),
             format!("TTS_MAX_SENTENCES={}", self.tts_max_sentences),
             format!("TTS_MAX_CHARS={}", self.tts_max_chars),
+            format!("TTS_VOLUME={}", (self.tts_volume * 100.0).round() as u8),
             format!("AUDIO_DUCK_ENABLED={}", self.audio_duck_enabled),
             format!("AUDIO_DUCK_LEVEL={}", self.audio_duck_level),
             format!("SUPERTONIC_VOICE={}", self.supertonic_voice),
@@ -608,6 +611,14 @@ fn barge_warmup_ms_from(raw: Option<&str>) -> u64 {
     raw.and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(0, 2_000)
+}
+
+fn tts_volume_from(raw: Option<&str>) -> f32 {
+    raw.and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(100.0)
+        .clamp(0.0, 100.0)
+        / 100.0
 }
 
 fn wake_max_segment_secs_from(raw: Option<&str>) -> u64 {
@@ -909,6 +920,15 @@ mod tests {
         assert_eq!(barge_warmup_ms_from(Some("0")), 0);
         assert_eq!(barge_warmup_ms_from(Some("bad")), 300);
         assert_eq!(barge_warmup_ms_from(Some("9999")), 2_000);
+    }
+
+    #[test]
+    fn tts_volume_defaults_and_clamps() {
+        assert!((tts_volume_from(None) - 1.0).abs() < f32::EPSILON);
+        assert!((tts_volume_from(Some("50")) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(tts_volume_from(Some("0")), 0.0);
+        assert!((tts_volume_from(Some("150")) - 1.0).abs() < f32::EPSILON);
+        assert!((tts_volume_from(Some("bad")) - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
