@@ -52,6 +52,13 @@ pub fn volume() -> f32 {
     f32::from_bits(TTS_VOLUME_BITS.load(Ordering::SeqCst))
 }
 
+/// Current assistant speech volume (0.0..=1.0). The engine polls this so a
+/// voice command or desktop IPC change reaches the UI even when it bypasses
+/// `EngineCommand::SetTtsVolume`.
+pub fn global_volume() -> f32 {
+    volume()
+}
+
 fn apply_active_volume(volume: f32) {
     if let Ok(slot) = ACTIVE_PLAYER.lock()
         && let Some(current) = slot.as_ref()

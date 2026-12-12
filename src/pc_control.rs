@@ -124,6 +124,22 @@ pub struct PcMap {
     pub notes: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct PcFolderSummary {
+    pub name: String,
+    pub path: String,
+}
+
+/// Serializable, UI-facing view of the indexed PC map.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct PcSummary {
+    pub apps: Vec<String>,
+    pub folders: Vec<PcFolderSummary>,
+    pub playlists: Vec<String>,
+    pub macros: Vec<String>,
+    pub notes: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum WindowActionOutcome {
     Done(WindowInfo),
@@ -186,6 +202,43 @@ pub fn pc_map() -> &'static PcMap {
     lock.read()
         .map(|map| *map)
         .unwrap_or_else(|poisoned| *poisoned.into_inner())
+}
+
+/// Human-facing summary used by the desktop Computer view.
+pub fn summary() -> PcSummary {
+    summary_from_map(pc_map())
+}
+
+fn summary_from_map(map: &PcMap) -> PcSummary {
+    let mut apps: Vec<String> = map.apps.keys().cloned().collect();
+    apps.sort_by_key(|name| name.to_lowercase());
+    apps.dedup();
+
+    let mut folders: Vec<PcFolderSummary> = map
+        .folders
+        .iter()
+        .map(|(name, path)| PcFolderSummary {
+            name: name.clone(),
+            path: path.clone(),
+        })
+        .collect();
+    folders.sort_by_key(|folder| folder.name.to_lowercase());
+
+    let mut playlists = map.playlists.clone();
+    playlists.sort_by_key(|name| name.to_lowercase());
+    playlists.dedup();
+
+    let mut macros: Vec<String> = map.macros.iter().map(|mac| mac.name.clone()).collect();
+    macros.sort_by_key(|name| name.to_lowercase());
+    macros.dedup();
+
+    PcSummary {
+        apps,
+        folders,
+        playlists,
+        macros,
+        notes: map.notes.clone(),
+    }
 }
 
 fn load_pc_map() -> PcMap {
@@ -1884,6 +1937,46 @@ mod tests {
                 .iter()
                 .any(|playlist| playlist == "Example Mix")
         );
+    }
+
+    #[test]
+    fn summary_is_sorted_and_stable() {
+        let map = PcMap {
+            apps: HashMap::from([
+                ("Zed".to_string(), "z.exe".to_string()),
+                ("alpha".to_string(), "a.exe".to_string()),
+            ]),
+            folders: HashMap::from([
+                ("Work".to_string(), "D:\\Work".to_string()),
+                ("Home".to_string(), "C:\\Home".to_string()),
+            ]),
+            playlists: vec!["Road Trip".to_string(), "Chill".to_string()],
+            macros: vec![
+                PcMacro {
+                    name: "Night".to_string(),
+                    description: String::new(),
+                    command: "echo".to_string(),
+                },
+                PcMacro {
+                    name: "Morning".to_string(),
+                    description: String::new(),
+                    command: "echo".to_string(),
+                },
+            ],
+            notes: vec!["Monitor".to_string()],
+        };
+        let summary = summary_from_map(&map);
+        assert_eq!(summary.apps, ["alpha", "Zed"]);
+        assert_eq!(
+            summary
+                .folders
+                .iter()
+                .map(|folder| folder.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Home", "Work"]
+        );
+        assert_eq!(summary.macros, ["Morning", "Night"]);
+        assert_eq!(summary.notes, ["Monitor"]);
     }
 
     #[test]
