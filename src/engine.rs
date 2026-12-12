@@ -371,6 +371,48 @@ impl EngineHandle {
     }
 }
 
+fn live_barge_block_reason(
+    aec_enabled: bool,
+    wake_running: bool,
+    loopback_healthy: bool,
+) -> Option<&'static str> {
+    if !aec_enabled {
+        Some("AEC_ENABLED=false")
+    } else if !wake_running {
+        Some("wake listener is not running")
+    } else if !loopback_healthy {
+        Some("WASAPI loopback is not healthy")
+    } else {
+        None
+    }
+}
+
+/// Remove stale `wake_*.wav` / `tts_*.wav` files from previous runs. Cleanup
+/// failures are deliberately ignored so a read-only temp directory cannot
+/// prevent the engine from starting.
+fn cleanup_stale_audio_files(dir: &std::path::Path) {
+    const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("wake_") || name.starts_with("tts_")) || !name.ends_with(".wav") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > MAX_AGE) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub struct JarvisEngine {
     cfg: Config,
     store: MemoryStore,
@@ -400,7 +442,6 @@ impl JarvisEngine {
     pub fn start(cfg: Config) -> Result<EngineHandle> {
         let store = init_memory(&cfg)?;
         cfg.publish();
-        let _ = crate::pc_control::auto_generate_pc_map();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
@@ -449,6 +490,10 @@ impl JarvisEngine {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<EngineCommand>) -> Result<()> {
         self.emit(EngineEvent::StateChanged(self.control.state));
         self.tts.warmup();
+
+        let cleanup_dir = self.cfg.temp_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_stale_audio_files(&cleanup_dir)).await;
+        let _ = tokio::task::spawn_blocking(crate::pc_control::auto_generate_pc_map).await;
 
         let stt_cfg = self.cfg.clone();
         tokio::task::spawn_blocking(move || stt::warmup(&stt_cfg));
@@ -705,6 +750,21 @@ impl JarvisEngine {
                 self.cfg.realtime_barge_in = mode == BargeMode::Live;
                 if let Some(wake) = &self.wake {
                     wake.set_barge_mode(mode);
+                }
+                if mode == BargeMode::Live {
+                    let wake_running = self.wake.as_ref().is_some_and(WakeHandle::is_alive);
+                    let loopback_healthy =
+                        self.wake.as_ref().is_some_and(WakeHandle::loopback_healthy);
+                    if let Some(reason) = live_barge_block_reason(
+                        self.cfg.aec_enabled,
+                        wake_running,
+                        loopback_healthy,
+                    ) {
+                        self.emit(EngineEvent::Error(format!(
+                            "live barge-in is waiting in classic fallback: {reason}. \
+                             It activates when AEC and a healthy loopback are available."
+                        )));
+                    }
                 }
                 self.emit(EngineEvent::BargeModeChanged(mode));
                 CommandOutcome::Continue(None)
@@ -1722,6 +1782,55 @@ fn detail_limits(request: &str, max_sentences: usize, max_chars: usize) -> (usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_barge_fallback_reason_is_informative() {
+        assert_eq!(
+            live_barge_block_reason(false, true, true),
+            Some("AEC_ENABLED=false")
+        );
+        assert_eq!(
+            live_barge_block_reason(true, false, true),
+            Some("wake listener is not running")
+        );
+        assert_eq!(
+            live_barge_block_reason(true, true, false),
+            Some("WASAPI loopback is not healthy")
+        );
+        assert_eq!(live_barge_block_reason(true, true, true), None);
+    }
+
+    #[test]
+    fn stale_audio_cleanup_only_removes_old_temp_wavs() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("wake_old.wav");
+        let fresh = dir.join("tts_fresh.wav");
+        let keep = dir.join("keep.txt");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+            .unwrap();
+
+        cleanup_stale_audio_files(&dir);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(keep.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn events_serialize_with_typed_tags() {

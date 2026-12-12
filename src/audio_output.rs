@@ -26,11 +26,17 @@ pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
     command.arg("/scomma").arg(&csv_path);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
-    let status = command
-        .status()
-        .with_context(|| format!("failed to run {}", cfg.soundvolumeview_bin.display()))?;
+    let status = command.status().map_err(|err| {
+        anyhow::anyhow!(
+            "failed to run {}: {err}. Set SOUNDVOLUMEVIEW_BIN to the full path of SoundVolumeView.exe",
+            cfg.soundvolumeview_bin.display()
+        )
+    })?;
     if !status.success() {
-        bail!("SoundVolumeView exited with {status}");
+        bail!(
+            "SoundVolumeView exited with {status}. Check SOUNDVOLUMEVIEW_BIN={}",
+            cfg.soundvolumeview_bin.display()
+        );
     }
 
     let mut reader = csv::Reader::from_path(&csv_path)?;
@@ -110,6 +116,7 @@ fn classify_device_query(query: &str) -> Option<DeviceClass> {
             .any(|token| token == word)
     };
     if lower.contains("наушник")
+        || lower.contains("гарнитур")
         || lower.contains("headphone")
         || lower.contains("headset")
         || lower.contains("earphone")
@@ -117,10 +124,7 @@ fn classify_device_query(query: &str) -> Option<DeviceClass> {
         || has_word("ухо")
     {
         Some(DeviceClass::Headphones)
-    } else if lower.contains("колонк")
-        || lower.contains("динамик")
-        || lower.contains("speaker")
-        || lower.contains("edifier")
+    } else if lower.contains("колонк") || lower.contains("динамик") || lower.contains("speaker")
     {
         Some(DeviceClass::Speakers)
     } else {
@@ -128,16 +132,30 @@ fn classify_device_query(query: &str) -> Option<DeviceClass> {
     }
 }
 
+/// Ordered hints from `AUDIO_DEVICE_HEADPHONES` / `AUDIO_DEVICE_SPEAKERS`.
+/// Commas and semicolons both work, e.g. `BrandA,Realtek`.
+fn split_device_hints(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(|hint| hint.trim().to_lowercase().replace('ё', "е"))
+        .filter(|hint| !hint.is_empty())
+        .collect()
+}
+
 fn device_needles(query: &str, alias: Option<&str>) -> Vec<String> {
     if let Some(alias) = alias {
-        return vec![alias.to_lowercase()];
+        let hints = split_device_hints(alias);
+        if !hints.is_empty() {
+            return hints;
+        }
     }
     match classify_device_query(query) {
-        Some(DeviceClass::Headphones) => ["headset", "earphone", "headphone", "наушник"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        Some(DeviceClass::Speakers) => ["edifier", "speaker", "динамик", "колонк"]
+        Some(DeviceClass::Headphones) => {
+            ["гарнитур", "headset", "earphone", "headphone", "наушник"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        }
+        Some(DeviceClass::Speakers) => ["speaker", "динамик", "колонк"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -154,10 +172,9 @@ fn device_matches(device: &AudioDevice, needles: &[String]) -> bool {
         .any(|needle| name.contains(needle) || adapter.contains(needle) || id.contains(needle))
 }
 
-/// With several devices whose names all contain "Speakers", prefer the most
-/// specific keyword (`edifier` before generic `speaker`). If a keyword still
-/// matches more than one device, keep the ambiguity error instead of routing
-/// audio to a random output.
+/// Ordered `.env` hints disambiguate devices of the same class. The first
+/// unique match wins; if a hint still matches several devices, keep the
+/// ambiguity error instead of routing audio to a random output.
 fn preferred_match<'a>(matches: &[&'a AudioDevice], needles: &[String]) -> Option<&'a AudioDevice> {
     for needle in needles {
         let mut found = matches
@@ -184,24 +201,44 @@ fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
         Some(DeviceClass::Speakers) => cfg.audio_speakers.as_deref(),
         None => None,
     };
-    let wanted = alias
-        .map(str::to_string)
-        .unwrap_or_else(|| query.to_string());
+    let hints = alias.map(split_device_hints).unwrap_or_default();
+    let normalized_query = query.to_lowercase().replace('ё', "е");
 
     let devices = list(cfg)?;
     if devices.is_empty() {
         bail!("устройства вывода не найдены");
     }
 
-    if let Some(exact) = devices.iter().find(|device| {
-        device.friendly_id.eq_ignore_ascii_case(&wanted)
-            || device.name.eq_ignore_ascii_case(&wanted)
-            || device.adapter.eq_ignore_ascii_case(&wanted)
-    }) {
-        return Ok(exact.clone());
+    for hint in &hints {
+        let exact: Vec<&AudioDevice> = devices
+            .iter()
+            .filter(|device| {
+                device.friendly_id.eq_ignore_ascii_case(hint)
+                    || device.name.eq_ignore_ascii_case(hint)
+                    || device.adapter.eq_ignore_ascii_case(hint)
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0].clone());
+        }
+    }
+    let exact: Vec<&AudioDevice> = devices
+        .iter()
+        .filter(|device| {
+            device.friendly_id.eq_ignore_ascii_case(query)
+                || device.name.eq_ignore_ascii_case(query)
+                || device.adapter.eq_ignore_ascii_case(query)
+        })
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].clone());
     }
 
-    let needles = device_needles(query, alias);
+    let needles = if hints.is_empty() {
+        device_needles(query, None)
+    } else {
+        hints.clone()
+    };
     let matches: Vec<&AudioDevice> = devices
         .iter()
         .filter(|device| device_matches(device, &needles))
@@ -214,7 +251,8 @@ fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
             list_text(cfg)?
         ),
         _ => {
-            if classify_device_query(query).is_some()
+            // Only explicit ordered hints may break a same-class tie.
+            if !hints.is_empty()
                 && let Some(preferred) = preferred_match(&matches, &needles)
             {
                 return Ok(preferred.clone());
@@ -224,9 +262,14 @@ fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
                 .map(|device| format!("{} — {}", device.name, device.adapter))
                 .collect::<Vec<_>>()
                 .join("; ");
+            let env_hint = if classify_device_query(&normalized_query).is_some() {
+                " or set AUDIO_DEVICE_HEADPHONES / AUDIO_DEVICE_SPEAKERS with ordered hints"
+            } else {
+                ""
+            };
             bail!(
                 "под «{query}» подходят несколько устройств: {names}. \
-                 Уточни точное имя или задай AUDIO_DEVICE_HEADPHONES / AUDIO_DEVICE_SPEAKERS."
+                 Уточни точное имя{env_hint}."
             )
         }
     }
@@ -313,7 +356,7 @@ pub fn run(cfg: &Config, action: &str, target: &str, device: &str) -> Result<Str
 mod tests {
     use super::{
         AudioDevice, DeviceClass, classify_device_query, device_matches, device_needles,
-        preferred_match, process_name,
+        preferred_match, process_name, split_device_hints,
     };
 
     fn device(name: &str, adapter: &str) -> AudioDevice {
@@ -352,6 +395,10 @@ mod tests {
             Some(DeviceClass::Headphones)
         );
         assert_eq!(
+            classify_device_query("надень гарнитуру"),
+            Some(DeviceClass::Headphones)
+        );
+        assert_eq!(
             classify_device_query("Speakers (Realtek)"),
             Some(DeviceClass::Speakers)
         );
@@ -359,14 +406,18 @@ mod tests {
 
         let speakers = device("Speakers (Realtek(R) Audio)", "Realtek");
         let headphones = device("Headphones (Realtek(R) Audio)", "Realtek");
+        let garnitura = device("Headset Earphone (USB Audio)", "USB Audio");
         assert!(device_matches(
             &speakers,
             &device_needles("переведи звук на колонки", None)
         ));
-        assert!(device_matches(&speakers, &device_needles("edifier", None)));
         assert!(device_matches(
             &headphones,
             &device_needles("переведи на наушники", None)
+        ));
+        assert!(device_matches(
+            &garnitura,
+            &device_needles("надень гарнитуру", None)
         ));
         assert!(!device_matches(
             &headphones,
@@ -375,13 +426,27 @@ mod tests {
     }
 
     #[test]
-    fn prefers_edifier_when_multiple_speakers_match() {
-        let edifier = device("Speakers", "EDIFIER S880 MKII");
+    fn ordered_env_hints_disambiguate_same_class_devices() {
+        assert_eq!(
+            split_device_hints(" BrandA, realtek ; USB "),
+            ["branda", "realtek", "usb"]
+        );
+        assert_eq!(
+            device_needles("колонки", Some("BrandA;Realtek")),
+            ["branda", "realtek"]
+        );
+        let brand = device("Speakers", "BrandA");
         let usb = device("Speakers", "USB Audio Device");
-        let matches = [&edifier, &usb];
-        let needles = device_needles("колонки", None);
-        let preferred = preferred_match(&matches, &needles).expect("edifier preference");
+        let matches = [&brand, &usb];
+        let hints = split_device_hints("brandA,realtek");
+        let preferred = preferred_match(&matches, &hints).expect("ordered hint preference");
         assert_eq!(preferred.name, "Speakers");
-        assert_eq!(preferred.adapter, "EDIFIER S880 MKII");
+        assert_eq!(preferred.adapter, "BrandA");
+
+        let headphones = device("Headset Earphone", "USB Audio");
+        assert!(device_matches(
+            &headphones,
+            &device_needles("гарнитура", Some("headset"))
+        ));
     }
 }

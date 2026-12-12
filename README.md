@@ -143,9 +143,12 @@ optional `sherpa-onnx`.
   when ADB is unavailable. `play_on_pc` transfers playback back to the desktop.
 - **Audio routing** — `audio_output` uses SoundVolumeView to list render
   devices and set the default for the whole system or a specific process.
-  Russian device words (`колонки`, `динамики`, `наушники`, `уши`) map to
-  Windows `Speakers`/`Headphones` keywords on the first attempt. A successful
-  switch rebuilds the TTS rodio sink and WASAPI loopback automatically.
+  Russian device words (`колонки`, `динамики`, `наушники`, `гарнитура`,
+  `уши`) map to Windows `Speakers`/`Headphones` keywords on the first attempt.
+  If several same-class devices match, set `AUDIO_DEVICE_SPEAKERS` or
+  `AUDIO_DEVICE_HEADPHONES` to ordered comma/semicolon hints such as
+  `BrandA,Realtek`. A successful switch rebuilds the TTS rodio sink and
+  WASAPI loopback automatically.
 
 ### Windows PC control
 
@@ -516,7 +519,7 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
 | `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
 | `WAKE_SILENCE_MS` | `450` | Silence that closes a segment, clamped to 200–2000 ms. |
-| `WAKE_MAX_SEGMENT_SECS` | `0` | Maximum VAD segment length; `0` means unlimited, otherwise up to 600 s. |
+| `WAKE_MAX_SEGMENT_SECS` | `0` | Maximum VAD segment length; `0` uses a 180 s safety cap, otherwise up to 600 s. |
 | `WAKE_VAD_MODE` | `aggressive` | `quality`, `low_bitrate`, `aggressive`, or `very_aggressive`. |
 | `WAKE_TIMEOUT_SECS` | `8` | Command/follow-up window, clamped to 2–60 s. |
 | `WAKE_MIN_RMS` | `0.01` | Speech gate, clamped to 0.0005–0.05. |
@@ -554,9 +557,9 @@ sentences when available.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `JARVIS_INPUT_DEVICE` | empty | Case-insensitive substring of the microphone name; empty uses the system default. |
-| `SOUNDVOLUMEVIEW_BIN` | `tools/soundvolumeview/SoundVolumeView.exe` | Device listing/routing helper. |
-| `AUDIO_DEVICE_HEADPHONES` | empty | Friendly-name hint for "headphones" requests. |
-| `AUDIO_DEVICE_SPEAKERS` | empty | Friendly-name hint for "speakers" requests. |
+| `SOUNDVOLUMEVIEW_BIN` | `tools/soundvolumeview/SoundVolumeView.exe` | Device listing/routing helper; set the full path if it is elsewhere. |
+| `AUDIO_DEVICE_HEADPHONES` | empty | Ordered comma/semicolon hints for ambiguous "headphones" devices, e.g. `BrandA,Realtek`. |
+| `AUDIO_DEVICE_SPEAKERS` | empty | Ordered comma/semicolon hints for ambiguous "speakers" devices, e.g. `BrandA,Realtek`. |
 | `AUDIO_DUCK_ENABLED` | `1` | Duck other sessions during a turn. |
 | `AUDIO_DUCK_LEVEL` | `0.25` | Multiplier applied to original session volume, clamped to 0–1. |
 | `JARVIS_APPS` | `apps.json` | App alias file. |
@@ -665,7 +668,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 124 tests). Four
+`cargo test --release` runs the unit suite (currently 130 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

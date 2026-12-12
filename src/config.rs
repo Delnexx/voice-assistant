@@ -319,8 +319,24 @@ impl Config {
     pub fn config_report(&self) -> Vec<String> {
         vec![
             format!("JARVIS_MODEL={}", self.model),
+            format!("LLM_URL={}", self.base_url),
             format!("JARVIS_MAX_TOKENS={}", self.max_tokens),
             format!("JARVIS_DB_PATH={}", self.db_path.display()),
+            format!(
+                "JARVIS_INPUT_DEVICE={}",
+                option_or_unset(self.input_device.as_deref())
+            ),
+            format!("JARVIS_TOOL_ROOT={}", self.tool_root.display()),
+            format!("JARVIS_APPS={}", self.apps_file.display()),
+            format!("SOUNDVOLUMEVIEW_BIN={}", self.soundvolumeview_bin.display()),
+            format!(
+                "AUDIO_DEVICE_HEADPHONES={}",
+                option_or_unset(self.audio_headphones.as_deref())
+            ),
+            format!(
+                "AUDIO_DEVICE_SPEAKERS={}",
+                option_or_unset(self.audio_speakers.as_deref())
+            ),
             format!("VISION_URL={}", self.vision_url),
             format!("VISION_MODEL={}", self.vision_model),
             format!("LLM_TEMPERATURE={}", self.temperature),
@@ -374,6 +390,12 @@ impl Config {
             secret_line("BRIGHTDATA_API_KEY", self.brightdata_api_key.as_deref()),
         ]
     }
+}
+
+fn option_or_unset(value: Option<&str>) -> &str {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("<unset>")
 }
 
 fn secret_line(key: &str, value: Option<&str>) -> String {
@@ -757,6 +779,27 @@ mod tests {
             secret_line("BRIGHTDATA_API_KEY", None),
             "BRIGHTDATA_API_KEY=<unset>"
         );
+    }
+
+    #[test]
+    fn config_report_includes_non_secret_diagnostics() {
+        let cfg = Config::from_env().unwrap();
+        let report = cfg.config_report();
+        for key in [
+            "LLM_URL=",
+            "JARVIS_INPUT_DEVICE=",
+            "JARVIS_TOOL_ROOT=",
+            "JARVIS_APPS=",
+            "SOUNDVOLUMEVIEW_BIN=",
+            "AUDIO_DEVICE_HEADPHONES=",
+            "AUDIO_DEVICE_SPEAKERS=",
+        ] {
+            assert!(
+                report.iter().any(|line| line.starts_with(key)),
+                "missing {key} in --config"
+            );
+        }
+        assert!(report.iter().all(|line| !line.contains("sk-live-secret")));
     }
 
     #[test]

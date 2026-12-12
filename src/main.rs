@@ -12,9 +12,23 @@ async fn main() -> Result<()> {
     let env_file = config::resolve_runtime_path(".env");
     // The project .env is canonical: it must win over a stale TTS_ENGINE or
     // other variable inherited from the terminal that launched JARVIS.
-    if let Err(err) = dotenvy::from_path_override(&env_file) {
+    if env_file.exists() {
+        if let Err(err) = dotenvy::from_path_override(&env_file) {
+            eprintln!(
+                "warning: не удалось загрузить {}: {err}",
+                env_file.display()
+            );
+        }
+    } else {
+        let example = env_file
+            .with_file_name(".env.example")
+            .display()
+            .to_string();
         eprintln!(
-            "warning: не удалось загрузить {}: {err}",
+            "JARVIS first run: .env not found at {}. Copy {} to {} and set \
+             LLM_API_KEY / LLM_URL before starting.",
+            env_file.display(),
+            example,
             env_file.display()
         );
     }

@@ -49,6 +49,24 @@ fn open_output_sink() -> std::result::Result<rodio::MixerDeviceSink, rodio::Devi
     rodio::DeviceSinkBuilder::open_default_sink()
 }
 
+fn ensure_output_sink(sink: &mut Option<rodio::MixerDeviceSink>) -> bool {
+    if sink.is_some() {
+        return true;
+    }
+    match open_output_sink() {
+        Ok(mut new_sink) => {
+            new_sink.log_on_drop(false);
+            *sink = Some(new_sink);
+            OUTPUT_STREAM_INVALID.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(err) => {
+            eprintln!("audio output error: {err}");
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TtsUtteranceMetric {
     pub engine: String,
@@ -501,16 +519,8 @@ fn playback_loop(
     turn_stats: Arc<Mutex<TtsTurnStats>>,
     debug: bool,
 ) {
-    let mut sink = match open_output_sink() {
-        Ok(mut sink) => {
-            sink.log_on_drop(false);
-            Some(sink)
-        }
-        Err(err) => {
-            eprintln!("audio output error: {err}");
-            None
-        }
-    };
+    let mut sink = None;
+    let _ = ensure_output_sink(&mut sink);
 
     for item in rx {
         match item {
@@ -521,13 +531,9 @@ fn playback_loop(
                     player.stop();
                 }
                 drop(sink.take());
-                match open_output_sink() {
-                    Ok(mut new_sink) => {
-                        new_sink.log_on_drop(false);
-                        sink = Some(new_sink);
-                        eprintln!("[{}] [tts] output device reopened", config::log_timestamp());
-                    }
-                    Err(err) => eprintln!("audio output reopen error: {err}"),
+                if ensure_output_sink(&mut sink) {
+                    OUTPUT_STREAM_INVALID.store(false, Ordering::SeqCst);
+                    eprintln!("[{}] [tts] output device reopened", config::log_timestamp());
                 }
             }
             Play::File {
@@ -535,6 +541,10 @@ fn playback_loop(
                 generation: utterance,
             } => {
                 if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if sink.is_none() && !ensure_output_sink(&mut sink) {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
@@ -591,6 +601,9 @@ fn playback_loop(
                 // synthesizing speech and cannot be mistaken for a spoken
                 // command.
                 if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
+                    continue;
+                }
+                if sink.is_none() && !ensure_output_sink(&mut sink) {
                     continue;
                 }
                 let Some(sink) = sink.as_ref() else {
@@ -883,9 +896,12 @@ impl SileroWorker {
             .stderr(Stdio::piped());
         #[cfg(windows)]
         command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("failed to start {}", cfg.silero_python.display()))?;
+        let mut child = command.spawn().with_context(|| {
+            format!(
+                "failed to start {} (создай venv: python -m venv silero-venv)",
+                cfg.silero_python.display()
+            )
+        })?;
 
         let stdin = child.stdin.take().context("silero stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("silero stdout")?);

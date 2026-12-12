@@ -87,6 +87,15 @@ pub fn output_route_epoch() -> u64 {
     OUTPUT_ROUTE_EPOCH.load(Ordering::SeqCst)
 }
 
+fn mark_loopback_started(healthy: &AtomicBool) {
+    healthy.store(true, Ordering::SeqCst);
+}
+
+fn mark_loopback_error(healthy: &AtomicBool, needs_rebuild: &AtomicBool) {
+    healthy.store(false, Ordering::SeqCst);
+    needs_rebuild.store(true, Ordering::SeqCst);
+}
+
 pub struct LoopbackCapture {
     pub stream: cpal::Stream,
     pub frames: LoopbackFrames,
@@ -105,7 +114,7 @@ pub fn open_loopback_capture() -> Result<LoopbackCapture> {
 
 #[cfg(windows)]
 pub fn open_loopback_capture_with_health(healthy: Arc<AtomicBool>) -> Result<LoopbackCapture> {
-    healthy.store(true, Ordering::SeqCst);
+    healthy.store(false, Ordering::SeqCst);
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -125,8 +134,7 @@ pub fn open_loopback_capture_with_health(healthy: Arc<AtomicBool>) -> Result<Loo
         move |err: cpal::Error| {
             let text = err.to_string();
             if !text.contains("buffer underrun or overrun") {
-                healthy.store(false, Ordering::SeqCst);
-                needs_rebuild.store(true, Ordering::SeqCst);
+                mark_loopback_error(&healthy, &needs_rebuild);
                 eprintln!("loopback audio error: {text}");
             }
         }
@@ -185,6 +193,7 @@ pub fn open_loopback_capture_with_health(healthy: Arc<AtomicBool>) -> Result<Loo
 
     let stream = build(default_config)?;
     stream.play()?;
+    mark_loopback_started(&healthy);
     Ok(LoopbackCapture {
         stream,
         frames,
@@ -809,8 +818,12 @@ pub fn wait_enter() -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AEC_FRAME_SAMPLES, AecProcessor, Resampler, resample_mono};
+    use super::{
+        AEC_FRAME_SAMPLES, AecProcessor, Resampler, mark_loopback_error, mark_loopback_started,
+        resample_mono,
+    };
     use std::f32::consts::PI;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const RATE_48K: u32 = 48_000;
     const TARGET: u32 = 16_000;
@@ -823,6 +836,20 @@ mod tests {
 
     fn rms(samples: &[f32]) -> f32 {
         (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn loopback_health_starts_red_and_tracks_playback_errors() {
+        let healthy = AtomicBool::new(false);
+        let needs_rebuild = AtomicBool::new(false);
+        assert!(!healthy.load(Ordering::SeqCst));
+
+        mark_loopback_started(&healthy);
+        assert!(healthy.load(Ordering::SeqCst));
+
+        mark_loopback_error(&healthy, &needs_rebuild);
+        assert!(!healthy.load(Ordering::SeqCst));
+        assert!(needs_rebuild.load(Ordering::SeqCst));
     }
 
     #[test]
