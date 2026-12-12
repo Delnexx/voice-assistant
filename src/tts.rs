@@ -158,6 +158,7 @@ pub struct TtsHandle {
 
 impl TtsHandle {
     pub fn stop(&self) {
+        crate::audio::set_output_level(0.0);
         self.stopped.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Stop);
         if let Ok(mut slot) = self.current.lock()
@@ -171,6 +172,7 @@ impl TtsHandle {
 
     /// Stop the current sentence and make every queued utterance stale.
     pub fn interrupt(&self) {
+        crate::audio::set_output_level(0.0);
         self.stop();
         self.generation.fetch_add(1, Ordering::SeqCst);
         // Reset clears the stop flag for the next turn; stale items are
@@ -510,6 +512,70 @@ fn synth_loop(
     }
 }
 
+/// Lightweight source tap: computes a peak envelope without allocating or
+/// locking inside the audio callback. The UI reads the atomic through the
+/// engine ticker.
+struct LevelTap<S> {
+    inner: S,
+    peak: f32,
+    samples: u16,
+}
+
+impl<S> LevelTap<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            peak: 0.0,
+            samples: 0,
+        }
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for LevelTap<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some(sample) = self.inner.next() else {
+            crate::audio::set_output_level(0.0);
+            return None;
+        };
+        let amplitude = sample.abs();
+        if amplitude.is_finite() && amplitude > self.peak {
+            self.peak = amplitude;
+        }
+        self.samples = self.samples.saturating_add(1);
+        if self.samples >= 64 {
+            let level = if self.peak < 0.0005 {
+                0.0
+            } else {
+                self.peak.min(1.0)
+            };
+            crate::audio::set_output_level(level);
+            self.peak = 0.0;
+            self.samples = 0;
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source<Item = f32>> Source for LevelTap<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
 fn playback_loop(
     rx: Receiver<Play>,
     current: Arc<Mutex<Option<Arc<Player>>>>,
@@ -525,6 +591,7 @@ fn playback_loop(
     for item in rx {
         match item {
             Play::ReopenOutput => {
+                crate::audio::set_output_level(0.0);
                 if let Ok(mut slot) = current.lock()
                     && let Some(player) = slot.take()
                 {
@@ -553,7 +620,9 @@ fn playback_loop(
                     continue;
                 };
                 if let Ok(file) = File::open(&path) {
-                    if let Ok(player) = rodio::play(sink.mixer(), BufReader::new(file)) {
+                    if let Ok(decoder) = rodio::Decoder::new(BufReader::new(file)) {
+                        let player = Player::connect_new(sink.mixer());
+                        player.append(LevelTap::new(decoder));
                         let player = Arc::new(player);
                         let started_at = Instant::now();
                         if let Ok(mut slot) = first_audio.lock()
@@ -587,6 +656,7 @@ fn playback_loop(
                             thread::sleep(Duration::from_millis(20));
                         }
                         drop(player);
+                        crate::audio::set_output_level(0.0);
                         if let Ok(mut slot) = current.lock() {
                             slot.take();
                         }
@@ -616,12 +686,14 @@ fn playback_loop(
                         .amplify(0.12),
                 );
                 player.sleep_until_end();
+                crate::audio::set_output_level(0.0);
             }
             Play::Marker(ack) => {
                 let _ = ack.send(());
             }
         }
     }
+    crate::audio::set_output_level(0.0);
 }
 
 fn ensure_silero(cfg: &Config, slot: &mut Option<SileroWorker>, engine: &mut String) {

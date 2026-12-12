@@ -17,3 +17,7 @@ pub mod tts;
 pub mod vision;
 pub mod wake;
 pub mod windows_media;
+
+pub use audio_output::AudioDevice;
+pub use config::{BargeMode, Config};
+pub use engine::{AssistantState, EngineCommand, EngineEvent, EngineHandle, JarvisEngine};

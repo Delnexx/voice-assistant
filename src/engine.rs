@@ -88,10 +88,14 @@ impl From<windows_media::NowPlaying> for MediaSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EngineEvent {
     StateChanged(AssistantState),
+    AudioLevel {
+        input: f32,
+        output: f32,
+    },
     Transcript {
         text: String,
         source: TranscriptSource,
@@ -371,6 +375,11 @@ impl EngineHandle {
     }
 }
 
+fn audio_level_changed(previous: (f32, f32), input: f32, output: f32) -> bool {
+    let delta = (input - previous.0).abs().max((output - previous.1).abs());
+    delta > 0.01 || ((input == 0.0 && output == 0.0) && (previous.0 != 0.0 || previous.1 != 0.0))
+}
+
 fn live_barge_block_reason(
     aec_enabled: bool,
     wake_running: bool,
@@ -433,6 +442,7 @@ pub struct JarvisEngine {
     media_task: Option<JoinHandle<()>>,
     audio_route_epoch: u64,
     last_tts_reopen: Option<Instant>,
+    last_audio_level: (f32, f32),
     wait_token: u64,
 }
 
@@ -442,6 +452,7 @@ impl JarvisEngine {
     pub fn start(cfg: Config) -> Result<EngineHandle> {
         let store = init_memory(&cfg)?;
         cfg.publish();
+        audio::reset_audio_levels();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
@@ -470,6 +481,7 @@ impl JarvisEngine {
             media_task: None,
             audio_route_epoch: audio::output_route_epoch(),
             last_tts_reopen: None,
+            last_audio_level: (0.0, 0.0),
             wait_token: 0,
         };
 
@@ -650,6 +662,16 @@ impl JarvisEngine {
                 }
 
                 _ = ticker.tick() => {
+                    let input_level = audio::input_level();
+                    let output_level = audio::output_level();
+                    if audio_level_changed(self.last_audio_level, input_level, output_level) {
+                        self.last_audio_level = (input_level, output_level);
+                        self.emit(EngineEvent::AudioLevel {
+                            input: input_level,
+                            output: output_level,
+                        });
+                    }
+
                     let route_epoch = audio::output_route_epoch();
                     let debounce_ok = self
                         .last_tts_reopen
@@ -1833,11 +1855,29 @@ mod tests {
     }
 
     #[test]
+    fn audio_level_telemetry_is_throttled() {
+        assert!(!audio_level_changed((0.0, 0.0), 0.0, 0.0));
+        assert!(!audio_level_changed((0.2, 0.1), 0.205, 0.105));
+        assert!(audio_level_changed((0.2, 0.1), 0.22, 0.1));
+        assert!(audio_level_changed((0.2, 0.1), 0.0, 0.0));
+        assert!(audio_level_changed((0.0, 0.0), 0.0, 0.02));
+    }
+
+    #[test]
     fn events_serialize_with_typed_tags() {
         let state = EngineEvent::StateChanged(AssistantState::Muted);
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["type"], "state_changed");
         assert_eq!(value["data"], "muted");
+
+        let level = EngineEvent::AudioLevel {
+            input: 0.25,
+            output: 0.5,
+        };
+        let value = serde_json::to_value(&level).unwrap();
+        assert_eq!(value["type"], "audio_level");
+        assert_eq!(value["data"]["input"], 0.25);
+        assert_eq!(value["data"]["output"], 0.5);
 
         let transcript = EngineEvent::Transcript {
             text: "hello".to_string(),
