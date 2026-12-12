@@ -141,14 +141,16 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   Android client in an emulator/device via `adb` + UIAutomator, because DJ text
   prompts are client-only. It falls back to the Spotify CLI for prompt requests
   when ADB is unavailable. `play_on_pc` transfers playback back to the desktop.
-- **Audio routing** — `audio_output` uses SoundVolumeView to list render
-  devices and set the default for the whole system or a specific process.
-  Russian device words (`колонки`, `динамики`, `наушники`, `гарнитура`,
-  `уши`) map to Windows `Speakers`/`Headphones` keywords on the first attempt.
-  If several same-class devices match, set `AUDIO_DEVICE_SPEAKERS` or
-  `AUDIO_DEVICE_HEADPHONES` to ordered comma/semicolon hints such as
-  `BrandA,Realtek`. A successful switch rebuilds the TTS rodio sink and
-  WASAPI loopback automatically.
+- **Audio routing and volume** — `audio_output` uses SoundVolumeView to list
+  render devices, set the default for the whole system or a specific process,
+  and read or change output volume. Assistant speech volume is separate
+  (`TTS_VOLUME`, or `audio_output` with `target=jarvis`), while Spotify volume
+  goes through `spotify_control`. Russian device words (`колонки`, `динамики`,
+  `наушники`, `гарнитура`, `уши`) map to Windows `Speakers`/`Headphones`
+  keywords on the first attempt. If several same-class devices match, set
+  `AUDIO_DEVICE_SPEAKERS` or `AUDIO_DEVICE_HEADPHONES` to ordered
+  comma/semicolon hints such as `BrandA,Realtek`. A successful switch rebuilds
+  the TTS rodio sink and WASAPI loopback automatically.
 
 ### Windows PC control
 
@@ -256,12 +258,12 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `play_playlist_track` | Play a specific track from a named playlist. |
 | `play_set` | Build and validate a curated Spotify set. |
 | `spotify_queue` | Add to or list the Spotify queue. |
-| `spotify_control` | Pause/resume/next/previous/volume/shuffle/repeat/seek/current and client modes. |
+| `spotify_control` | Pause/resume/next/previous/volume/shuffle/repeat/seek/current and client modes; transport uses verified SMTC first. |
 | `spotify_dj` | Natural-language mood request through the Spotify CLI. |
 | `spotify_ai_dj_prompt` | Real Spotify AI DJ prompt through ADB. |
 | `spotify_devices` | List or transfer Spotify Connect playback. |
-| `media_control` | SMTC now-playing and transport control for any player. |
-| `audio_output` | List render devices or set system/app output. |
+| `media_control` | SMTC now-playing and verified transport control for any player. |
+| `audio_output` | List/switch render devices and get/set output or JARVIS volume. |
 | `read_file` | Read a text file under `JARVIS_TOOL_ROOT`. |
 | `write_file` | Create or replace a text file under `JARVIS_TOOL_ROOT`. |
 | `list_dir` | List a directory under `JARVIS_TOOL_ROOT`. |
@@ -423,7 +425,9 @@ The shell opens a floating transparent `island` and a frameless dark `main`
 window. Closing `main` hides it to the tray; left-clicking the tray toggles it.
 The tray menu opens the window, toggles microphone pause and barge mode, and
 quits cleanly. `JARVIS_HOTKEY` (default `Ctrl+Shift+Space`) toggles the main
-window or interrupts the current answer.
+window or interrupts the current answer. The island is positioned at the top
+center of its monitor, and the desktop IPC exposes output/TTS volume plus
+island visibility commands.
 
 ---
 
@@ -563,6 +567,7 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `TTS_ENGINE` | `supertonic` | `supertonic`, `silero`, or any other value -> Piper. |
 | `TTS_MAX_SENTENCES` | `2` | Spoken sentence cap, clamped to 1–32. |
 | `TTS_MAX_CHARS` | `300` | Spoken character cap, clamped to 50–5000. |
+| `TTS_VOLUME` | `100` | Assistant speech volume, clamped to 0–100 and stored as 0.0–1.0. |
 | `SUPERTONIC_PYTHON` | `supertonic-venv/Scripts/python.exe` | Supertonic interpreter. |
 | `SUPERTONIC_SCRIPT` | `supertonic_worker.py` | Persistent worker script. |
 | `SUPERTONIC_VOICE` | `M3` | Supertonic voice. |

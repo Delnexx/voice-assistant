@@ -105,6 +105,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
         EngineEvent::Transcript { text, .. } => push_transcript(snapshot, "user", text),
         EngineEvent::AssistantReply { text, .. } => push_transcript(snapshot, "assistant", text),
         EngineEvent::BargeModeChanged(mode) => snapshot.barge_mode = *mode,
+        EngineEvent::TtsVolumeChanged(_) => {}
         EngineEvent::Error(err) => push_transcript(snapshot, "system", err),
         _ => {}
     }
@@ -225,8 +226,9 @@ fn setup_windows(app: &mut tauri::App) -> tauri::Result<()> {
     {
         let scale = monitor.scale_factor();
         let width = (240.0 * scale) as i32;
-        let x = ((monitor.size().width as i32 - width) / 2).max(0);
-        let y = (12.0 * scale) as i32;
+        let origin = monitor.position();
+        let x = origin.x + ((monitor.size().width as i32 - width) / 2).max(0);
+        let y = origin.y + (12.0 * scale) as i32;
         let _ = island.set_position(tauri::PhysicalPosition::new(x, y));
     }
 
@@ -434,6 +436,83 @@ fn set_muted(state: State<'_, DesktopState>, muted: bool) -> Result<(), String> 
         .map_err(|_| "engine is not running".to_string())
 }
 
+fn tts_percent(volume: f32) -> u8 {
+    if volume.is_finite() {
+        (volume.clamp(0.0, 1.0) * 100.0).round() as u8
+    } else {
+        100
+    }
+}
+
+fn tts_unit(percent: u8) -> f32 {
+    percent.min(100) as f32 / 100.0
+}
+
+#[tauri::command]
+async fn get_output_volume(
+    state: State<'_, DesktopState>,
+    device: Option<String>,
+) -> Result<u8, String> {
+    let cfg = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        jarvis_rs::audio_output::get_volume(&cfg, device.as_deref())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn set_output_volume(
+    state: State<'_, DesktopState>,
+    value: u8,
+    device: Option<String>,
+    target: Option<String>,
+) -> Result<String, String> {
+    let cfg = state.config.clone();
+    let target = target.unwrap_or_else(|| "system".to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        jarvis_rs::audio_output::set_volume(&cfg, &target, device.as_deref(), value)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+fn get_tts_volume() -> u8 {
+    tts_percent(jarvis_rs::tts::volume())
+}
+
+#[tauri::command]
+fn set_tts_volume(state: State<'_, DesktopState>, value: u8) -> Result<(), String> {
+    let volume = tts_unit(value);
+    jarvis_rs::tts::set_volume(volume);
+    state
+        .commands
+        .send(EngineCommand::SetTtsVolume(volume))
+        .map_err(|_| "engine is not running".to_string())
+}
+
+#[tauri::command]
+fn set_island_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("island")
+        .ok_or_else(|| "island window not found".to_string())?;
+    if visible {
+        window.show().map_err(|err| err.to_string())
+    } else {
+        window.hide().map_err(|err| err.to_string())
+    }
+}
+
+#[tauri::command]
+fn is_island_visible(app: AppHandle) -> bool {
+    app.get_webview_window("island")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 fn set_barge_mode(state: State<'_, DesktopState>, mode: BargeMode) -> Result<(), String> {
     if let Ok(mut snapshot) = state.snapshot.lock() {
@@ -507,6 +586,12 @@ fn main() {
             interrupt_turn,
             set_muted,
             set_barge_mode,
+            get_output_volume,
+            set_output_volume,
+            get_tts_volume,
+            set_tts_volume,
+            set_island_visible,
+            is_island_visible,
             list_audio_outputs,
             set_audio_output,
             show_main_window,

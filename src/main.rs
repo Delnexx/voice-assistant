@@ -339,6 +339,9 @@ fn render_event(event: EngineEvent) {
         EngineEvent::BargeModeChanged(mode) => {
             println!("Режим barge-in: {}.", mode.as_str());
         }
+        EngineEvent::TtsVolumeChanged(volume) => {
+            println!("Громкость JARVIS: {}%.", (volume * 100.0).round() as u8);
+        }
         EngineEvent::Error(err) => eprintln!("Ошибка: {err}"),
     }
 }

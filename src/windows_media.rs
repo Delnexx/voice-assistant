@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use windows::Media::Control::{
@@ -206,6 +206,53 @@ pub struct NowPlaying {
 impl NowPlaying {
     pub fn is_spotify(&self) -> bool {
         is_spotify_app(&self.app_id)
+    }
+}
+
+/// Confirm that an SMTC action reached the requested state. This deliberately
+/// checks the reported playback status/track instead of trusting the async
+/// command's boolean acknowledgement.
+pub fn action_confirms(action: &str, before: &NowPlaying, after: &NowPlaying) -> bool {
+    match action {
+        "pause" => matches!(after.status.as_str(), "paused" | "stopped"),
+        "play" => after.status == "playing",
+        "toggle" => {
+            after.status != before.status
+                && matches!(after.status.as_str(), "playing" | "paused" | "stopped")
+        }
+        "next" | "previous" => {
+            after.title != before.title
+                || after.artist != before.artist
+                || after.album != before.album
+        }
+        _ => false,
+    }
+}
+
+/// Poll SMTC for a short bounded window (~250 ms plus one final poll) until the
+/// requested transition is visible. Callers must not report success when this
+/// returns `None`.
+pub async fn confirm_action(
+    action: &str,
+    before: &NowPlaying,
+    prefer_spotify: bool,
+) -> Option<NowPlaying> {
+    // Spotify's SMTC status typically propagates in ~250-300 ms. Keep the
+    // bounded wait close to the requested 250 ms but allow one final poll.
+    const CONFIRM_TIMEOUT: Duration = Duration::from_millis(300);
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+    let deadline = Instant::now() + CONFIRM_TIMEOUT;
+    loop {
+        if let Ok(Some(after)) = now_playing(prefer_spotify).await
+            && action_confirms(action, before, &after)
+        {
+            return Some(after);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::sleep(remaining.min(POLL_INTERVAL)).await;
     }
 }
 
@@ -480,7 +527,53 @@ fn status_label(status: GlobalSystemMediaTransportControlsSessionPlaybackStatus)
 
 #[cfg(test)]
 mod tests {
-    use super::{duck_volume, is_spotify_app, select_session, should_duck_session};
+    use super::{
+        NowPlaying, action_confirms, duck_volume, is_spotify_app, select_session,
+        should_duck_session,
+    };
+
+    fn media(status: &str, title: &str) -> NowPlaying {
+        NowPlaying {
+            app_id: "Spotify.exe".to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            status: status.to_string(),
+        }
+    }
+
+    #[test]
+    fn confirms_pause_only_after_status_leaves_playing() {
+        let playing = media("playing", "Song");
+        let paused = media("paused", "Song");
+        let still_playing = media("playing", "Song");
+        assert!(action_confirms("pause", &playing, &paused));
+        assert!(action_confirms(
+            "pause",
+            &playing,
+            &media("stopped", "Song")
+        ));
+        assert!(!action_confirms("pause", &playing, &still_playing));
+        assert!(action_confirms("play", &paused, &playing));
+        assert!(!action_confirms("play", &playing, &paused));
+    }
+
+    #[test]
+    fn confirms_track_skip_only_after_metadata_changes() {
+        let before = media("playing", "Song A");
+        let after = NowPlaying {
+            title: "Song B".to_string(),
+            ..before.clone()
+        };
+        assert!(action_confirms("next", &before, &after));
+        assert!(!action_confirms("next", &before, &before));
+        assert!(action_confirms(
+            "toggle",
+            &before,
+            &media("paused", "Song A")
+        ));
+        assert!(!action_confirms("toggle", &before, &before));
+    }
 
     #[test]
     fn filters_system_sounds_and_self() {

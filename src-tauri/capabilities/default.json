@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default JARVIS desktop permissions",
   "windows": ["main", "island"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

@@ -122,10 +122,11 @@ pub enum EngineEvent {
     },
     NowPlaying(Option<MediaSummary>),
     BargeModeChanged(BargeMode),
+    TtsVolumeChanged(f32),
     Error(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EngineCommand {
     SubmitText { text: String, speak: bool },
@@ -134,6 +135,7 @@ pub enum EngineCommand {
     SetMuted(bool),
     ToggleMute,
     SetBargeMode(BargeMode),
+    SetTtsVolume(f32),
     RescanPcMap,
     Shutdown,
 }
@@ -765,6 +767,17 @@ impl JarvisEngine {
                     }
                     self.set_state(AssistantState::Idle);
                 }
+                CommandOutcome::Continue(None)
+            }
+            EngineCommand::SetTtsVolume(volume) => {
+                let volume = if volume.is_finite() {
+                    volume.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                self.cfg.tts_volume = volume;
+                self.tts.set_volume(volume);
+                self.emit(EngineEvent::TtsVolumeChanged(volume));
                 CommandOutcome::Continue(None)
             }
             EngineCommand::SetBargeMode(mode) => {
@@ -2031,6 +2044,10 @@ mod tests {
         assert_eq!(barge["type"], "set_barge_mode");
         assert_eq!(barge["data"], "live");
 
+        let volume = serde_json::to_value(EngineCommand::SetTtsVolume(0.4)).unwrap();
+        assert_eq!(volume["type"], "set_tts_volume");
+        assert!((volume["data"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+
         let rescan = serde_json::to_value(EngineCommand::RescanPcMap).unwrap();
         assert_eq!(rescan["type"], "rescan_pc_map");
         assert!(rescan["data"].is_null());
@@ -2042,6 +2059,14 @@ mod tests {
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["type"], "barge_mode_changed");
         assert_eq!(value["data"], "classic");
+    }
+
+    #[test]
+    fn tts_volume_event_serializes() {
+        let event = EngineEvent::TtsVolumeChanged(0.65);
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "tts_volume_changed");
+        assert!((value["data"].as_f64().unwrap() - 0.65).abs() < 1e-6);
     }
 
     #[test]

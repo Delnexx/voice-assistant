@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,10 +23,68 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Set by the rodio stream error callback. The engine polls this and reopens
 /// the sink even when Windows changes the default device outside our tool.
+type ActivePlayer = Arc<Mutex<Option<Arc<Player>>>>;
+
 static OUTPUT_STREAM_INVALID: AtomicBool = AtomicBool::new(false);
+static TTS_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static TTS_CONTROL_TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
+static ACTIVE_PLAYER: Mutex<Option<ActivePlayer>> = Mutex::new(None);
 
 pub fn take_output_stream_invalid() -> bool {
     OUTPUT_STREAM_INVALID.swap(false, Ordering::SeqCst)
+}
+
+fn clamp_tts_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn store_tts_volume(volume: f32) -> f32 {
+    let volume = clamp_tts_volume(volume);
+    TTS_VOLUME_BITS.store(volume.to_bits(), Ordering::SeqCst);
+    volume
+}
+
+pub fn volume() -> f32 {
+    f32::from_bits(TTS_VOLUME_BITS.load(Ordering::SeqCst))
+}
+
+fn apply_active_volume(volume: f32) {
+    if let Ok(slot) = ACTIVE_PLAYER.lock()
+        && let Some(current) = slot.as_ref()
+        && let Ok(player) = current.lock()
+        && let Some(player) = player.as_ref()
+    {
+        player.set_volume(volume);
+    }
+}
+
+fn send_volume_command(volume: f32) {
+    if let Ok(slot) = TTS_CONTROL_TX.lock()
+        && let Some(tx) = slot.as_ref()
+    {
+        let _ = tx.send(Cmd::SetVolume(volume));
+    }
+}
+
+fn clear_global_handles() {
+    if let Ok(mut slot) = TTS_CONTROL_TX.lock() {
+        *slot = None;
+    }
+    if let Ok(mut slot) = ACTIVE_PLAYER.lock() {
+        *slot = None;
+    }
+}
+
+/// Set assistant speech volume without waiting for the playback queue. The
+/// global path is used by the voice `audio_output` tool and desktop IPC.
+pub fn set_volume(volume: f32) {
+    let volume = store_tts_volume(volume);
+    apply_active_volume(volume);
+    send_volume_command(volume);
 }
 
 fn report_sink_error(err: cpal::Error) {
@@ -127,6 +185,7 @@ impl StderrTail {
 enum Cmd {
     Speak { text: String, generation: u64 },
     Beep { generation: u64 },
+    SetVolume(f32),
     Stop,
     Reset,
     Warmup,
@@ -140,6 +199,7 @@ enum Cmd {
 enum Play {
     File { path: PathBuf, generation: u64 },
     Beep { generation: u64 },
+    SetVolume(f32),
     ReopenOutput,
     Marker(Sender<()>),
 }
@@ -184,6 +244,13 @@ impl TtsHandle {
     pub fn reopen_output(&self) {
         let _ = self.tx.send(Cmd::ReopenOutput);
     }
+
+    /// Apply assistant speech volume immediately to the active utterance.
+    pub fn set_volume(&self, volume: f32) {
+        let volume = store_tts_volume(volume);
+        apply_active_volume(volume);
+        let _ = self.tx.send(Cmd::SetVolume(volume));
+    }
 }
 
 pub struct Tts {
@@ -208,6 +275,13 @@ impl Tts {
         let first_audio: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let turn_stats: Arc<Mutex<TtsTurnStats>> = Arc::new(Mutex::new(TtsTurnStats::default()));
         let debug = cfg.debug;
+        let _ = store_tts_volume(cfg.tts_volume);
+        if let Ok(mut slot) = TTS_CONTROL_TX.lock() {
+            *slot = Some(tx.clone());
+        }
+        if let Ok(mut slot) = ACTIVE_PLAYER.lock() {
+            *slot = Some(current.clone());
+        }
 
         let play_handle = {
             let current = current.clone();
@@ -304,6 +378,15 @@ impl Tts {
         }
     }
 
+    /// Apply assistant speech volume immediately to the active utterance.
+    pub fn set_volume(&self, volume: f32) {
+        let volume = store_tts_volume(volume);
+        apply_active_volume(volume);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::SetVolume(volume));
+        }
+    }
+
     /// Stop playback and invalidate every queued/in-flight utterance without
     /// waiting for synthesis to drain.
     pub fn interrupt(&self) {
@@ -353,6 +436,9 @@ impl Tts {
     }
 
     pub fn finish(mut self) {
+        // Drop the static sender clone first, otherwise `synth_loop` never
+        // observes a disconnected channel and `join()` below would hang.
+        clear_global_handles();
         drop(self.tx.take());
         drop(self.stop_handle.take());
         if let Some(handle) = self.synth_handle.take() {
@@ -393,6 +479,11 @@ fn synth_loop(
             }
             Cmd::ReopenOutput => {
                 if play_tx.send(Play::ReopenOutput).is_err() {
+                    break;
+                }
+            }
+            Cmd::SetVolume(volume) => {
+                if play_tx.send(Play::SetVolume(volume)).is_err() {
                     break;
                 }
             }
@@ -590,6 +681,11 @@ fn playback_loop(
 
     for item in rx {
         match item {
+            Play::SetVolume(volume) => {
+                // The sender already stored this value globally; applying it
+                // directly avoids a stale queued value overwriting a newer one.
+                apply_active_volume(volume);
+            }
             Play::ReopenOutput => {
                 crate::audio::set_output_level(0.0);
                 if let Ok(mut slot) = current.lock()
@@ -622,6 +718,8 @@ fn playback_loop(
                 if let Ok(file) = File::open(&path) {
                     if let Ok(decoder) = rodio::Decoder::new(BufReader::new(file)) {
                         let player = Player::connect_new(sink.mixer());
+                        let mut applied_volume = volume();
+                        player.set_volume(applied_volume);
                         player.append(LevelTap::new(decoder));
                         let player = Arc::new(player);
                         let started_at = Instant::now();
@@ -653,6 +751,11 @@ fn playback_loop(
                             ) {
                                 break;
                             }
+                            let target = volume();
+                            if (target - applied_volume).abs() > 0.001 {
+                                player.set_volume(target);
+                                applied_volume = target;
+                            }
                             thread::sleep(Duration::from_millis(20));
                         }
                         drop(player);
@@ -680,6 +783,7 @@ fn playback_loop(
                     continue;
                 };
                 let player = Player::connect_new(sink.mixer());
+                player.set_volume(volume());
                 player.append(
                     SineWave::new(880.0)
                         .take_duration(Duration::from_millis(110))
@@ -1163,7 +1267,9 @@ impl Drop for SupertonicWorker {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cmd, SupertonicWorker, TtsHandle, sanitize_for_speech, utterance_is_stale};
+    use super::{
+        Cmd, SupertonicWorker, TtsHandle, clamp_tts_volume, sanitize_for_speech, utterance_is_stale,
+    };
     use crate::config::Config;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1184,6 +1290,14 @@ mod tests {
             generation: generation.clone(),
         };
         (handle, rx, generation, stopped)
+    }
+
+    #[test]
+    fn clamps_tts_volume_to_supported_range() {
+        assert_eq!(clamp_tts_volume(-0.5), 0.0);
+        assert_eq!(clamp_tts_volume(0.42), 0.42);
+        assert_eq!(clamp_tts_volume(1.5), 1.0);
+        assert_eq!(clamp_tts_volume(f32::NAN), 1.0);
     }
 
     #[test]
