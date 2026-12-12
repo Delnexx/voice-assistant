@@ -69,8 +69,8 @@ JARVIS is a Tokio application with three kinds of execution contexts:
 | Console windows | Background helpers are spawned with `CREATE_NO_WINDOW`; GUI apps stay visible. |
 
 Key crates: `tokio`, `reqwest`, `cpal`, `sonora` (WebRTC AEC3/NS), `webrtc-vad`,
-`rodio`, `rusqlite`, `rmcp`, `windows`/`windows-sys`, `arboard`, `sysinfo`, and
-optional `sherpa-onnx`.
+`rodio`, `rusqlite`, `rmcp`, `windows`/`windows-sys`, `arboard`, `sysinfo`,
+optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 
 ---
 
@@ -297,6 +297,14 @@ jarvis-rs/
 │   ├── aliases.rs          # aliases.json loading
 │   ├── audio_output.rs     # SoundVolumeView device routing
 │   └── android_dj.rs       # ADB + UIAutomator Spotify AI DJ bridge
+├── src-tauri/              # optional Tauri v2 desktop shell (independent crate)
+│   ├── src/main.rs         # engine bridge, tray, hotkey, IPC commands
+│   ├── tauri.conf.json     # island + main windows and bundle config
+│   └── icons/              # generated app icons
+├── ui/                     # Vite + React + Tailwind v4 frontend
+│   ├── src/                # island and main window views
+│   └── package.json
+├── package.json            # npm workspace + desktop dev/build scripts
 ├── scripts/
 │   ├── agent-check.ps1     # fmt, clippy, release tests, release build, --config
 │   └── mcp_test_server.py  # minimal stdio MCP echo server for client tests
@@ -394,6 +402,28 @@ cargo build --release
 # or
 .\run.cmd
 ```
+
+### Desktop shell (Tauri)
+
+The optional Tauri v2 shell lives in `src-tauri/` with a Vite + React + Tailwind
+UI in `ui/`. It is an independent crate, so the root CLI gate stays fast and
+does not depend on `ui/dist`.
+
+```powershell
+npm --prefix ui install
+npm --prefix ui run build
+cargo build --release --manifest-path src-tauri/Cargo.toml
+```
+
+For UI hot reload, run `npm --prefix ui run dev` in one terminal and
+`cargo run --manifest-path src-tauri/Cargo.toml --no-default-features` in
+another. Direct release builds enable the bundled `custom-protocol` assets.
+
+The shell opens a floating transparent `island` and a frameless dark `main`
+window. Closing `main` hides it to the tray; left-clicking the tray toggles it.
+The tray menu opens the window, toggles microphone pause and barge mode, and
+quits cleanly. `JARVIS_HOTKEY` (default `Ctrl+Shift+Space`) toggles the main
+window or interrupts the current answer.
 
 ---
 
@@ -668,7 +698,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 130 tests). Four
+`cargo test --release` runs the unit suite (currently 132 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

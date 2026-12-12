@@ -1,0 +1,10 @@
+{
+  "name": "jarvis-workspace",
+  "private": true,
+  "scripts": {
+    "ui:dev": "npm --prefix ui run dev",
+    "ui:build": "npm --prefix ui run build",
+    "tauri:dev": "cargo run --manifest-path src-tauri/Cargo.toml --no-default-features",
+    "tauri:build": "cargo build --release --manifest-path src-tauri/Cargo.toml"
+  }
+}

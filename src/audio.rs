@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,6 +78,40 @@ pub type LoopbackFrames = Arc<Mutex<VecDeque<[f32; AEC_FRAME_SAMPLES]>>>;
 /// wake listener and the TTS output thread observe it and rebuild their device
 /// handles without restarting the process.
 static OUTPUT_ROUTE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static INPUT_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+static OUTPUT_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+
+fn clamp_level(level: f32) -> f32 {
+    if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Lock-free normalized microphone level used by the desktop telemetry ticker.
+pub fn set_input_level(level: f32) {
+    INPUT_LEVEL_BITS.store(clamp_level(level).to_bits(), Ordering::Relaxed);
+}
+
+pub fn input_level() -> f32 {
+    f32::from_bits(INPUT_LEVEL_BITS.load(Ordering::Relaxed))
+}
+
+/// Lock-free normalized TTS playback envelope used by the desktop telemetry
+/// ticker. Audio callbacks must never allocate or take a lock for this path.
+pub fn set_output_level(level: f32) {
+    OUTPUT_LEVEL_BITS.store(clamp_level(level).to_bits(), Ordering::Relaxed);
+}
+
+pub fn output_level() -> f32 {
+    f32::from_bits(OUTPUT_LEVEL_BITS.load(Ordering::Relaxed))
+}
+
+pub fn reset_audio_levels() {
+    INPUT_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    OUTPUT_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+}
 
 pub fn mark_output_route_changed() {
     OUTPUT_ROUTE_EPOCH.fetch_add(1, Ordering::SeqCst);
@@ -824,6 +858,21 @@ mod tests {
     };
     use std::f32::consts::PI;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn audio_level_atomics_clamp_reset_and_stay_bounded() {
+        super::set_input_level(-1.0);
+        assert_eq!(super::input_level(), 0.0);
+        super::set_input_level(2.0);
+        assert_eq!(super::input_level(), 1.0);
+        super::set_output_level(0.5);
+        assert!((super::output_level() - 0.5).abs() < f32::EPSILON);
+        super::set_output_level(f32::NAN);
+        assert_eq!(super::output_level(), 0.0);
+        super::reset_audio_levels();
+        assert_eq!(super::input_level(), 0.0);
+        assert_eq!(super::output_level(), 0.0);
+    }
 
     const RATE_48K: u32 = 48_000;
     const TARGET: u32 = 16_000;

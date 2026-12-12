@@ -1,0 +1,131 @@
+@import "tailwindcss";
+
+:root {
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  color-scheme: dark;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: transparent;
+}
+
+body.island-window {
+  background: transparent !important;
+  pointer-events: none;
+}
+
+body.island-window .island-capsule {
+  pointer-events: auto;
+}
+
+body.main-window {
+  overflow: auto;
+  background: #080d1a !important;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+[data-tauri-drag-region] {
+  user-select: none;
+}
+
+.titlebar-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 1.75rem;
+  border-radius: 0.45rem;
+  color: #94a3b8;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.titlebar-button:hover {
+  background: rgba(148, 163, 184, 0.12);
+  color: #f8fafc;
+}
+
+.titlebar-button.close:hover {
+  background: rgba(239, 68, 68, 0.85);
+  color: white;
+}
+
+.island-shell {
+  background:
+    radial-gradient(circle at 18% 50%, rgba(94, 234, 212, 0.16), transparent 38%),
+    rgba(8, 13, 26, 0.86);
+  backdrop-filter: blur(22px) saturate(1.25);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.island-pulse {
+  --level: 0;
+  width: 0.62rem;
+  height: 0.62rem;
+  border-radius: 9999px;
+  background: #5eead4;
+  transform: scale(calc(0.86 + var(--level) * 0.72));
+  box-shadow: 0 0 calc(6px + var(--level) * 28px) rgba(94, 234, 212, 0.8);
+  transition:
+    transform 80ms linear,
+    box-shadow 80ms linear,
+    background-color 180ms ease;
+}
+
+.island-halo {
+  --level: 0;
+  opacity: calc(0.12 + var(--level) * 0.35);
+  transform: scale(calc(1 + var(--level) * 0.9));
+  transition:
+    transform 80ms linear,
+    opacity 80ms linear;
+}
+
+.island-capsule {
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.island-capsule:hover {
+  border-color: rgba(94, 234, 212, 0.35);
+  transform: translateY(-1px);
+}
+
+.transcript-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(94, 234, 212, 0.25) transparent;
+}
+
+.transcript-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+.transcript-scroll::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: rgba(94, 234, 212, 0.22);
+}

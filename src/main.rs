@@ -308,6 +308,7 @@ fn render_event(event: EngineEvent) {
         EngineEvent::StateChanged(AssistantState::Idle) => {}
         EngineEvent::StateChanged(AssistantState::Thinking) => {}
         EngineEvent::StateChanged(AssistantState::Speaking) => {}
+        EngineEvent::AudioLevel { .. } => {}
         EngineEvent::Transcript { text, .. } => println!("Ты: {text}"),
         EngineEvent::AssistantSentence(_) | EngineEvent::NowPlaying(_) => {}
         EngineEvent::TurnPerf(metrics) => println!("{}", perf_line(&metrics)),

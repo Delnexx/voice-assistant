@@ -39,6 +39,8 @@ const MIN_SPEECH_MS: u64 = 200;
 /// Safety cap used when `WAKE_MAX_SEGMENT_SECS=0` so a stuck VAD cannot grow
 /// one segment until memory is exhausted.
 const UNBOUNDED_SEGMENT_CAP_SECS: u64 = 180;
+/// AEC frames are normalized to this RMS for the desktop input meter.
+const INPUT_LEVEL_RMS_REFERENCE: f32 = 0.12;
 /// Ignore microphone input briefly after a spoken reply so the room's echo tail
 /// of the last TTS word does not become a ghost follow-up command.
 const ECHO_TAIL_MS: u64 = 180;
@@ -689,6 +691,7 @@ fn run_listener(
 
         if epoch != last_epoch {
             last_epoch = epoch;
+            audio::set_input_level(0.0);
             resampler.reset();
             segmenter.reset();
             frame_buf.clear();
@@ -706,6 +709,7 @@ fn run_listener(
         }
 
         if !enabled {
+            audio::set_input_level(0.0);
             while audio_rx.try_recv().is_ok() {
                 last_audio = Instant::now();
             }
@@ -719,6 +723,7 @@ fn run_listener(
 
         // Discard the room's trailing TTS reverb right after a spoken reply.
         if ignore_until.is_some_and(|until| Instant::now() < until) {
+            audio::set_input_level(0.0);
             while audio_rx.try_recv().is_ok() {
                 last_audio = Instant::now();
             }
@@ -751,6 +756,16 @@ fn run_listener(
                         }
                         let _ = processor.process_capture_f32(&mut aec_frame);
                     }
+
+                    let frame_rms = (aec_frame.iter().map(|sample| sample * sample).sum::<f32>()
+                        / aec_frame.len() as f32)
+                        .sqrt();
+                    let input_level = if frame_rms < 0.0005 {
+                        0.0
+                    } else {
+                        (frame_rms / INPUT_LEVEL_RMS_REFERENCE).clamp(0.0, 1.0)
+                    };
+                    audio::set_input_level(input_level);
 
                     capture_buf.extend_from_slice(&aec_frame);
                     if capture_buf.len() < FRAME_SAMPLES {
@@ -815,6 +830,7 @@ fn run_listener(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                audio::set_input_level(0.0);
                 if last_audio.elapsed() > Duration::from_secs(5) {
                     eprintln!("wake: микрофон перестал присылать аудио, перезапускаю слушатель");
                     break;
@@ -836,6 +852,7 @@ fn run_listener(
         }
     }
 
+    audio::set_input_level(0.0);
     drop(stream);
     // Invalidate in-flight STT work when the listener itself goes down, then
     // let the worker finish the current call and exit.
