@@ -1434,7 +1434,7 @@ mod tests {
     fn tool_context_survives_system_prompt_rebuild() {
         let previous = json!({
             "role": "system",
-            "content": "base\n\n[Tools]\n- play_music -> badCurt — Rolls-Royce"
+            "content": "base\n\n[Tools]\n- play_music -> Example Artist — Example Track"
         });
         let rebuilt = super::carry_tool_context(
             Some(&previous),
@@ -1443,7 +1443,7 @@ mod tests {
         let content = rebuilt["content"].as_str().unwrap();
         assert!(content.starts_with("fresh base"));
         assert!(content.contains("[Tools]"));
-        assert!(content.contains("play_music -> badCurt"));
+        assert!(content.contains("play_music -> Example Artist"));
     }
 
     #[test]

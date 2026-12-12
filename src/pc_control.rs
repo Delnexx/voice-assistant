@@ -245,13 +245,24 @@ fn standard_folders() -> Vec<(String, PathBuf)> {
     let home = std::env::var("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("C:\\Users\\user"));
+    standard_folders_from(&home)
+}
+
+fn standard_folders_from(home: &Path) -> Vec<(String, PathBuf)> {
     [
         ("Desktop", "Desktop"),
         ("Downloads", "Downloads"),
         ("Documents", "Documents"),
     ]
     .into_iter()
-    .map(|(label, folder)| (label.to_string(), home.join(folder)))
+    .filter_map(|(label, folder)| {
+        let direct = home.join(folder);
+        if direct.is_dir() {
+            return Some((label.to_string(), direct));
+        }
+        let onedrive = home.join("OneDrive").join(folder);
+        onedrive.is_dir().then(|| (label.to_string(), onedrive))
+    })
     .collect()
 }
 
@@ -482,7 +493,7 @@ pub fn transliterate_ru(input: &str) -> String {
     out
 }
 
-/// Consonant skeleton used for loose phonetic matching ("Бэдкёрт" ~ badCurt).
+/// Consonant skeleton used for loose phonetic matching("Роуд Трип" ~ "Road Trip").
 pub fn phonetic_key(input: &str) -> String {
     let latin = transliterate_ru(&normalize_for_match(input));
     latin
@@ -576,7 +587,6 @@ const APP_ALIASES: &[(&str, &str)] = &[
     ("спотифаем", "spotify"),
     ("терминал", "windows terminal"),
     ("wt", "windows terminal"),
-    ("каринг", "karing"),
 ];
 
 fn app_query_variants(query: &str) -> Vec<String> {
@@ -1855,12 +1865,11 @@ mod tests {
 
     #[test]
     fn fuzzy_playlist_names_survive_transliteration() {
-        assert!(fuzzy_name_score("Бэдкёрт", "badCurt").is_some());
-        assert!(fuzzy_name_score("Бэдкёрд", "badCurt").is_some());
-        assert!(fuzzy_name_score("бэткёрт", "badCurt").is_some());
-        assert!(fuzzy_name_score("баткурт", "badCurt").is_some());
         assert!(fuzzy_name_score("роуд трип", "Road Trip").is_some());
-        assert!(fuzzy_name_score("случайный набор", "badCurt").is_none());
+        assert!(fuzzy_name_score("роад трип", "Road Trip").is_some());
+        assert!(fuzzy_name_score("роуд треп", "Road Trip").is_some());
+        assert!(fuzzy_name_score("роут трип", "Road Trip").is_some());
+        assert!(fuzzy_name_score("случайный набор", "Road Trip").is_none());
     }
 
     #[test]
@@ -1870,6 +1879,48 @@ mod tests {
         assert!(!map.playlists.is_empty());
         assert!(!map.macros.is_empty());
         assert!(!map.notes.is_empty());
+        assert!(
+            map.playlists
+                .iter()
+                .any(|playlist| playlist == "Example Mix")
+        );
+    }
+
+    #[test]
+    fn standard_folders_only_existing_with_onedrive_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-folders-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Desktop")).unwrap();
+        std::fs::create_dir_all(dir.join("Documents")).unwrap();
+        std::fs::create_dir_all(dir.join("OneDrive/Documents")).unwrap();
+        std::fs::create_dir_all(dir.join("OneDrive/Downloads")).unwrap();
+
+        let folders: HashMap<String, PathBuf> = standard_folders_from(&dir).into_iter().collect();
+        assert_eq!(folders.get("Desktop"), Some(&dir.join("Desktop")));
+        assert_eq!(folders.get("Documents"), Some(&dir.join("Documents")));
+        assert_eq!(
+            folders.get("Downloads"),
+            Some(&dir.join("OneDrive").join("Downloads"))
+        );
+
+        std::fs::remove_dir_all(dir.join("Documents")).unwrap();
+        let folders: HashMap<String, PathBuf> = standard_folders_from(&dir).into_iter().collect();
+        assert_eq!(
+            folders.get("Documents"),
+            Some(&dir.join("OneDrive").join("Documents"))
+        );
+
+        std::fs::remove_dir_all(dir.join("OneDrive").join("Downloads")).unwrap();
+        let folders: HashMap<String, PathBuf> = standard_folders_from(&dir).into_iter().collect();
+        assert!(!folders.contains_key("Downloads"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1899,7 +1950,7 @@ mod tests {
                 ("Desktop".to_string(), "C:\\Users\\u\\Desktop".to_string()),
                 ("мои".to_string(), "D:\\Detected".to_string()),
             ]),
-            playlists: vec!["badCurt".to_string()],
+            playlists: vec!["Road Trip".to_string()],
             notes: vec!["Monitor #1".to_string()],
             ..PcMap::default()
         };
@@ -1907,7 +1958,7 @@ mod tests {
         assert_eq!(merged.folders["мои"], "D:\\Mine");
         assert!(merged.folders.contains_key("Desktop"));
         assert_eq!(merged.macros.len(), 1);
-        assert_eq!(merged.playlists, ["badCurt"]);
+        assert_eq!(merged.playlists, ["Road Trip"]);
         let parsed = parse_pc_map(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed, merged);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1964,13 +2015,13 @@ mod tests {
     fn environment_passport_is_compact_and_complete() {
         let map = PcMap {
             folders: HashMap::from([("проекты".to_string(), "D:\\Projects".to_string())]),
-            playlists: vec!["badCurt".to_string()],
+            playlists: vec!["Road Trip".to_string()],
             macros: vec![PcMacro {
                 name: "Звук".to_string(),
                 description: "настройки".to_string(),
                 command: "Start-Process ms-settings:sound".to_string(),
             }],
-            notes: vec!["микрофон fifine".to_string()],
+            notes: vec!["микрофон основной".to_string()],
             ..PcMap::default()
         };
         let folders = vec![(
@@ -2000,8 +2051,8 @@ mod tests {
         assert!(text.contains("C:\\ free="));
         assert!(text.contains("#1* 1920x1080"));
         assert!(text.contains("project") || text.contains("проекты"));
-        assert!(text.contains("badCurt"));
-        assert!(text.contains("микрофон fifine"));
+        assert!(text.contains("Road Trip"));
+        assert!(text.contains("микрофон основной"));
         assert!(text.len() < 3_000);
     }
 

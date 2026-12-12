@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ const FRAME_SAMPLES: usize = (TARGET_RATE as usize * FRAME_MS as usize) / 1000;
 const PREROLL_MS: u64 = 300;
 const START_SPEECH_FRAMES: usize = 3;
 const MIN_SPEECH_MS: u64 = 200;
+/// Safety cap used when `WAKE_MAX_SEGMENT_SECS=0` so a stuck VAD cannot grow
+/// one segment until memory is exhausted.
+const UNBOUNDED_SEGMENT_CAP_SECS: u64 = 180;
 /// Ignore microphone input briefly after a spoken reply so the room's echo tail
 /// of the last TTS word does not become a ghost follow-up command.
 const ECHO_TAIL_MS: u64 = 180;
@@ -423,7 +426,11 @@ struct LoopbackState {
     aec: Option<audio::AecProcessor>,
 }
 
-fn open_loopback_state(cfg: &Config, healthy: &Arc<AtomicBool>) -> LoopbackState {
+fn open_loopback_state(
+    cfg: &Config,
+    healthy: &Arc<AtomicBool>,
+    warned: &mut bool,
+) -> LoopbackState {
     if !cfg.aec_enabled {
         healthy.store(false, Ordering::SeqCst);
         return LoopbackState {
@@ -437,12 +444,15 @@ fn open_loopback_state(cfg: &Config, healthy: &Arc<AtomicBool>) -> LoopbackState
         Ok(capture) => {
             let frames = Some(capture.frames.clone());
             let aec = match audio::AecProcessor::new() {
-                Ok(processor) => Some(processor),
+                Ok(processor) => {
+                    *warned = false;
+                    Some(processor)
+                }
                 Err(err) => {
-                    static WARNED: OnceLock<()> = OnceLock::new();
-                    WARNED.get_or_init(|| {
+                    if !*warned {
                         eprintln!("aec: sonora init failed ({err}); echo cancellation disabled");
-                    });
+                        *warned = true;
+                    }
                     healthy.store(false, Ordering::SeqCst);
                     None
                 }
@@ -454,10 +464,10 @@ fn open_loopback_state(cfg: &Config, healthy: &Arc<AtomicBool>) -> LoopbackState
             }
         }
         Err(err) => {
-            static WARNED: OnceLock<()> = OnceLock::new();
-            WARNED.get_or_init(|| {
+            if !*warned {
                 eprintln!("aec: loopback недоступен ({err}); работаю без эхоподавления");
-            });
+                *warned = true;
+            }
             healthy.store(false, Ordering::SeqCst);
             LoopbackState {
                 capture: None,
@@ -500,7 +510,7 @@ fn run_listener(
     // ~22 s of 48 kHz stereo audio: enough buffer for a long STT pass without
     // dropping the user's next wake word.
     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(512);
-    let (stream, native_rate) = match open_input_stream(&cfg, audio_tx) {
+    let (stream, native_rate, input_needs_rebuild) = match open_input_stream(&cfg, audio_tx) {
         Ok(value) => value,
         Err(err) => {
             let _ = ready.send(Err(err.to_string()));
@@ -515,7 +525,8 @@ fn run_listener(
         return Ok(());
     }
 
-    let initial_loopback = open_loopback_state(&cfg, &loopback_healthy);
+    let mut loopback_warned = false;
+    let initial_loopback = open_loopback_state(&cfg, &loopback_healthy, &mut loopback_warned);
     let mut loopback = initial_loopback.capture;
     let mut loopback_frames = initial_loopback.frames;
     let mut aec = initial_loopback.aec;
@@ -626,6 +637,11 @@ fn run_listener(
             break;
         }
 
+        if input_needs_rebuild.swap(false, Ordering::SeqCst) {
+            eprintln!("wake: аудиовход изменился или вернул ошибку, перезапускаю слушатель");
+            break;
+        }
+
         let route_epoch_now = audio::output_route_epoch();
         let route_changed = route_epoch_now != route_epoch;
         if route_changed {
@@ -643,7 +659,7 @@ fn run_listener(
         }
 
         if cfg.aec_enabled && loopback_rebuild_due && Instant::now() >= loopback_retry_at {
-            let rebuilt = open_loopback_state(&cfg, &loopback_healthy);
+            let rebuilt = open_loopback_state(&cfg, &loopback_healthy, &mut loopback_warned);
             if rebuilt.capture.is_some() && rebuilt.aec.is_some() {
                 loopback = rebuilt.capture;
                 loopback_frames = rebuilt.frames;
@@ -1232,7 +1248,10 @@ fn clean_transcript(text: &str) -> String {
         .join(" ")
 }
 
-fn open_input_stream(cfg: &Config, tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
+fn open_input_stream(
+    cfg: &Config,
+    tx: SyncSender<Vec<f32>>,
+) -> Result<(cpal::Stream, u32, Arc<AtomicBool>)> {
     let device = audio::pick_device(cfg)?;
     println!("wake: микрофон {device}");
 
@@ -1249,15 +1268,18 @@ fn open_input_stream(cfg: &Config, tx: SyncSender<Vec<f32>>) -> Result<(cpal::St
         stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
     }
 
-    let err_fn = |err: cpal::Error| {
-        let text = err.to_string();
-        if !text.contains("buffer underrun or overrun") {
-            eprintln!("wake audio input error: {text}");
-        }
-    };
+    let input_needs_rebuild = Arc::new(AtomicBool::new(false));
 
     let build = |config: cpal::StreamConfig| -> Result<cpal::Stream> {
         let tx = tx.clone();
+        let flag = input_needs_rebuild.clone();
+        let err_fn = move |err: cpal::Error| {
+            let text = err.to_string();
+            if !text.contains("buffer underrun or overrun") {
+                flag.store(true, Ordering::SeqCst);
+                eprintln!("wake audio input error: {text}");
+            }
+        };
         match sample_format {
             SampleFormat::F32 => Ok(device.build_input_stream(
                 config,
@@ -1303,7 +1325,7 @@ fn open_input_stream(cfg: &Config, tx: SyncSender<Vec<f32>>) -> Result<(cpal::St
         }
     };
 
-    Ok((stream, rate))
+    Ok((stream, rate, input_needs_rebuild))
 }
 
 fn send_mono(samples: impl Iterator<Item = f32>, channels: usize, tx: &SyncSender<Vec<f32>>) {
@@ -1420,7 +1442,7 @@ impl Segmenter {
             silence_frames_needed: silence_ms.div_ceil(FRAME_MS).max(1) as usize,
             min_speech_frames: (MIN_SPEECH_MS / FRAME_MS).max(1) as usize,
             max_frames: if max_segment_secs == 0 {
-                0
+                (UNBOUNDED_SEGMENT_CAP_SECS * 1_000 / FRAME_MS) as usize
             } else {
                 (max_segment_secs * 1_000 / FRAME_MS).max(1) as usize
             },
@@ -2000,9 +2022,9 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, FRAME_SAMPLES, Mode, Segmenter, WakeEvent, WakeHandle, arm_realtime_barge_control,
-        is_filler_command, levenshtein, live_barge_ready, match_wake, match_wake_anywhere, new_vad,
-        segment_is_active, transliterate,
+        Control, FRAME_MS, FRAME_SAMPLES, Mode, Segmenter, UNBOUNDED_SEGMENT_CAP_SECS, WakeEvent,
+        WakeHandle, arm_realtime_barge_control, is_filler_command, levenshtein, live_barge_ready,
+        match_wake, match_wake_anywhere, new_vad, segment_is_active, transliterate,
     };
     use crate::config::BargeMode;
     use std::sync::atomic::AtomicBool;
@@ -2335,12 +2357,12 @@ mod tests {
     }
 
     #[test]
-    fn unlimited_segment_length_keeps_long_speech_open() {
+    fn zero_segment_cap_keeps_moderate_speech_open() {
         let mut segmenter = Segmenter::from_settings(0.01, 0.09, 450, 0, "aggressive", false);
         for _ in 0..800 {
             assert!(
                 segmenter.feed_frame(&frame(0.05), true, false).is_none(),
-                "unlimited segment closed early"
+                "segment closed before the 180 s safety cap"
             );
         }
         assert!(segmenter.is_speech());
@@ -2354,6 +2376,22 @@ mod tests {
             }
         }
         assert!(closed.is_some(), "1 s cap should close a long segment");
+    }
+
+    #[test]
+    fn zero_segment_cap_closes_at_180s_safety_limit() {
+        let mut segmenter = Segmenter::from_settings(0.01, 0.09, 450, 0, "aggressive", false);
+        let mut closed = None;
+        for _ in 0..(UNBOUNDED_SEGMENT_CAP_SECS * 1_000 / FRAME_MS) {
+            closed = segmenter.feed_frame(&frame(0.05), true, false);
+            if closed.is_some() {
+                break;
+            }
+        }
+        assert!(
+            closed.is_some(),
+            "0 must still enforce the 180 s safety cap"
+        );
     }
 
     #[test]
