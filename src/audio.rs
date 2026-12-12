@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -73,9 +74,24 @@ impl AecProcessor {
 
 pub type LoopbackFrames = Arc<Mutex<VecDeque<[f32; AEC_FRAME_SAMPLES]>>>;
 
+/// Bumped after SoundVolumeView changes the default render device. Both the
+/// wake listener and the TTS output thread observe it and rebuild their device
+/// handles without restarting the process.
+static OUTPUT_ROUTE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn mark_output_route_changed() {
+    OUTPUT_ROUTE_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn output_route_epoch() -> u64 {
+    OUTPUT_ROUTE_EPOCH.load(Ordering::SeqCst)
+}
+
 pub struct LoopbackCapture {
     pub stream: cpal::Stream,
     pub frames: LoopbackFrames,
+    pub healthy: Arc<AtomicBool>,
+    pub needs_rebuild: Arc<AtomicBool>,
 }
 
 /// WASAPI loopback capture on the default render device. cpal transparently
@@ -84,6 +100,12 @@ pub struct LoopbackCapture {
 /// the oldest frame is dropped on overflow so the audio callback never blocks.
 #[cfg(windows)]
 pub fn open_loopback_capture() -> Result<LoopbackCapture> {
+    open_loopback_capture_with_health(Arc::new(AtomicBool::new(true)))
+}
+
+#[cfg(windows)]
+pub fn open_loopback_capture_with_health(healthy: Arc<AtomicBool>) -> Result<LoopbackCapture> {
+    healthy.store(true, Ordering::SeqCst);
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -95,11 +117,18 @@ pub fn open_loopback_capture() -> Result<LoopbackCapture> {
     let channels = default_config.channels as usize;
     let frames: LoopbackFrames =
         Arc::new(Mutex::new(VecDeque::with_capacity(LOOPBACK_QUEUE_FRAMES)));
+    let needs_rebuild = Arc::new(AtomicBool::new(false));
 
-    let err_fn = |err: cpal::Error| {
-        let text = err.to_string();
-        if !text.contains("buffer underrun or overrun") {
-            eprintln!("loopback audio error: {text}");
+    let err_fn = {
+        let healthy = healthy.clone();
+        let needs_rebuild = needs_rebuild.clone();
+        move |err: cpal::Error| {
+            let text = err.to_string();
+            if !text.contains("buffer underrun or overrun") {
+                healthy.store(false, Ordering::SeqCst);
+                needs_rebuild.store(true, Ordering::SeqCst);
+                eprintln!("loopback audio error: {text}");
+            }
         }
     };
 
@@ -156,11 +185,21 @@ pub fn open_loopback_capture() -> Result<LoopbackCapture> {
 
     let stream = build(default_config)?;
     stream.play()?;
-    Ok(LoopbackCapture { stream, frames })
+    Ok(LoopbackCapture {
+        stream,
+        frames,
+        healthy,
+        needs_rebuild,
+    })
 }
 
 #[cfg(not(windows))]
 pub fn open_loopback_capture() -> Result<LoopbackCapture> {
+    bail!("WASAPI loopback is Windows-only")
+}
+
+#[cfg(not(windows))]
+pub fn open_loopback_capture_with_health(_healthy: Arc<AtomicBool>) -> Result<LoopbackCapture> {
     bail!("WASAPI loopback is Windows-only")
 }
 
