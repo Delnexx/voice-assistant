@@ -27,7 +27,7 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 use crate::audio;
-use crate::config::{self, Config};
+use crate::config::{self, BargeMode, Config};
 use crate::stt;
 
 const TARGET_RATE: u32 = 16_000;
@@ -78,6 +78,9 @@ struct Control {
     command_timeout: Duration,
     debug: bool,
     barge: bool,
+    voice_barge_mode: BargeMode,
+    barge_warmup: Duration,
+    barge_ready_at: Option<Instant>,
     ignore_until: Option<Instant>,
 }
 
@@ -92,6 +95,9 @@ impl Control {
             command_timeout,
             debug,
             barge: false,
+            voice_barge_mode: BargeMode::Classic,
+            barge_warmup: Duration::from_millis(300),
+            barge_ready_at: None,
             ignore_until: None,
         }
     }
@@ -103,6 +109,7 @@ pub struct WakeHandle {
     barge_rx: Arc<Mutex<Receiver<WakeEvent>>>,
     last_metrics: Arc<Mutex<Option<WakeMetrics>>>,
     control: Arc<Mutex<Control>>,
+    loopback_healthy: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -141,16 +148,26 @@ impl WakeHandle {
         let (barge_tx, barge_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let last_metrics = Arc::new(Mutex::new(None));
-        let control = Arc::new(Mutex::new(Control::new(
-            Duration::from_secs(cfg.wake_timeout_secs),
-            cfg.debug || cfg.wake_debug,
-        )));
+        let control = Arc::new(Mutex::new({
+            let mut control = Control::new(
+                Duration::from_secs(cfg.wake_timeout_secs),
+                cfg.debug || cfg.wake_debug,
+            );
+            control.voice_barge_mode = cfg.voice_barge_mode;
+            control.barge_warmup = Duration::from_millis(cfg.barge_warmup_ms);
+            control
+        }));
+        let loopback_healthy = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
 
         let cfg_thread = cfg.clone();
         let control_thread = control.clone();
         let alive_thread = alive.clone();
         let metrics_thread = last_metrics.clone();
+        let listener_control = ListenerControl {
+            control: control_thread,
+            loopback_healthy: loopback_healthy.clone(),
+        };
         let thread = thread::Builder::new()
             .name("jarvis-wake".to_string())
             .spawn(move || {
@@ -159,7 +176,7 @@ impl WakeHandle {
                     event_tx,
                     barge_tx,
                     metrics_thread,
-                    control_thread,
+                    listener_control,
                     alive_thread.clone(),
                     ready_tx,
                 );
@@ -175,6 +192,7 @@ impl WakeHandle {
                 barge_rx: Arc::new(Mutex::new(barge_rx)),
                 last_metrics,
                 control,
+                loopback_healthy,
                 alive,
                 thread: Some(thread),
             }),
@@ -234,6 +252,7 @@ impl WakeHandle {
             control.enabled = true;
             control.command_deadline = None;
             control.barge = false;
+            control.barge_ready_at = None;
             control.epoch += 1;
             control.ignore_until = None;
             if control.debug {
@@ -244,6 +263,25 @@ impl WakeHandle {
         self.drain_barge();
     }
 
+    /// Runtime barge-in mode switch for the Tauri/CLI frontend.
+    pub fn set_barge_mode(&self, mode: BargeMode) {
+        self.update(|control| {
+            control.voice_barge_mode = mode;
+            if control.debug {
+                eprintln!(
+                    "[{}] [wake] barge mode={} loopback_healthy={}",
+                    config::log_timestamp(),
+                    mode.as_str(),
+                    self.loopback_healthy.load(Ordering::SeqCst)
+                );
+            }
+        });
+    }
+
+    pub fn loopback_healthy(&self) -> bool {
+        self.loopback_healthy.load(Ordering::SeqCst)
+    }
+
     /// Idle listening while JARVIS speaks. In this mode a bare "стоп" /
     /// "хватит" also interrupts playback, not only the wake word.
     pub fn start_barge(&self) {
@@ -252,10 +290,16 @@ impl WakeHandle {
             control.enabled = true;
             control.command_deadline = None;
             control.barge = true;
+            control.barge_ready_at = Some(Instant::now() + control.barge_warmup);
             control.epoch += 1;
             control.ignore_until = None;
             if control.debug {
-                eprintln!("[{}] [wake] barge-in listening", config::log_timestamp());
+                eprintln!(
+                    "[{}] [wake] barge-in listening mode={} warmup={}ms",
+                    config::log_timestamp(),
+                    control.voice_barge_mode.as_str(),
+                    control.barge_warmup.as_millis()
+                );
             }
         });
         self.drain();
@@ -265,6 +309,7 @@ impl WakeHandle {
     pub fn end_barge(&self) {
         self.update(|control| {
             control.barge = false;
+            control.barge_ready_at = None;
             control.epoch += 1;
             if control.debug {
                 eprintln!("[{}] [wake] barge-in stopped", config::log_timestamp());
@@ -295,6 +340,7 @@ impl WakeHandle {
             let now = Instant::now();
             control.command_deadline = Some(now + timeout);
             control.barge = false;
+            control.barge_ready_at = None;
             control.ignore_until = echo_guard.then(|| now + Duration::from_millis(ECHO_TAIL_MS));
             control.epoch += 1;
             if control.debug {
@@ -366,15 +412,91 @@ impl Drop for WakeHandle {
     }
 }
 
+struct ListenerControl {
+    control: Arc<Mutex<Control>>,
+    loopback_healthy: Arc<AtomicBool>,
+}
+
+struct LoopbackState {
+    capture: Option<audio::LoopbackCapture>,
+    frames: Option<audio::LoopbackFrames>,
+    aec: Option<audio::AecProcessor>,
+}
+
+fn open_loopback_state(cfg: &Config, healthy: &Arc<AtomicBool>) -> LoopbackState {
+    if !cfg.aec_enabled {
+        healthy.store(false, Ordering::SeqCst);
+        return LoopbackState {
+            capture: None,
+            frames: None,
+            aec: None,
+        };
+    }
+
+    match audio::open_loopback_capture_with_health(healthy.clone()) {
+        Ok(capture) => {
+            let frames = Some(capture.frames.clone());
+            let aec = match audio::AecProcessor::new() {
+                Ok(processor) => Some(processor),
+                Err(err) => {
+                    static WARNED: OnceLock<()> = OnceLock::new();
+                    WARNED.get_or_init(|| {
+                        eprintln!("aec: sonora init failed ({err}); echo cancellation disabled");
+                    });
+                    healthy.store(false, Ordering::SeqCst);
+                    None
+                }
+            };
+            LoopbackState {
+                capture: Some(capture),
+                frames,
+                aec,
+            }
+        }
+        Err(err) => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                eprintln!("aec: loopback недоступен ({err}); работаю без эхоподавления");
+            });
+            healthy.store(false, Ordering::SeqCst);
+            LoopbackState {
+                capture: None,
+                frames: None,
+                aec: None,
+            }
+        }
+    }
+}
+
+fn live_barge_ready(
+    mode: BargeMode,
+    aec_enabled: bool,
+    aec_ready: bool,
+    loopback_present: bool,
+    loopback_healthy: bool,
+    warmup_ready: bool,
+) -> bool {
+    mode == BargeMode::Live
+        && aec_enabled
+        && aec_ready
+        && loopback_present
+        && loopback_healthy
+        && warmup_ready
+}
+
 fn run_listener(
     cfg: Config,
     event_tx: mpsc::Sender<WakeEvent>,
     barge_tx: mpsc::Sender<WakeEvent>,
     last_metrics: Arc<Mutex<Option<WakeMetrics>>>,
-    control: Arc<Mutex<Control>>,
+    listener_control: ListenerControl,
     alive: Arc<AtomicBool>,
     ready: SyncSender<std::result::Result<(), String>>,
 ) -> Result<()> {
+    let ListenerControl {
+        control,
+        loopback_healthy,
+    } = listener_control;
     // ~22 s of 48 kHz stereo audio: enough buffer for a long STT pass without
     // dropping the user's next wake word.
     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(512);
@@ -393,43 +515,30 @@ fn run_listener(
         return Ok(());
     }
 
-    let loopback = if cfg.aec_enabled {
-        match audio::open_loopback_capture() {
-            Ok(capture) => Some(capture),
-            Err(err) => {
-                static WARNED: OnceLock<()> = OnceLock::new();
-                WARNED.get_or_init(|| {
-                    eprintln!("aec: loopback недоступен ({err}); работаю без эхоподавления");
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let loopback_frames = loopback.as_ref().map(|capture| capture.frames.clone());
-    let mut aec = if loopback_frames.is_some() {
-        match audio::AecProcessor::new() {
-            Ok(processor) => Some(processor),
-            Err(err) => {
-                static WARNED: OnceLock<()> = OnceLock::new();
-                WARNED.get_or_init(|| {
-                    eprintln!("aec: sonora init failed ({err}); echo cancellation disabled");
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let realtime_barge = cfg.realtime_barge_in && aec.is_some() && loopback_frames.is_some();
+    let initial_loopback = open_loopback_state(&cfg, &loopback_healthy);
+    let mut loopback = initial_loopback.capture;
+    let mut loopback_frames = initial_loopback.frames;
+    let mut aec = initial_loopback.aec;
+    let mut route_epoch = audio::output_route_epoch();
+    let mut loopback_rebuild_due = loopback.is_none() || aec.is_none();
+    let mut loopback_retry_at = Instant::now();
+    let mut loopback_backoff = Duration::from_millis(500);
+    let initial_live = live_barge_ready(
+        cfg.voice_barge_mode,
+        cfg.aec_enabled,
+        aec.is_some(),
+        loopback_frames.is_some(),
+        loopback_healthy.load(Ordering::SeqCst),
+        true,
+    );
     if cfg.debug {
         eprintln!(
-            "[{}] [wake] aec={} loopback={} realtime_barge={}",
+            "[{}] [wake] aec={} loopback={} barge_mode={} live_barge={}",
             config::log_timestamp(),
             aec.is_some(),
             loopback_frames.is_some(),
-            realtime_barge
+            cfg.voice_barge_mode.as_str(),
+            initial_live
         );
     }
 
@@ -485,7 +594,17 @@ fn run_listener(
         .unwrap_or_default();
 
     loop {
-        let (stop, enabled, mut mode, mut barge, mut deadline, ignore_until, epoch) = {
+        let (
+            stop,
+            enabled,
+            mut mode,
+            mut barge,
+            mut deadline,
+            ignore_until,
+            epoch,
+            voice_barge_mode,
+            mut barge_ready_at,
+        ) = {
             let control = match control.lock() {
                 Ok(control) => control,
                 Err(_) => break,
@@ -498,11 +617,58 @@ fn run_listener(
                 control.command_deadline,
                 control.ignore_until,
                 control.epoch,
+                control.voice_barge_mode,
+                control.barge_ready_at,
             )
         };
 
         if stop {
             break;
+        }
+
+        let route_epoch_now = audio::output_route_epoch();
+        let route_changed = route_epoch_now != route_epoch;
+        if route_changed {
+            route_epoch = route_epoch_now;
+        }
+        let stream_invalid = loopback
+            .as_ref()
+            .is_some_and(|capture| capture.needs_rebuild.swap(false, Ordering::SeqCst));
+        if route_changed || stream_invalid {
+            drop(loopback.take());
+            loopback_frames = None;
+            aec = None;
+            loopback_healthy.store(false, Ordering::SeqCst);
+            loopback_rebuild_due = true;
+        }
+
+        if cfg.aec_enabled && loopback_rebuild_due && Instant::now() >= loopback_retry_at {
+            let rebuilt = open_loopback_state(&cfg, &loopback_healthy);
+            if rebuilt.capture.is_some() && rebuilt.aec.is_some() {
+                loopback = rebuilt.capture;
+                loopback_frames = rebuilt.frames;
+                aec = rebuilt.aec;
+                loopback_rebuild_due = false;
+                loopback_backoff = Duration::from_millis(500);
+                loopback_retry_at = Instant::now() + loopback_backoff;
+                // A fresh AEC3 instance needs to converge on the new device
+                // before live barge-in is allowed again.
+                if barge && let Ok(mut control) = control.lock() {
+                    let ready = Instant::now() + control.barge_warmup;
+                    control.barge_ready_at = Some(ready);
+                    barge_ready_at = Some(ready);
+                }
+                if cfg.debug {
+                    eprintln!(
+                        "[{}] [wake] loopback rebuilt; live barge ready",
+                        config::log_timestamp()
+                    );
+                }
+            } else {
+                drop(rebuilt.capture);
+                loopback_retry_at = Instant::now() + loopback_backoff;
+                loopback_backoff = (loopback_backoff * 2).min(Duration::from_millis(2_000));
+            }
         }
 
         if epoch != last_epoch {
@@ -607,8 +773,17 @@ fn run_listener(
                         last_deadline_extend = Some(Instant::now());
                     }
 
+                    let warmup_ready = barge_ready_at.is_none_or(|at| Instant::now() >= at);
+                    let live_barge = live_barge_ready(
+                        voice_barge_mode,
+                        cfg.aec_enabled,
+                        aec.is_some(),
+                        loopback_frames.is_some(),
+                        loopback_healthy.load(Ordering::SeqCst),
+                        warmup_ready,
+                    );
                     if barge
-                        && realtime_barge
+                        && live_barge
                         && segmenter.is_speech()
                         && segmenter.speech_run_ms() >= cfg.barge_speech_trigger_ms
                     {
@@ -724,6 +899,7 @@ fn timeout(
         control.mode = Mode::Idle;
         control.command_deadline = None;
         control.barge = false;
+        control.barge_ready_at = None;
         control.ignore_until = None;
         control.epoch += 1;
     }
@@ -752,6 +928,8 @@ fn pause_control(control: &Arc<Mutex<Control>>) {
         control.enabled = false;
         control.mode = Mode::Idle;
         control.command_deadline = None;
+        control.barge = false;
+        control.barge_ready_at = None;
         control.ignore_until = None;
         control.epoch += 1;
     }
@@ -1823,9 +2001,10 @@ pub fn test_wav(cfg: &Config, path: &Path) -> Result<()> {
 mod tests {
     use super::{
         Control, FRAME_SAMPLES, Mode, Segmenter, WakeEvent, WakeHandle, arm_realtime_barge_control,
-        is_filler_command, levenshtein, match_wake, match_wake_anywhere, new_vad,
+        is_filler_command, levenshtein, live_barge_ready, match_wake, match_wake_anywhere, new_vad,
         segment_is_active, transliterate,
     };
+    use crate::config::BargeMode;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1847,10 +2026,100 @@ mod tests {
             barge_rx: Arc::new(Mutex::new(barge_rx)),
             last_metrics: Arc::new(Mutex::new(None)),
             control: Arc::new(Mutex::new(Control::new(Duration::from_secs(8), false))),
+            loopback_healthy: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
             thread: None,
         };
         (handle, event_tx, barge_tx)
+    }
+
+    #[test]
+    fn live_barge_gates_on_mode_health_and_warmup() {
+        assert!(!live_barge_ready(
+            BargeMode::Classic,
+            true,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(!live_barge_ready(
+            BargeMode::Live,
+            false,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(!live_barge_ready(
+            BargeMode::Live,
+            true,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!live_barge_ready(
+            BargeMode::Live,
+            true,
+            true,
+            false,
+            true,
+            true
+        ));
+        assert!(!live_barge_ready(
+            BargeMode::Live,
+            true,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!live_barge_ready(
+            BargeMode::Live,
+            true,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(live_barge_ready(
+            BargeMode::Live,
+            true,
+            true,
+            true,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn runtime_barge_mode_switch_updates_control() {
+        let (handle, _, _) = test_handle();
+        handle.set_barge_mode(BargeMode::Live);
+        assert_eq!(
+            handle.control.lock().unwrap().voice_barge_mode,
+            BargeMode::Live
+        );
+        assert!(!handle.loopback_healthy());
+        handle.set_barge_mode(BargeMode::Classic);
+        assert_eq!(
+            handle.control.lock().unwrap().voice_barge_mode,
+            BargeMode::Classic
+        );
+    }
+
+    #[test]
+    fn start_barge_sets_warmup_deadline() {
+        let (handle, _, _) = test_handle();
+        {
+            let mut control = handle.control.lock().unwrap();
+            control.barge_warmup = Duration::from_millis(300);
+        }
+        handle.start_barge();
+        let control = handle.control.lock().unwrap();
+        assert!(control.barge);
+        assert!(control.barge_ready_at.is_some());
     }
 
     #[test]

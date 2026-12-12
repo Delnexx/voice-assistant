@@ -87,15 +87,17 @@ optional `sherpa-onnx`.
 - **Continuous chat** — after a spoken voice answer, a follow-up window opens
   without the wake word for `WAKE_TIMEOUT_SECS`; silence returns to wake-word
   listening.
-- **Barge-in** - barge listening starts only when the first spoken sentence
-  begins. The wake phrase or an explicit leading stop phrase interrupts
-  playback; a different command is queued as the next user turn. With
-  `AEC_ENABLED` and WASAPI loopback active, `REALTIME_BARGE_IN` also allows a
-  natural mid-sentence interruption without the wake word: once
-  `BARGE_SPEECH_TRIGGER_MS` of post-AEC speech is detected, TTS stops and the
-  same segmenter continues collecting the full phrase. A short
-  post-reply echo guard ignores trailing speaker reverb, and
-  `BARGE_IN_MIN_RMS` raises the RMS gate while JARVIS is speaking.
+- **Barge-in** - `VOICE_BARGE_MODE=classic` (default) interrupts only on the
+  wake phrase, an explicit stop phrase, or `Space`/`Esc`; AEC still cleans the
+  mic while listening, so speaker playback does not self-trigger. In `live`
+  mode, `AEC_ENABLED` plus a healthy WASAPI loopback also allows natural
+  mid-sentence interruptions: after `BARGE_WARMUP_MS` (AEC3 convergence) and
+  `BARGE_SPEECH_TRIGGER_MS` of post-AEC speech, TTS stops and the same
+  segmenter keeps collecting the full phrase. A loopback device error or
+  output-device switch immediately falls back to classic gating, then reopens
+  loopback with a 0.5-2 s backoff. A short post-reply echo guard ignores
+  trailing speaker reverb, and `BARGE_IN_MIN_RMS` raises the RMS gate while
+  JARVIS is speaking.
 - **Keyboard controls** — `Enter` arms the command listening window without the
   wake word, `M` toggles mute, `Space`/`Esc` interrupts speech, and `Q` quits.
   The wake word and barge-in phrases remain available while unmuted.
@@ -141,6 +143,9 @@ optional `sherpa-onnx`.
   when ADB is unavailable. `play_on_pc` transfers playback back to the desktop.
 - **Audio routing** — `audio_output` uses SoundVolumeView to list render
   devices and set the default for the whole system or a specific process.
+  Russian device words (`колонки`, `динамики`, `наушники`, `уши`) map to
+  Windows `Speakers`/`Headphones` keywords on the first attempt. A successful
+  switch rebuilds the TTS rodio sink and WASAPI loopback automatically.
 
 ### Windows PC control
 
@@ -290,7 +295,8 @@ jarvis-rs/
 │   ├── audio_output.rs     # SoundVolumeView device routing
 │   └── android_dj.rs       # ADB + UIAutomator Spotify AI DJ bridge
 ├── scripts/
-│   └── agent-check.ps1     # fmt, clippy, release tests, release build, --config
+│   ├── agent-check.ps1     # fmt, clippy, release tests, release build, --config
+│   └── mcp_test_server.py  # minimal stdio MCP echo server for client tests
 ├── supertonic_worker.py    # persistent Supertonic 3 TTS worker
 ├── silero_worker.py        # persistent Silero v5 TTS worker
 ├── tts_text.py             # shared Russian text normalization for TTS workers
@@ -309,7 +315,7 @@ jarvis-rs/
 | --- | --- |
 | `main` | Thin CLI entry point: flags, console event renderer, crossterm key forwarding, one-shot diagnostics. |
 | `lib` | Library facade re-exporting `config`, `engine`, audio, STT/TTS, tools, MCP, memory, vision, and Windows modules. |
-| `engine` | `JarvisEngine`: typed `EngineCommand` / `EngineEvent` channels, voice loop, turn orchestration, mute/listen/interrupt/shutdown, reminders, media polling. |
+| `engine` | `JarvisEngine`: typed `EngineCommand` / `EngineEvent` channels, voice loop, turn orchestration, mute/listen/interrupt/barge-mode/shutdown, reminders, media polling. |
 | `config` | Clamps and defaults for every environment variable; resolves relative runtime files; masks secrets for `--config`. |
 | `audio` | Captures F32/I16/U16 devices, downmixes, resamples with a second-order Butterworth low-pass, writes/reads 16 kHz WAVs. |
 | `wake` | Owns the cpal stream, VAD segmenter, bounded STT job queue, wake/filler/stop matching, barge-in event channel. |
@@ -503,8 +509,10 @@ host gets `/openai/v1/chat/completions`; everything else gets
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
 | `BARGE_IN_MIN_RMS` | `0.09` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
 | `AEC_ENABLED` | `1` | WebRTC AEC3 + noise suppression using WASAPI loopback; falls back to raw mic if unavailable. |
-| `REALTIME_BARGE_IN` | `1` | Speech-triggered barge-in without the wake word; active only with AEC + loopback. |
-| `BARGE_SPEECH_TRIGGER_MS` | `160` | Consecutive post-AEC speech before realtime barge-in, clamped to 80–600 ms. |
+| `VOICE_BARGE_MODE` | `classic` | `classic` = wake/stop/Space only; `live` = seamless voice barge-in, gated on AEC + healthy loopback. |
+| `BARGE_WARMUP_MS` | `300` | Ignore post-AEC speech after TTS starts while AEC3 converges, clamped to 0–2000 ms. |
+| `REALTIME_BARGE_IN` | — | Deprecated fallback when `VOICE_BARGE_MODE` is unset: `1`/`true` selects `live`. |
+| `BARGE_SPEECH_TRIGGER_MS` | `160` | Consecutive post-AEC speech before live barge-in, clamped to 80–600 ms. |
 | `WAKE_WORDS` | `джарвис,jarvis` | Comma/semicolon-separated phrases. |
 | `WAKE_BEEP` | `0` | Beep when the wake word is detected. |
 | `WAKE_SILENCE_MS` | `450` | Silence that closes a segment, clamped to 200–2000 ms. |
@@ -657,7 +665,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 109 tests). Four
+`cargo test --release` runs the unit suite (currently 124 tests). Four
 `#[ignore]` tests require live hardware and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
@@ -693,6 +701,10 @@ In the live loop, verify:
 - Russian names survive STT;
 - TTS starts without long gaps and no console flashes;
 - barge-in with the wake word and stop phrases;
+- `classic` mode never self-interrupts on speakers; `live` mode interrupts
+  cleanly only with healthy loopback and after `BARGE_WARMUP_MS`;
+- `переведи звук на колонки` matches on the first round, rebuilds TTS/loopback,
+  and speaks from the new device;
 - Spotify playlist/track/set/queue behavior;
 - web search for fresh facts;
 - `open_app`, `window_control`, `clipboard`, and `system_info`;

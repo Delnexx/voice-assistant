@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::config::Config;
+use crate::audio;
+use crate::config::{BargeMode, Config};
 use crate::llm::{self, LlmRoundMetrics, LlmTurnMetrics, ToolCallMetrics, TurnCallbacks};
 use crate::memory::{self, MemoryStore};
 use crate::tts::{Tts, TtsHandle, TtsUtteranceMetric};
@@ -116,6 +117,7 @@ pub enum EngineEvent {
         label: String,
     },
     NowPlaying(Option<MediaSummary>),
+    BargeModeChanged(BargeMode),
     Error(String),
 }
 
@@ -127,6 +129,7 @@ pub enum EngineCommand {
     InterruptSpeech,
     SetMuted(bool),
     ToggleMute,
+    SetBargeMode(BargeMode),
     RescanPcMap,
     Shutdown,
 }
@@ -386,6 +389,8 @@ pub struct JarvisEngine {
     reminder_duck: Option<windows_media::AudioDuckGuard>,
     reminder_task: Option<JoinHandle<()>>,
     media_task: Option<JoinHandle<()>>,
+    audio_route_epoch: u64,
+    last_tts_reopen: Option<Instant>,
     wait_token: u64,
 }
 
@@ -422,6 +427,8 @@ impl JarvisEngine {
             reminder_duck: None,
             reminder_task: None,
             media_task: None,
+            audio_route_epoch: audio::output_route_epoch(),
+            last_tts_reopen: None,
             wait_token: 0,
         };
 
@@ -598,6 +605,19 @@ impl JarvisEngine {
                 }
 
                 _ = ticker.tick() => {
+                    let route_epoch = audio::output_route_epoch();
+                    let debounce_ok = self
+                        .last_tts_reopen
+                        .is_none_or(|at| at.elapsed() >= Duration::from_millis(500));
+                    let output_invalid =
+                        debounce_ok && crate::tts::take_output_stream_invalid();
+                    if debounce_ok
+                        && (route_epoch != self.audio_route_epoch || output_invalid)
+                    {
+                        self.audio_route_epoch = route_epoch;
+                        self.last_tts_reopen = Some(Instant::now());
+                        self.tts_handle.reopen_output();
+                    }
                     if active.is_none() && tts_wait.is_none() && !self.control.muted {
                         if let Some(started) = self.poll_wake().await {
                             active = Some(started.active);
@@ -678,6 +698,15 @@ impl JarvisEngine {
                     }
                     self.set_state(AssistantState::Idle);
                 }
+                CommandOutcome::Continue(None)
+            }
+            EngineCommand::SetBargeMode(mode) => {
+                self.cfg.voice_barge_mode = mode;
+                self.cfg.realtime_barge_in = mode == BargeMode::Live;
+                if let Some(wake) = &self.wake {
+                    wake.set_barge_mode(mode);
+                }
+                self.emit(EngineEvent::BargeModeChanged(mode));
                 CommandOutcome::Continue(None)
             }
             EngineCommand::RescanPcMap => {
@@ -1849,9 +1878,21 @@ mod tests {
         assert_eq!(mute["type"], "set_muted");
         assert_eq!(mute["data"], true);
 
+        let barge = serde_json::to_value(EngineCommand::SetBargeMode(BargeMode::Live)).unwrap();
+        assert_eq!(barge["type"], "set_barge_mode");
+        assert_eq!(barge["data"], "live");
+
         let rescan = serde_json::to_value(EngineCommand::RescanPcMap).unwrap();
         assert_eq!(rescan["type"], "rescan_pc_map");
         assert!(rescan["data"].is_null());
+    }
+
+    #[test]
+    fn barge_mode_event_serializes() {
+        let event = EngineEvent::BargeModeChanged(BargeMode::Classic);
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "barge_mode_changed");
+        assert_eq!(value["data"], "classic");
     }
 
     #[test]

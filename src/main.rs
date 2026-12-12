@@ -321,6 +321,9 @@ fn render_event(event: EngineEvent) {
             println!("  [tool] {name} -> {summary}");
         }
         EngineEvent::ReminderFired { label, .. } => println!("Напоминание: {label}"),
+        EngineEvent::BargeModeChanged(mode) => {
+            println!("Режим barge-in: {}.", mode.as_str());
+        }
         EngineEvent::Error(err) => eprintln!("Ошибка: {err}"),
     }
 }

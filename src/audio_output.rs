@@ -96,25 +96,97 @@ pub fn list_text(cfg: &Config) -> Result<String> {
         .join("\n"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceClass {
+    Headphones,
+    Speakers,
+}
+
+fn classify_device_query(query: &str) -> Option<DeviceClass> {
+    let lower = query.to_lowercase().replace('ё', "е");
+    let has_word = |word: &str| {
+        lower
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|token| token == word)
+    };
+    if lower.contains("наушник")
+        || lower.contains("headphone")
+        || lower.contains("headset")
+        || lower.contains("earphone")
+        || has_word("уши")
+        || has_word("ухо")
+    {
+        Some(DeviceClass::Headphones)
+    } else if lower.contains("колонк")
+        || lower.contains("динамик")
+        || lower.contains("speaker")
+        || lower.contains("edifier")
+    {
+        Some(DeviceClass::Speakers)
+    } else {
+        None
+    }
+}
+
+fn device_needles(query: &str, alias: Option<&str>) -> Vec<String> {
+    if let Some(alias) = alias {
+        return vec![alias.to_lowercase()];
+    }
+    match classify_device_query(query) {
+        Some(DeviceClass::Headphones) => ["headset", "earphone", "headphone", "наушник"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        Some(DeviceClass::Speakers) => ["edifier", "speaker", "динамик", "колонк"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        None => vec![query.to_lowercase().replace('ё', "е")],
+    }
+}
+
+fn device_matches(device: &AudioDevice, needles: &[String]) -> bool {
+    let name = device.name.to_lowercase();
+    let adapter = device.adapter.to_lowercase();
+    let id = device.friendly_id.to_lowercase();
+    needles
+        .iter()
+        .any(|needle| name.contains(needle) || adapter.contains(needle) || id.contains(needle))
+}
+
+/// With several devices whose names all contain "Speakers", prefer the most
+/// specific keyword (`edifier` before generic `speaker`). If a keyword still
+/// matches more than one device, keep the ambiguity error instead of routing
+/// audio to a random output.
+fn preferred_match<'a>(matches: &[&'a AudioDevice], needles: &[String]) -> Option<&'a AudioDevice> {
+    for needle in needles {
+        let mut found = matches
+            .iter()
+            .copied()
+            .filter(|device| device_matches(device, std::slice::from_ref(needle)));
+        if let Some(first) = found.next()
+            && found.next().is_none()
+        {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
     let query = query.trim();
     if query.is_empty() {
         bail!("не указано устройство вывода");
     }
 
-    let lower = query.to_lowercase();
-    let alias =
-        if lower.contains("наушник") || lower.contains("headphone") || lower.contains("headset")
-        {
-            cfg.audio_headphones.clone()
-        } else if lower.contains("колонк") || lower.contains("speaker") || lower.contains("динамик")
-        {
-            cfg.audio_speakers.clone()
-        } else {
-            None
-        };
-    let wanted = alias.unwrap_or_else(|| query.to_string());
-    let needle = wanted.to_lowercase();
+    let alias = match classify_device_query(query) {
+        Some(DeviceClass::Headphones) => cfg.audio_headphones.as_deref(),
+        Some(DeviceClass::Speakers) => cfg.audio_speakers.as_deref(),
+        None => None,
+    };
+    let wanted = alias
+        .map(str::to_string)
+        .unwrap_or_else(|| query.to_string());
 
     let devices = list(cfg)?;
     if devices.is_empty() {
@@ -129,13 +201,10 @@ fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
         return Ok(exact.clone());
     }
 
+    let needles = device_needles(query, alias);
     let matches: Vec<&AudioDevice> = devices
         .iter()
-        .filter(|device| {
-            device.name.to_lowercase().contains(&needle)
-                || device.adapter.to_lowercase().contains(&needle)
-                || device.friendly_id.to_lowercase().contains(&needle)
-        })
+        .filter(|device| device_matches(device, &needles))
         .collect();
 
     match matches.len() {
@@ -145,6 +214,11 @@ fn resolve(cfg: &Config, query: &str) -> Result<AudioDevice> {
             list_text(cfg)?
         ),
         _ => {
+            if classify_device_query(query).is_some()
+                && let Some(preferred) = preferred_match(&matches, &needles)
+            {
+                return Ok(preferred.clone());
+            }
             let names = matches
                 .iter()
                 .map(|device| format!("{} — {}", device.name, device.adapter))
@@ -215,6 +289,10 @@ pub fn set(cfg: &Config, target: &str, device: &str) -> Result<String> {
         bail!("SoundVolumeView: {}", error.trim());
     }
 
+    // The default render device changed: let the wake loopback and TTS sink
+    // rebuild lazily on their own threads.
+    crate::audio::mark_output_route_changed();
+
     Ok(format!(
         "Вывод для {label} переключён на «{}» ({}).",
         device.name, device.adapter
@@ -233,7 +311,19 @@ pub fn run(cfg: &Config, action: &str, target: &str, device: &str) -> Result<Str
 
 #[cfg(test)]
 mod tests {
-    use super::process_name;
+    use super::{
+        AudioDevice, DeviceClass, classify_device_query, device_matches, device_needles,
+        preferred_match, process_name,
+    };
+
+    fn device(name: &str, adapter: &str) -> AudioDevice {
+        AudioDevice {
+            name: name.to_string(),
+            adapter: adapter.to_string(),
+            friendly_id: format!("{{0.0.0.00000000}}.{name}"),
+            is_default: false,
+        }
+    }
 
     #[test]
     fn maps_common_processes() {
@@ -241,5 +331,57 @@ mod tests {
         assert_eq!(process_name("app:chrome"), "chrome.exe");
         assert_eq!(process_name("Telegram.exe"), "telegram.exe");
         assert_eq!(process_name("someapp"), "someapp.exe");
+    }
+
+    #[test]
+    fn maps_russian_device_words_to_windows_keywords() {
+        assert_eq!(
+            classify_device_query("переведи звук на колонки"),
+            Some(DeviceClass::Speakers)
+        );
+        assert_eq!(
+            classify_device_query("переключи на динамики"),
+            Some(DeviceClass::Speakers)
+        );
+        assert_eq!(
+            classify_device_query("включи наушники"),
+            Some(DeviceClass::Headphones)
+        );
+        assert_eq!(
+            classify_device_query("выведи звук в уши"),
+            Some(DeviceClass::Headphones)
+        );
+        assert_eq!(
+            classify_device_query("Speakers (Realtek)"),
+            Some(DeviceClass::Speakers)
+        );
+        assert_eq!(classify_device_query("Realtek Digital Output"), None);
+
+        let speakers = device("Speakers (Realtek(R) Audio)", "Realtek");
+        let headphones = device("Headphones (Realtek(R) Audio)", "Realtek");
+        assert!(device_matches(
+            &speakers,
+            &device_needles("переведи звук на колонки", None)
+        ));
+        assert!(device_matches(&speakers, &device_needles("edifier", None)));
+        assert!(device_matches(
+            &headphones,
+            &device_needles("переведи на наушники", None)
+        ));
+        assert!(!device_matches(
+            &headphones,
+            &device_needles("колонки", None)
+        ));
+    }
+
+    #[test]
+    fn prefers_edifier_when_multiple_speakers_match() {
+        let edifier = device("Speakers", "EDIFIER S880 MKII");
+        let usb = device("Speakers", "USB Audio Device");
+        let matches = [&edifier, &usb];
+        let needles = device_needles("колонки", None);
+        let preferred = preferred_match(&matches, &needles).expect("edifier preference");
+        assert_eq!(preferred.name, "Speakers");
+        assert_eq!(preferred.adapter, "EDIFIER S880 MKII");
     }
 }

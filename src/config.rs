@@ -8,6 +8,38 @@ use anyhow::Result;
 /// touching `std::env` itself.
 static ACTIVE: OnceLock<Config> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BargeMode {
+    Classic,
+    Live,
+}
+
+impl BargeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BargeMode::Classic => "classic",
+            BargeMode::Live => "live",
+        }
+    }
+
+    /// `VOICE_BARGE_MODE` wins. When it is absent, an explicitly configured
+    /// `REALTIME_BARGE_IN=true` keeps older `.env` files on live mode.
+    pub fn from_env(voice_mode: Option<&str>, realtime: Option<&str>) -> Self {
+        if let Some(raw) = voice_mode.map(str::trim).filter(|raw| !raw.is_empty()) {
+            return match raw.to_lowercase().as_str() {
+                "live" => BargeMode::Live,
+                "classic" => BargeMode::Classic,
+                _ => BargeMode::Classic,
+            };
+        }
+        match realtime.map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) if raw.eq_ignore_ascii_case("true") || raw == "1" => BargeMode::Live,
+            _ => BargeMode::Classic,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub api_key: String,
@@ -36,6 +68,8 @@ pub struct Config {
     pub barge_in: bool,
     pub barge_in_min_rms: f32,
     pub aec_enabled: bool,
+    pub voice_barge_mode: BargeMode,
+    pub barge_warmup_ms: u64,
     pub realtime_barge_in: bool,
     pub barge_speech_trigger_ms: u64,
     pub wake_words: Vec<String>,
@@ -118,6 +152,11 @@ impl Config {
         let (debug, wake_debug) =
             parse_debug_flags(jarvis_debug_env.as_deref(), wake_debug_env.as_deref());
 
+        let voice_barge_mode = BargeMode::from_env(
+            std::env::var("VOICE_BARGE_MODE").ok().as_deref(),
+            std::env::var("REALTIME_BARGE_IN").ok().as_deref(),
+        );
+
         let temp_dir = std::env::temp_dir().join("jarvis-rs");
         std::fs::create_dir_all(&temp_dir)?;
 
@@ -170,7 +209,9 @@ impl Config {
                 std::env::var("BARGE_IN_MIN_RMS").ok().as_deref(),
             ),
             aec_enabled: env_bool("AEC_ENABLED", true),
-            realtime_barge_in: env_bool("REALTIME_BARGE_IN", true),
+            voice_barge_mode,
+            barge_warmup_ms: barge_warmup_ms_from(std::env::var("BARGE_WARMUP_MS").ok().as_deref()),
+            realtime_barge_in: voice_barge_mode == BargeMode::Live,
             barge_speech_trigger_ms: barge_speech_trigger_ms_from(
                 std::env::var("BARGE_SPEECH_TRIGGER_MS").ok().as_deref(),
             ),
@@ -313,6 +354,8 @@ impl Config {
             format!("BARGE_IN={}", self.barge_in),
             format!("BARGE_IN_MIN_RMS={}", self.barge_in_min_rms),
             format!("AEC_ENABLED={}", self.aec_enabled),
+            format!("VOICE_BARGE_MODE={}", self.voice_barge_mode.as_str()),
+            format!("BARGE_WARMUP_MS={}", self.barge_warmup_ms),
             format!("REALTIME_BARGE_IN={}", self.realtime_barge_in),
             format!("BARGE_SPEECH_TRIGGER_MS={}", self.barge_speech_trigger_ms),
             format!("CONTINUOUS_CHAT={}", self.continuous_chat),
@@ -537,6 +580,12 @@ fn barge_speech_trigger_ms_from(raw: Option<&str>) -> u64 {
     raw.and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(160)
         .clamp(80, 600)
+}
+
+fn barge_warmup_ms_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(0, 2_000)
 }
 
 fn wake_max_segment_secs_from(raw: Option<&str>) -> u64 {
@@ -786,6 +835,37 @@ mod tests {
         assert_eq!(barge_speech_trigger_ms_from(Some("bad")), 160);
         assert_eq!(barge_speech_trigger_ms_from(Some("10")), 80);
         assert_eq!(barge_speech_trigger_ms_from(Some("9999")), 600);
+    }
+
+    #[test]
+    fn voice_barge_mode_defaults_to_classic_and_honors_legacy_flag() {
+        assert_eq!(BargeMode::from_env(None, None), BargeMode::Classic);
+        assert_eq!(
+            BargeMode::from_env(Some("classic"), Some("1")),
+            BargeMode::Classic
+        );
+        assert_eq!(
+            BargeMode::from_env(Some(" LIVE "), Some("false")),
+            BargeMode::Live
+        );
+        assert_eq!(BargeMode::from_env(None, Some("true")), BargeMode::Live);
+        assert_eq!(BargeMode::from_env(None, Some("1")), BargeMode::Live);
+        assert_eq!(BargeMode::from_env(None, Some("false")), BargeMode::Classic);
+        assert_eq!(
+            BargeMode::from_env(Some("nonsense"), Some("true")),
+            BargeMode::Classic
+        );
+        assert_eq!(BargeMode::Live.as_str(), "live");
+        assert_eq!(BargeMode::Classic.as_str(), "classic");
+    }
+
+    #[test]
+    fn barge_warmup_defaults_and_clamps() {
+        assert_eq!(barge_warmup_ms_from(None), 300);
+        assert_eq!(barge_warmup_ms_from(Some("450")), 450);
+        assert_eq!(barge_warmup_ms_from(Some("0")), 0);
+        assert_eq!(barge_warmup_ms_from(Some("bad")), 300);
+        assert_eq!(barge_warmup_ms_from(Some("9999")), 2_000);
     }
 
     #[test]

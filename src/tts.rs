@@ -21,6 +21,34 @@ use crate::config::{self, Config};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Set by the rodio stream error callback. The engine polls this and reopens
+/// the sink even when Windows changes the default device outside our tool.
+static OUTPUT_STREAM_INVALID: AtomicBool = AtomicBool::new(false);
+
+pub fn take_output_stream_invalid() -> bool {
+    OUTPUT_STREAM_INVALID.swap(false, Ordering::SeqCst)
+}
+
+fn report_sink_error(err: cpal::Error) {
+    let text = err.to_string();
+    if !text.contains("buffer underrun or overrun") {
+        OUTPUT_STREAM_INVALID.store(true, Ordering::SeqCst);
+        eprintln!("audio stream error: {text}");
+    }
+}
+
+fn open_output_sink() -> std::result::Result<rodio::MixerDeviceSink, rodio::DeviceSinkError> {
+    if let Ok(builder) = rodio::DeviceSinkBuilder::from_default_device()
+        && let Ok(sink) = builder
+            .with_error_callback(report_sink_error)
+            .open_sink_or_fallback()
+    {
+        return Ok(sink);
+    }
+    // Keep rodio's cross-device fallback if the default device is gone.
+    rodio::DeviceSinkBuilder::open_default_sink()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TtsUtteranceMetric {
     pub engine: String,
@@ -84,6 +112,7 @@ enum Cmd {
     Stop,
     Reset,
     Warmup,
+    ReopenOutput,
     Wait(Sender<()>),
 }
 
@@ -93,6 +122,7 @@ enum Cmd {
 enum Play {
     File { path: PathBuf, generation: u64 },
     Beep { generation: u64 },
+    ReopenOutput,
     Marker(Sender<()>),
 }
 
@@ -128,6 +158,11 @@ impl TtsHandle {
         // Reset clears the stop flag for the next turn; stale items are
         // rejected by their generation before they can play again.
         let _ = self.tx.send(Cmd::Reset);
+    }
+
+    /// Rebuild the rodio default sink after the system output device changes.
+    pub fn reopen_output(&self) {
+        let _ = self.tx.send(Cmd::ReopenOutput);
     }
 }
 
@@ -242,6 +277,13 @@ impl Tts {
         }
     }
 
+    /// Rebuild the playback sink after a Windows default-device switch.
+    pub fn reopen_output(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::ReopenOutput);
+        }
+    }
+
     /// Stop playback and invalidate every queued/in-flight utterance without
     /// waiting for synthesis to drain.
     pub fn interrupt(&self) {
@@ -328,6 +370,11 @@ fn synth_loop(
             }
             Cmd::Reset => {
                 flag.store(false, Ordering::SeqCst);
+            }
+            Cmd::ReopenOutput => {
+                if play_tx.send(Play::ReopenOutput).is_err() {
+                    break;
+                }
             }
             Cmd::Warmup => {
                 let warmup_started = Instant::now();
@@ -454,23 +501,35 @@ fn playback_loop(
     turn_stats: Arc<Mutex<TtsTurnStats>>,
     debug: bool,
 ) {
-    let mut sink = match rodio::DeviceSinkBuilder::open_default_sink() {
-        Ok(sink) => sink,
+    let mut sink = match open_output_sink() {
+        Ok(mut sink) => {
+            sink.log_on_drop(false);
+            Some(sink)
+        }
         Err(err) => {
             eprintln!("audio output error: {err}");
-            // Keep acknowledging Wait markers so wait_idle cannot hang.
-            for item in rx {
-                if let Play::Marker(ack) = item {
-                    let _ = ack.send(());
-                }
-            }
-            return;
+            None
         }
     };
-    sink.log_on_drop(false);
 
     for item in rx {
         match item {
+            Play::ReopenOutput => {
+                if let Ok(mut slot) = current.lock()
+                    && let Some(player) = slot.take()
+                {
+                    player.stop();
+                }
+                drop(sink.take());
+                match open_output_sink() {
+                    Ok(mut new_sink) => {
+                        new_sink.log_on_drop(false);
+                        sink = Some(new_sink);
+                        eprintln!("[{}] [tts] output device reopened", config::log_timestamp());
+                    }
+                    Err(err) => eprintln!("audio output reopen error: {err}"),
+                }
+            }
             Play::File {
                 path,
                 generation: utterance,
@@ -479,6 +538,10 @@ fn playback_loop(
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
+                let Some(sink) = sink.as_ref() else {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                };
                 if let Ok(file) = File::open(&path) {
                     if let Ok(player) = rodio::play(sink.mixer(), BufReader::new(file)) {
                         let player = Arc::new(player);
@@ -530,6 +593,9 @@ fn playback_loop(
                 if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
                     continue;
                 }
+                let Some(sink) = sink.as_ref() else {
+                    continue;
+                };
                 let player = Player::connect_new(sink.mixer());
                 player.append(
                     SineWave::new(880.0)
