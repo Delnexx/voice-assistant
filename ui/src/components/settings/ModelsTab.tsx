@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  downloadModel,
   listModels,
-  listenDownloadProgress,
   testLlm,
   type DownloadProgress,
   type JarvisSettings,
@@ -145,22 +143,84 @@ function modeButton(
 
 export default function ModelsTab({
   settings,
+  downloading,
+  downloadProgress,
+  onDownloadModel,
   onSave,
   onNotice,
 }: {
   settings: JarvisSettings;
+  downloading: string | null;
+  downloadProgress: Record<string, DownloadProgress>;
+  onDownloadModel: (id: string) => void;
   onSave: (settings: JarvisSettings) => Promise<void>;
   onNotice: (message: string) => void;
 }) {
   const [draft, setDraft] = useState<JarvisSettings>(settings);
   const [models, setModels] = useState<ModelStatus[]>([]);
-  const [progress, setProgress] = useState<Record<string, DownloadProgress>>({});
-  const [downloading, setDownloading] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
+  const draftRef = useRef(draft);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const blurTimer = useRef<number | undefined>(undefined);
+
+  const updateDraft = (next: JarvisSettings) => {
+    draftRef.current = next;
+    setDraft(next);
+  };
 
   useEffect(() => {
-    setDraft(settings);
+    // Keep non-model fields (barge/island/sidebar/volume) in sync with
+    // external saves/tray changes without overwriting local model edits.
+    const current = draftRef.current;
+    const merged: JarvisSettings = {
+      ...settings,
+      llm: current.llm,
+      stt: current.stt,
+      tts: { ...current.tts, volume: settings.tts.volume },
+    };
+    draftRef.current = merged;
+    setDraft(merged);
   }, [settings]);
+
+  const cancelBlurSave = () => {
+    if (blurTimer.current !== undefined) {
+      window.clearTimeout(blurTimer.current);
+      blurTimer.current = undefined;
+    }
+  };
+
+  const enqueueSave = useCallback(
+    (next: JarvisSettings) => {
+      cancelBlurSave();
+      updateDraft(next);
+      saveQueue.current = saveQueue.current
+        .catch(() => {})
+        .then(() => onSave(next))
+        .catch(() => {});
+    },
+    [onSave],
+  );
+
+  const scheduleBlurSave = () => {
+    cancelBlurSave();
+    blurTimer.current = window.setTimeout(() => {
+      blurTimer.current = undefined;
+      enqueueSave(draftRef.current);
+    }, 120);
+  };
+
+  useEffect(
+    () => () => {
+      if (blurTimer.current !== undefined) {
+        cancelBlurSave();
+        saveQueue.current = saveQueue.current
+          .catch(() => {})
+          .then(() => onSave(draftRef.current))
+          .catch(() => {});
+      }
+    },
+    [onSave],
+  );
 
   const refreshModels = useCallback(() => {
     void listModels()
@@ -168,67 +228,44 @@ export default function ModelsTab({
       .catch(() => onNotice("Не удалось прочитать состояние моделей."));
   }, [onNotice]);
 
+  const downloadDoneKey = Object.values(downloadProgress)
+    .filter((progress) => progress.done)
+    .map((progress) => `${progress.id}:${progress.error ?? "ok"}`)
+    .join("|");
+
   useEffect(() => {
     refreshModels();
-    let stop = () => {};
-    void listenDownloadProgress((event) => {
-      setProgress((current) => ({ ...current, [event.id]: event }));
-      if (event.done) {
-        setDownloading((current) => (current === event.id ? null : current));
-        refreshModels();
-        if (event.error) onNotice(event.error);
-        else onNotice("Модель установлена.");
-      }
-    }).then((unlisten) => {
-      stop = unlisten;
-    });
-    return () => stop();
-  }, [onNotice, refreshModels]);
+  }, [refreshModels]);
 
-  const persist = async (next: JarvisSettings) => {
-    setDraft(next);
-    try {
-      await onSave(next);
-    } catch {
-      onNotice("Не удалось сохранить настройки модели.");
-    }
-  };
+  useEffect(() => {
+    if (downloadDoneKey) refreshModels();
+  }, [downloadDoneKey, refreshModels]);
 
   const provider = providers.find((item) => item.id === draft.llm.provider) ?? providers[0];
   const sttModelById = (id: string) => models.find((model) => model.id === id);
 
   const chooseProvider = (id: LlmProvider) => {
     const nextProvider = providers.find((item) => item.id === id) ?? providers[0];
+    const current = draftRef.current;
     const next = {
-      ...draft,
+      ...current,
       llm: {
         provider: id,
         base_url: nextProvider.base,
         model: nextProvider.model,
       },
     };
-    void persist(next);
-  };
-
-  const download = async (id: string) => {
-    setDownloading(id);
-    try {
-      await downloadModel(id);
-      refreshModels();
-    } catch (error) {
-      onNotice(String(error));
-    } finally {
-      setDownloading((current) => (current === id ? null : current));
-    }
+    enqueueSave(next);
   };
 
   const testBrain = async () => {
     setTesting(true);
+    const current = draftRef.current;
     try {
       const result = await testLlm(
-        draft.llm.provider,
-        draft.llm.base_url,
-        draft.llm.model,
+        current.llm.provider,
+        current.llm.base_url,
+        current.llm.model,
       );
       onNotice(result);
     } catch (error) {
@@ -236,6 +273,16 @@ export default function ModelsTab({
     } finally {
       setTesting(false);
     }
+  };
+
+  const downloadState = (id: string) => {
+    const progress = downloadProgress[id];
+    if (!progress?.done) return null;
+    return (
+      <p className={`download-state ${progress.error ? "is-error" : ""}`}>
+        {progress.error ?? "Готово"}
+      </p>
+    );
   };
 
   return (
@@ -275,9 +322,12 @@ export default function ModelsTab({
               value={draft.llm.model}
               placeholder="Например, gpt-4o или qwen3:8b"
               onChange={(event) =>
-                setDraft({ ...draft, llm: { ...draft.llm, model: event.target.value } })
+                updateDraft({
+                  ...draftRef.current,
+                  llm: { ...draftRef.current.llm, model: event.target.value },
+                })
               }
-              onBlur={() => void persist(draft)}
+              onBlur={scheduleBlurSave}
             />
           </label>
           <label className="field settings-grid-wide">
@@ -287,9 +337,12 @@ export default function ModelsTab({
               value={draft.llm.base_url}
               placeholder={provider.base || "https://…"}
               onChange={(event) =>
-                setDraft({ ...draft, llm: { ...draft.llm, base_url: event.target.value } })
+                updateDraft({
+                  ...draftRef.current,
+                  llm: { ...draftRef.current.llm, base_url: event.target.value },
+                })
               }
-              onBlur={() => void persist(draft)}
+              onBlur={scheduleBlurSave}
             />
             <span className="field-hint">
               {draft.llm.provider === "ollama"
@@ -303,7 +356,7 @@ export default function ModelsTab({
           <button
             type="button"
             className="glass-button"
-            onClick={() => void persist(draft)}
+            onClick={() => enqueueSave(draftRef.current)}
           >
             Сохранить
           </button>
@@ -337,10 +390,16 @@ export default function ModelsTab({
           </div>
           <div className="mode-switch">
             {modeButton("local", draft.stt.mode, "Локально", (mode) =>
-              void persist({ ...draft, stt: { ...draft.stt, mode } }),
+              enqueueSave({
+                ...draftRef.current,
+                stt: { ...draftRef.current.stt, mode },
+              }),
             )}
             {modeButton("api", draft.stt.mode, "Через API", (mode) =>
-              void persist({ ...draft, stt: { ...draft.stt, mode } }),
+              enqueueSave({
+                ...draftRef.current,
+                stt: { ...draftRef.current.stt, mode },
+              }),
             )}
           </div>
         </div>
@@ -350,7 +409,7 @@ export default function ModelsTab({
             {sttModels.map((model) => {
               const status = sttModelById(model.id);
               const selected = draft.stt.local_model === model.id;
-              const progressValue = progress[model.id];
+              const progressValue = downloadProgress[model.id];
               const busy = downloading === model.id;
               return (
                 <div
@@ -361,9 +420,9 @@ export default function ModelsTab({
                     type="button"
                     className="model-pick"
                     onClick={() =>
-                      void persist({
-                        ...draft,
-                        stt: { ...draft.stt, local_model: model.id },
+                      enqueueSave({
+                        ...draftRef.current,
+                        stt: { ...draftRef.current.stt, local_model: model.id },
                       })
                     }
                   >
@@ -385,8 +444,8 @@ export default function ModelsTab({
                       <button
                         type="button"
                         className="glass-button"
-                        disabled={busy}
-                        onClick={() => void download(model.id)}
+                        disabled={downloading !== null}
+                        onClick={() => onDownloadModel(model.id)}
                       >
                         {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
                       </button>
@@ -397,6 +456,7 @@ export default function ModelsTab({
                       <span style={{ width: `${progressValue.percent}%` }} />
                     </div>
                   )}
+                  {downloadState(model.id)}
                 </div>
               );
             })}
@@ -414,24 +474,25 @@ export default function ModelsTab({
                 value={draft.stt.api_provider}
                 onChange={(event) => {
                   const value = event.target.value as "openai" | "groq" | "custom";
+                  const current = draftRef.current;
                   const next = {
-                    ...draft,
+                    ...current,
                     stt: {
-                      ...draft.stt,
+                      ...current.stt,
                       api_provider: value,
                       api_base_url:
                         value === "openai"
                           ? "https://api.openai.com/v1"
                           : value === "groq"
                             ? "https://api.groq.com/openai/v1"
-                            : draft.stt.api_base_url,
+                            : current.stt.api_base_url,
                       api_model:
                         value === "custom"
-                          ? draft.stt.api_model
-                          : (sttApiModels[value]?.[0]?.id ?? draft.stt.api_model),
+                          ? current.stt.api_model
+                          : (sttApiModels[value]?.[0]?.id ?? current.stt.api_model),
                     },
                   };
-                  void persist(next);
+                  enqueueSave(next);
                 }}
               >
                 <option value="openai">OpenAI</option>
@@ -446,9 +507,9 @@ export default function ModelsTab({
                   className="field-input"
                   value={draft.stt.api_model}
                   onChange={(event) =>
-                    void persist({
-                      ...draft,
-                      stt: { ...draft.stt, api_model: event.target.value },
+                    enqueueSave({
+                      ...draftRef.current,
+                      stt: { ...draftRef.current.stt, api_model: event.target.value },
                     })
                   }
                 >
@@ -463,12 +524,12 @@ export default function ModelsTab({
                   className="field-input"
                   value={draft.stt.api_model}
                   onChange={(event) =>
-                    setDraft({
-                      ...draft,
-                      stt: { ...draft.stt, api_model: event.target.value },
+                    updateDraft({
+                      ...draftRef.current,
+                      stt: { ...draftRef.current.stt, api_model: event.target.value },
                     })
                   }
-                  onBlur={() => void persist(draft)}
+                  onBlur={scheduleBlurSave}
                   placeholder="Название модели"
                 />
               )}
@@ -479,12 +540,12 @@ export default function ModelsTab({
                 className="field-input"
                 value={draft.stt.api_base_url}
                 onChange={(event) =>
-                  setDraft({
-                    ...draft,
-                    stt: { ...draft.stt, api_base_url: event.target.value },
+                  updateDraft({
+                    ...draftRef.current,
+                    stt: { ...draftRef.current.stt, api_base_url: event.target.value },
                   })
                 }
-                onBlur={() => void persist(draft)}
+                onBlur={scheduleBlurSave}
                 placeholder="https://api.openai.com/v1"
               />
             </label>
@@ -494,9 +555,9 @@ export default function ModelsTab({
                 className="field-input"
                 value={draft.stt.language}
                 onChange={(event) =>
-                  void persist({
-                    ...draft,
-                    stt: { ...draft.stt, language: event.target.value },
+                  enqueueSave({
+                    ...draftRef.current,
+                    stt: { ...draftRef.current.stt, language: event.target.value },
                   })
                 }
               >
@@ -528,10 +589,16 @@ export default function ModelsTab({
           </div>
           <div className="mode-switch">
             {modeButton("local", draft.tts.mode, "Локально", (mode) =>
-              void persist({ ...draft, tts: { ...draft.tts, mode } }),
+              enqueueSave({
+                ...draftRef.current,
+                tts: { ...draftRef.current.tts, mode },
+              }),
             )}
             {modeButton("api", draft.tts.mode, "Через API", (mode) =>
-              void persist({ ...draft, tts: { ...draft.tts, mode } }),
+              enqueueSave({
+                ...draftRef.current,
+                tts: { ...draftRef.current.tts, mode },
+              }),
             )}
           </div>
         </div>
@@ -542,7 +609,7 @@ export default function ModelsTab({
               const status = sttModelById(engine);
               const selected = draft.tts.local_engine === engine;
               const busy = downloading === engine;
-              const progressValue = progress[engine];
+              const progressValue = downloadProgress[engine];
               const titles: Record<string, string> = {
                 supertonic: "Supertonic 3",
                 silero: "Silero v5",
@@ -554,10 +621,10 @@ export default function ModelsTab({
                     type="button"
                     className="model-pick"
                     onClick={() =>
-                      void persist({
-                        ...draft,
+                      enqueueSave({
+                        ...draftRef.current,
                         tts: {
-                          ...draft.tts,
+                          ...draftRef.current.tts,
                           local_engine: engine,
                           local_voice: ttsVoices[engine][0].id,
                         },
@@ -586,8 +653,8 @@ export default function ModelsTab({
                       <button
                         type="button"
                         className="glass-button"
-                        disabled={busy}
-                        onClick={() => void download(engine)}
+                        disabled={downloading !== null}
+                        onClick={() => onDownloadModel(engine)}
                       >
                         {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
                       </button>
@@ -596,8 +663,8 @@ export default function ModelsTab({
                       <button
                         type="button"
                         className="glass-button"
-                        disabled={busy}
-                        onClick={() => void download("piper")}
+                        disabled={downloading !== null}
+                        onClick={() => onDownloadModel("piper")}
                       >
                         {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
                       </button>
@@ -608,6 +675,7 @@ export default function ModelsTab({
                       <span style={{ width: `${progressValue.percent}%` }} />
                     </div>
                   )}
+                  {downloadState(engine)}
                   {selected && (
                     <div className="model-voice">
                       <span className="field-label">Тембр</span>
@@ -615,9 +683,12 @@ export default function ModelsTab({
                         className="field-input"
                         value={draft.tts.local_voice}
                         onChange={(event) =>
-                          void persist({
-                            ...draft,
-                            tts: { ...draft.tts, local_voice: event.target.value },
+                          enqueueSave({
+                            ...draftRef.current,
+                            tts: {
+                              ...draftRef.current.tts,
+                              local_voice: event.target.value,
+                            },
                           })
                         }
                       >
@@ -647,18 +718,19 @@ export default function ModelsTab({
                 value={draft.tts.api_provider}
                 onChange={(event) => {
                   const value = event.target.value as "openai" | "elevenlabs" | "custom";
-                  void persist({
-                    ...draft,
+                  const current = draftRef.current;
+                  enqueueSave({
+                    ...current,
                     tts: {
-                      ...draft.tts,
+                      ...current.tts,
                       api_provider: value,
                       api_base_url:
                         value === "openai"
                           ? "https://api.openai.com/v1"
                           : value === "elevenlabs"
                             ? "https://api.elevenlabs.io"
-                            : draft.tts.api_base_url,
-                      api_model: ttsApiModels[value]?.[0]?.id ?? draft.tts.api_model,
+                            : current.tts.api_base_url,
+                      api_model: ttsApiModels[value]?.[0]?.id ?? current.tts.api_model,
                       api_voice:
                         value === "elevenlabs" ? "21m00Tcm4TlvDq8ikWAM" : "alloy",
                     },
@@ -677,9 +749,9 @@ export default function ModelsTab({
                   className="field-input"
                   value={draft.tts.api_model}
                   onChange={(event) =>
-                    void persist({
-                      ...draft,
-                      tts: { ...draft.tts, api_model: event.target.value },
+                    enqueueSave({
+                      ...draftRef.current,
+                      tts: { ...draftRef.current.tts, api_model: event.target.value },
                     })
                   }
                 >
@@ -694,12 +766,12 @@ export default function ModelsTab({
                   className="field-input"
                   value={draft.tts.api_model}
                   onChange={(event) =>
-                    setDraft({
-                      ...draft,
-                      tts: { ...draft.tts, api_model: event.target.value },
+                    updateDraft({
+                      ...draftRef.current,
+                      tts: { ...draftRef.current.tts, api_model: event.target.value },
                     })
                   }
-                  onBlur={() => void persist(draft)}
+                  onBlur={scheduleBlurSave}
                   placeholder="Название модели"
                 />
               )}
@@ -710,12 +782,12 @@ export default function ModelsTab({
                 className="field-input"
                 value={draft.tts.api_voice}
                 onChange={(event) =>
-                  setDraft({
-                    ...draft,
-                    tts: { ...draft.tts, api_voice: event.target.value },
+                  updateDraft({
+                    ...draftRef.current,
+                    tts: { ...draftRef.current.tts, api_voice: event.target.value },
                   })
                 }
-                onBlur={() => void persist(draft)}
+                onBlur={scheduleBlurSave}
                 placeholder={
                   draft.tts.api_provider === "elevenlabs" ? "Идентификатор голоса" : "alloy"
                 }
@@ -727,12 +799,12 @@ export default function ModelsTab({
                 className="field-input"
                 value={draft.tts.api_base_url}
                 onChange={(event) =>
-                  setDraft({
-                    ...draft,
-                    tts: { ...draft.tts, api_base_url: event.target.value },
+                  updateDraft({
+                    ...draftRef.current,
+                    tts: { ...draftRef.current.tts, api_base_url: event.target.value },
                   })
                 }
-                onBlur={() => void persist(draft)}
+                onBlur={scheduleBlurSave}
                 placeholder="https://api.openai.com/v1"
               />
             </label>

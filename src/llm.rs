@@ -938,6 +938,7 @@ fn anthropic_messages(history: &[Value]) -> (String, Vec<Value>) {
                         let input = call["function"]["arguments"]
                             .as_str()
                             .and_then(|args| serde_json::from_str::<Value>(args).ok())
+                            .filter(Value::is_object)
                             .unwrap_or_else(|| json!({}));
                         push_block(
                             &mut messages,
@@ -1562,6 +1563,42 @@ mod tests {
         assert_eq!(messages[2]["content"][0]["type"], "tool_result");
         assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_1");
         assert_eq!(messages[3]["role"], "assistant");
+    }
+
+    #[test]
+    fn anthropic_null_tool_arguments_become_an_empty_object() {
+        let history = vec![
+            json!({"role": "user", "content": "test"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_null",
+                    "type": "function",
+                    "function": {"name": "get_time", "arguments": "null"}
+                }]
+            }),
+        ];
+        let (_, messages) = anthropic_messages(&history);
+        let tool_use = &messages[1]["content"][0];
+        assert_eq!(tool_use["type"], "tool_use");
+        assert!(tool_use["input"].is_object());
+        assert_eq!(tool_use["input"], json!({}));
+
+        let history = vec![
+            json!({"role": "user", "content": "test"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_string",
+                    "type": "function",
+                    "function": {"name": "get_time", "arguments": "\"nope\""}
+                }]
+            }),
+        ];
+        let (_, messages) = anthropic_messages(&history);
+        assert_eq!(messages[1]["content"][0]["input"], json!({}));
     }
 
     #[test]
