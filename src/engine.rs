@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::audio;
-use crate::config::{BargeMode, Config};
+use crate::config::{BargeMode, Config, Settings};
 use crate::llm::{self, LlmRoundMetrics, LlmTurnMetrics, ToolCallMetrics, TurnCallbacks};
 use crate::memory::{self, MemoryStore};
 use crate::tools::SourceLink;
@@ -141,6 +141,7 @@ pub enum EngineCommand {
     ToggleMute,
     SetBargeMode(BargeMode),
     SetTtsVolume(f32),
+    ApplySettings(Box<Settings>),
     RescanPcMap,
     Shutdown,
 }
@@ -794,6 +795,7 @@ impl JarvisEngine {
                     1.0
                 };
                 self.cfg.tts_volume = volume;
+                self.cfg.app_settings.tts.volume = (volume * 100.0).round() as u8;
                 self.last_tts_volume = volume;
                 self.tts.set_volume(volume);
                 self.emit(EngineEvent::TtsVolumeChanged(volume));
@@ -802,6 +804,7 @@ impl JarvisEngine {
             EngineCommand::SetBargeMode(mode) => {
                 self.cfg.voice_barge_mode = mode;
                 self.cfg.realtime_barge_in = mode == BargeMode::Live;
+                self.cfg.app_settings.barge_mode = mode;
                 if let Some(wake) = &self.wake {
                     wake.set_barge_mode(mode);
                 }
@@ -821,6 +824,35 @@ impl JarvisEngine {
                     }
                 }
                 self.emit(EngineEvent::BargeModeChanged(mode));
+                CommandOutcome::Continue(None)
+            }
+            EngineCommand::ApplySettings(settings) => {
+                let settings = settings.as_ref().clone();
+                let previous = self.cfg.app_settings.clone();
+                let stt_changed = previous.stt != settings.stt;
+                let mut previous_tts = previous.tts.clone();
+                let mut next_tts = settings.tts.clone();
+                previous_tts.volume = 0;
+                next_tts.volume = 0;
+                let tts_changed = previous_tts != next_tts;
+                self.cfg.apply_settings(&settings);
+                crate::tts::set_volume(self.cfg.tts_volume);
+                self.last_tts_volume = self.cfg.tts_volume;
+                if tts_changed {
+                    self.tts = Arc::new(Tts::spawn(self.cfg.clone()));
+                    self.tts_handle = self.tts.handle();
+                    self.tts_handle.set_volume(self.cfg.tts_volume);
+                } else {
+                    self.tts_handle.set_volume(self.cfg.tts_volume);
+                }
+                if stt_changed {
+                    if let Some(mut wake) = self.wake.take() {
+                        wake.stop();
+                    }
+                    self.wake_retry_at = Instant::now();
+                }
+                self.audio_route_epoch = audio::output_route_epoch();
+                self.emit(EngineEvent::BargeModeChanged(self.cfg.voice_barge_mode));
                 CommandOutcome::Continue(None)
             }
             EngineCommand::RescanPcMap => {

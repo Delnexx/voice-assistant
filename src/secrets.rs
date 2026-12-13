@@ -20,6 +20,35 @@ const STORE_FILE: &str = "secrets.dat";
 
 pub const TAVILY_API_KEY: &str = "TAVILY_API_KEY";
 pub const BRIGHTDATA_API_KEY: &str = "BRIGHTDATA_API_KEY";
+pub const OPENCODE_API_KEY: &str = "LLM_OPENCODE_API_KEY";
+pub const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
+pub const OPENROUTER_API_KEY: &str = "OPENROUTER_API_KEY";
+pub const GROQ_API_KEY: &str = "GROQ_API_KEY";
+pub const DEEPSEEK_API_KEY: &str = "DEEPSEEK_API_KEY";
+pub const GEMINI_API_KEY: &str = "GEMINI_API_KEY";
+pub const ANTHROPIC_API_KEY: &str = "ANTHROPIC_API_KEY";
+pub const ELEVENLABS_API_KEY: &str = "ELEVENLABS_API_KEY";
+pub const CUSTOM_LLM_API_KEY: &str = "CUSTOM_LLM_API_KEY";
+pub const CUSTOM_STT_API_KEY: &str = "CUSTOM_STT_API_KEY";
+pub const CUSTOM_TTS_API_KEY: &str = "CUSTOM_TTS_API_KEY";
+
+/// Every key the desktop API-key tab can read or write. The values are the
+/// DPAPI store names; plaintext never leaves this process.
+pub const PROVIDER_KEYS: &[(&str, &str)] = &[
+    ("opencode", OPENCODE_API_KEY),
+    ("openai", OPENAI_API_KEY),
+    ("openrouter", OPENROUTER_API_KEY),
+    ("groq", GROQ_API_KEY),
+    ("deepseek", DEEPSEEK_API_KEY),
+    ("gemini", GEMINI_API_KEY),
+    ("anthropic", ANTHROPIC_API_KEY),
+    ("elevenlabs", ELEVENLABS_API_KEY),
+    ("custom", CUSTOM_LLM_API_KEY),
+    ("custom_stt", CUSTOM_STT_API_KEY),
+    ("custom_tts", CUSTOM_TTS_API_KEY),
+    ("tavily", TAVILY_API_KEY),
+    ("brightdata", BRIGHTDATA_API_KEY),
+];
 
 pub fn store_path(db_path: &Path) -> PathBuf {
     db_path.with_file_name(STORE_FILE)

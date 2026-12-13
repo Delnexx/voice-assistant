@@ -16,7 +16,7 @@ use rodio::Player;
 use rodio::source::{SineWave, Source};
 use serde_json::Value;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, SpeechMode};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -496,6 +496,17 @@ fn synth_loop(
             }
             Cmd::Warmup => {
                 let warmup_started = Instant::now();
+                if cfg.tts_mode == SpeechMode::Api {
+                    if cfg.debug {
+                        eprintln!(
+                            "[{}] [tts] warmup api provider={} model={}",
+                            config::log_timestamp(),
+                            cfg.tts_api_provider,
+                            cfg.tts_api_model
+                        );
+                    }
+                    continue;
+                }
                 if engine == "supertonic" {
                     ensure_supertonic(&cfg, &mut supertonic, &mut engine);
                 }
@@ -948,6 +959,14 @@ fn synthesize(
         .join(format!("tts_{}_{index}.wav", std::process::id()));
     let mut active = engine.to_string();
 
+    if cfg.tts_mode == SpeechMode::Api {
+        let label = synthesize_api(cfg, text, &path)?;
+        return Ok(SynthOutput {
+            path,
+            engine: label,
+        });
+    }
+
     if active == "supertonic" {
         ensure_supertonic(cfg, supertonic, &mut active);
         let failed = if let Some(worker) = supertonic.as_mut() {
@@ -1012,6 +1031,110 @@ fn synthesize(
     })
 }
 
+fn openai_speech_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/audio/speech") {
+        base.to_string()
+    } else if base.ends_with("/v1") || base.ends_with("/openai") {
+        format!("{base}/audio/speech")
+    } else {
+        format!("{base}/v1/audio/speech")
+    }
+}
+
+fn elevenlabs_speech_url(base: &str, voice: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let voice = voice.trim().trim_matches('/');
+    let voice = if voice.is_empty() {
+        "21m00Tcm4TlvDq8ikWAM"
+    } else {
+        voice
+    };
+    format!("{base}/v1/text-to-speech/{voice}?output_format=pcm_44100")
+}
+
+fn synthesize_api(cfg: &Config, text: &str, path: &Path) -> Result<String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let provider = cfg.tts_api_provider.trim().to_lowercase();
+    if provider == "elevenlabs" {
+        let url = elevenlabs_speech_url(&cfg.tts_api_base_url, &cfg.tts_api_voice);
+        let body = serde_json::json!({
+            "text": text,
+            "model_id": cfg.tts_api_model,
+        });
+        let mut request = client.post(&url).json(&body);
+        if !cfg.tts_api_key.trim().is_empty() {
+            request = request.header("xi-api-key", cfg.tts_api_key.trim());
+        }
+        let response = request
+            .send()
+            .with_context(|| format!("ElevenLabs TTS {url}"))?;
+        let status = response.status();
+        let bytes = response.bytes().unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "ElevenLabs HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            );
+        }
+        write_pcm16_wav(path, &bytes, 44_100)?;
+        return Ok("elevenlabs".to_string());
+    }
+
+    let url = openai_speech_url(&cfg.tts_api_base_url);
+    let body = serde_json::json!({
+        "model": cfg.tts_api_model,
+        "input": text,
+        "voice": cfg.tts_api_voice,
+        "response_format": "wav",
+    });
+    let mut request = client.post(&url).json(&body);
+    if !cfg.tts_api_key.trim().is_empty() {
+        request = request.bearer_auth(cfg.tts_api_key.trim());
+    }
+    let response = request.send().with_context(|| format!("TTS API {url}"))?;
+    let status = response.status();
+    let bytes = response.bytes().unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "TTS API HTTP {status}: {}",
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        );
+    }
+    std::fs::write(path, &bytes).with_context(|| format!("write {}", path.display()))?;
+    Ok(if provider == "custom" {
+        "custom".to_string()
+    } else {
+        "openai".to_string()
+    })
+}
+
+fn write_pcm16_wav(path: &Path, pcm: &[u8], sample_rate: u32) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .with_context(|| format!("create {}", path.display()))?;
+    for pair in pcm.chunks_exact(2) {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
 fn synthesize_piper(
     cfg: &Config,
     voice: &Path,
@@ -1074,6 +1197,7 @@ impl SileroWorker {
             .arg("48000")
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
+            .env("TORCH_HOME", crate::models::tts_root().join("silero"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1171,6 +1295,7 @@ struct SupertonicWorker {
 
 impl SupertonicWorker {
     fn start(cfg: &Config) -> Result<Self> {
+        let cache = crate::models::tts_root().join("supertonic");
         let mut command = Command::new(&cfg.supertonic_python);
         command
             .arg(&cfg.supertonic_script)
@@ -1180,6 +1305,9 @@ impl SupertonicWorker {
             .arg(&cfg.supertonic_steps)
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
+            .env("HF_HOME", &cache)
+            .env("HF_HUB_CACHE", cache.join("hub"))
+            .env("XDG_CACHE_HOME", &cache)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1275,11 +1403,53 @@ impl Drop for SupertonicWorker {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cmd, SupertonicWorker, TtsHandle, clamp_tts_volume, sanitize_for_speech, utterance_is_stale,
+        Cmd, SupertonicWorker, TtsHandle, clamp_tts_volume, elevenlabs_speech_url,
+        openai_speech_url, sanitize_for_speech, utterance_is_stale, write_pcm16_wav,
     };
     use crate::config::Config;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn api_tts_urls_normalize_standard_and_custom_bases() {
+        assert_eq!(
+            openai_speech_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/audio/speech"
+        );
+        assert_eq!(
+            openai_speech_url("https://tts.example/audio/speech"),
+            "https://tts.example/audio/speech"
+        );
+        assert_eq!(
+            elevenlabs_speech_url("https://api.elevenlabs.io", "voice-id"),
+            "https://api.elevenlabs.io/v1/text-to-speech/voice-id?output_format=pcm_44100"
+        );
+        assert_eq!(
+            elevenlabs_speech_url("https://api.elevenlabs.io/v1/", "voice-id"),
+            "https://api.elevenlabs.io/v1/text-to-speech/voice-id?output_format=pcm_44100"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_pcm_is_wrapped_into_a_playable_wav() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-tts-wav-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("voice.wav");
+        let pcm = [0u8, 1, 0u8, 2, 255, 255];
+        write_pcm16_wav(&path, &pcm, 44_100).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert!(bytes.len() > pcm.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn test_handle() -> (
         TtsHandle,

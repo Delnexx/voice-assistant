@@ -1,0 +1,159 @@
+import { useEffect, useState } from "react";
+import { listApiKeys, setApiKey, type ApiKeyStatus } from "../../lib/ipc";
+import { Icon } from "../Icon";
+
+function sourceLabel(source: ApiKeyStatus["source"]): string {
+  if (source === "app") return "Сохранён в JARVIS";
+  if (source === "env") return "Из файла .env";
+  return "Не задан";
+}
+
+export default function ApiKeysTab({
+  onNotice,
+}: {
+  onNotice: (message: string) => void;
+}) {
+  const [keys, setKeys] = useState<ApiKeyStatus[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState<string | null>(null);
+
+  const load = () => {
+    setLoading(true);
+    void listApiKeys()
+      .then(setKeys)
+      .catch(() => onNotice("Не удалось загрузить API-ключи."))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(load, [onNotice]);
+
+  const save = async (key: ApiKeyStatus) => {
+    const value = (drafts[key.id] ?? "").trim();
+    if (!value) {
+      onNotice("Введите ключ.");
+      return;
+    }
+    setSaving(key.id);
+    try {
+      await setApiKey(key.id, value);
+      setDrafts((current) => ({ ...current, [key.id]: "" }));
+      load();
+      onNotice(`${key.label}: ключ сохранён.`);
+    } catch {
+      onNotice(`Не удалось сохранить ключ ${key.label}.`);
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  const remove = async (key: ApiKeyStatus) => {
+    if (!window.confirm(`Удалить сохранённый ключ ${key.label}?`)) return;
+    setSaving(key.id);
+    try {
+      await setApiKey(key.id, "");
+      load();
+      onNotice(`${key.label}: ключ удалён.`);
+    } catch {
+      onNotice(`Не удалось удалить ключ ${key.label}.`);
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  return (
+    <section className="glass-card p-5">
+      <div className="mb-4 flex items-center gap-2.5">
+        <span className="section-icon">
+          <Icon name="key" className="h-[17px] w-[17px]" />
+        </span>
+        <div>
+          <h2 className="text-[13px] font-medium text-slate-100">API-ключи</h2>
+          <p className="text-[10.5px] text-slate-500">
+            Ключи хранятся локально и шифруются Windows DPAPI
+          </p>
+        </div>
+      </div>
+
+      {loading ? (
+        <p className="text-[11px] text-slate-500">Загрузка...</p>
+      ) : keys.length === 0 ? (
+        <div className="empty-state">
+          <Icon name="key" className="h-6 w-6 text-slate-600" />
+          <p>Ключи недоступны. Проверьте, что JARVIS запущен.</p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {keys.map((key) => {
+            const draft = drafts[key.id] ?? "";
+            const busy = saving === key.id;
+            return (
+              <div key={key.id} className="api-key-row">
+                <div className="api-key-head">
+                  <span className="list-icon">
+                    <Icon name="key" className="h-[15px] w-[15px]" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] text-slate-200">{key.label}</span>
+                      <span className={`api-key-badge is-${key.source}`}>
+                        {sourceLabel(key.source)}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-slate-500">{key.description}</p>
+                  </div>
+                </div>
+                <div className="api-key-actions">
+                  <input
+                    type="password"
+                    className="api-key-input"
+                    value={draft}
+                    onChange={(event) =>
+                      setDrafts((current) => ({
+                        ...current,
+                        [key.id]: event.target.value,
+                      }))
+                    }
+                    placeholder={
+                      key.configured
+                        ? "Ключ задан. Вставьте новый, чтобы заменить"
+                        : "Вставьте API-ключ"
+                    }
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label={`${key.label}: API-ключ`}
+                  />
+                  <button
+                    type="button"
+                    className="glass-button"
+                    disabled={!draft.trim() || busy}
+                    onClick={() => void save(key)}
+                  >
+                    {busy ? "Сохраняю..." : "Сохранить"}
+                  </button>
+                  {key.source === "app" && (
+                    <button
+                      type="button"
+                      className="api-key-remove"
+                      disabled={busy}
+                      onClick={() => void remove(key)}
+                    >
+                      Удалить
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <p className="mt-4 text-[10px] leading-relaxed text-slate-600">
+        Ключ из настроек имеет приоритет над <code>.env</code>; изменения применяются
+        сразу. Файл <code>data/secrets.dat</code> зашифрован DPAPI и доступен только
+        текущему пользователю Windows. В интерфейсе показывается только факт наличия
+        ключа, не сам ключ.
+      </p>
+    </section>
+  );
+}

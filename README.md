@@ -433,15 +433,34 @@ barge mode, and quits cleanly. `JARVIS_HOTKEY` (default `Ctrl+Shift+Space`)
 toggles the main window or interrupts the current answer.
 
 The main window has a self-contained dark glass theme, a collapsible sidebar
-with `Диалог`, `Звук и речь`, `Напоминания`, `Компьютер`, and `Настройки`, a
-canvas orb that sleeps when idle, a titlebar output-device popover with
-debounced output/assistant volume sliders, and human-friendly reminders,
-indexed apps/folders, and connected-service toggles. Service changes apply
-after restarting JARVIS. The dialogue view shows a live search activity row
-("Searching the web…", "N sources found") while `web_search` runs and renders
-clickable source links under the final answer. **Settings -> API keys** stores
-the Tavily and Bright Data keys with Windows DPAPI in `data/secrets.dat`; saved
-keys apply immediately and override `.env` values.
+with only `Диалог` and `Настройки`, a canvas orb that sleeps when idle, and a
+titlebar output-device popover with debounced output/assistant volume sliders.
+`Настройки` uses five horizontal tabs: `Модели` (LLM/STT/TTS), `Звук и речь`,
+`API-ключи`, `Сервисы`, and `Система и ПК` (hotkey, appearance, indexed apps
+and `Обновить список программ`). The dialogue view shows a live search
+activity row ("Searching the web…", "N sources found") while `web_search` runs
+and renders clickable source links under the final answer.
+
+All user choices are stored in `data/settings.json` (gitignored) and overlay
+the `.env` defaults on every start. This includes the LLM provider/URL/model,
+STT and TTS modes, local model/engine/voice, barge mode, preferred output
+device, island mode, and sidebar state. Writes use a temp file followed by a
+rename. `data/secrets.dat` remains the only place for API keys and is encrypted
+with Windows DPAPI; the UI only receives a masked `configured` status.
+
+Supported LLM providers are OpenCode Go, OpenAI, OpenRouter, Groq, DeepSeek,
+Gemini's OpenAI-compatible endpoint, Anthropic's native `/v1/messages` API,
+Ollama/LM Studio without a key, and a custom OpenAI-compatible base URL. STT
+can run locally (GigaAM, Parakeet-TDT 0.6B v3 INT8, optional Qwen3-ASR) or
+through OpenAI/Groq/custom `/audio/transcriptions`; TTS can run locally
+(Supertonic 3, Silero, Piper) or through OpenAI/ElevenLabs/custom
+`/audio/speech`. Model downloads in `Модели` write strictly into
+`models/stt`/`models/tts` with a `.part` file and emit
+`jarvis://download-progress` events.
+
+Launching `jarvis-desktop.exe` always shows, unminimizes, and focuses the main
+window. `tauri-plugin-single-instance` forwards a second launch to the already
+running instance instead of starting a conflicting copy.
 The root `npm run tauri:build` script builds `ui/`
 before the release binary so `ui/dist` is never stale.
 
@@ -541,30 +560,45 @@ the app settings) and never writes raw keys to stdout. Boolean variables accept
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `LLM_API_KEY` | unset/empty | Bearer token. Empty means no Authorization header (Ollama/LM Studio). `OPENCODE_API_KEY` is a legacy fallback used only when `LLM_API_KEY` is unset. |
+| `LLM_PROVIDER` | inferred | `opencode`, `openai`, `openrouter`, `groq`, `deepseek`, `gemini`, `anthropic`, `ollama`, or `custom`. The desktop settings store overrides it. |
 | `LLM_URL` | — | Preferred OpenAI-compatible base URL; takes precedence over `OPENCODE_BASE_URL`. |
 | `OPENCODE_BASE_URL` | `https://opencode.ai/inference/go` | Base URL when `LLM_URL` is unset. |
 | `JARVIS_MODEL` | `deepseek-v4.1-flash` | Chat model. |
 | `JARVIS_MAX_TOKENS` | `800` | Max output tokens, clamped to 1–32768. |
 | `LLM_TEMPERATURE` | `0.2` | Clamped to 0.0–1.5. |
-| `LLM_REASONING_EFFORT` | `none` | Empty value omits the field entirely. |
+| `LLM_REASONING_EFFORT` | `none` | Empty value omits the field entirely. Sent for OpenCode/DeepSeek. |
 | `VISION_URL` | LLM URL | Optional vision base URL. |
 | `VISION_API_KEY` | LLM key | Optional vision key. |
 | `VISION_MODEL` | LLM model | Optional vision model. |
 
-Base URL handling: a base ending in `/v1` gets `/chat/completions`; an OpenCode
-host gets `/openai/v1/chat/completions`; everything else gets
-`/v1/chat/completions`.
+Provider keys can be entered in Settings -> API keys (DPAPI) and override the
+matching environment variables: `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
+`GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`,
+`ANTHROPIC_API_KEY`, `ELEVENLABS_API_KEY`, `CUSTOM_LLM_API_KEY`,
+`CUSTOM_STT_API_KEY`, and `CUSTOM_TTS_API_KEY`.
+
+Base URL handling: a base ending in `/v1`, `/openai`, or `/v1beta/openai` gets
+`/chat/completions`; an OpenCode host gets `/openai/v1/chat/completions`;
+everything else gets `/v1/chat/completions`. Anthropic uses native
+`/v1/messages` with `x-api-key` instead of the OpenAI schema.
 
 ### STT
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `STT_ENGINE` | `gigaam` | Accepts `gigaam`, `gigaam_v4`, `gigaam-v4`, `gigaam4`; any other value routes to Qwen. |
+| `STT_ENGINE` | `gigaam` | Local model: `gigaam`, `parakeet`, or `qwen`. The settings page writes the friendly value. |
+| `STT_MODE` | `local` | `local` runs a model in-process; `api` uploads the WAV to `/audio/transcriptions`. |
+| `STT_API_PROVIDER` | `openai` | `openai`, `groq`, or `custom`. |
+| `STT_API_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL; a full `/audio/transcriptions` URL is accepted too. |
+| `STT_API_MODEL` | `gpt-4o-mini-transcribe` | Transcription model. |
+| `STT_API_LANGUAGE` | `ru` | `ru`, `en`, `auto`, or a provider language code. |
 | `STT_FALLBACK_QWEN` | `1` | Fall back to Qwen3-ASR when GigaAM fails. |
 | `GIGAAM_BIN` | `tools/audio-cpp/audiocpp_cli.exe` | GigaAM CLI binary. |
-| `GIGAAM_MODEL` | `models/gigaam-v4-audiocpp/gigaam-v4-rnnt-q8_0.gguf` | GigaAM GGUF model. |
+| `GIGAAM_MODEL` | `models/gigaam-v4-audiocpp/gigaam-v4-rnnt-q8_0.gguf` | GigaAM GGUF model. A copy downloaded by the UI lives in `models/stt/gigaam/` and takes precedence. |
 | `GIGAAM_THREADS` | `8` | CPU threads for the CLI. |
 | `GIGAAM_LANGUAGE` | `auto` | `auto` omits the language flag. |
+| `PARAKEET_DIR` | `models/stt/parakeet-tdt-0.6b-v3-int8` | Parakeet-TDT INT8 ONNX directory (`encoder`, `decoder`, `joiner`, `tokens`). |
+| `PARAKEET_THREADS` | `8` | Parakeet inference threads. |
 | `QWEN_ASR_DIR` | `models/qwen3-asr-1.7b-int8` | Qwen model directory. |
 | `QWEN_ASR_PROVIDER` | `cpu` | `sherpa-onnx` provider. |
 | `QWEN_ASR_THREADS` | `8` | Inference threads. |
@@ -599,7 +633,12 @@ host gets `/openai/v1/chat/completions`; everything else gets
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TTS_ENGINE` | `supertonic` | `supertonic`, `silero`, or any other value -> Piper. |
+| `TTS_ENGINE` | `supertonic` | Local engine: `supertonic`, `silero`, or `piper`. |
+| `TTS_MODE` | `local` | `local` uses the workers/Piper; `api` uses OpenAI-compatible `/audio/speech` or ElevenLabs. |
+| `TTS_API_PROVIDER` | `openai` | `openai`, `elevenlabs`, or `custom`. |
+| `TTS_API_URL` | `https://api.openai.com/v1` | OpenAI-compatible speech URL or ElevenLabs base. |
+| `TTS_API_MODEL` | `gpt-4o-mini-tts` | Speech model / ElevenLabs model id. |
+| `TTS_API_VOICE` | `alloy` | OpenAI voice or ElevenLabs `voice_id`. |
 | `TTS_MAX_SENTENCES` | `2` | Spoken sentence cap, clamped to 1–32. |
 | `TTS_MAX_CHARS` | `300` | Spoken character cap, clamped to 50–5000. |
 | `TTS_VOLUME` | `100` | Assistant speech volume, clamped to 0–100 and stored as 0.0–1.0. |
@@ -630,6 +669,9 @@ sentences when available.
 | `SOUNDVOLUMEVIEW_BIN` | `tools/soundvolumeview/SoundVolumeView.exe` | Device listing/routing helper; set the full path if it is elsewhere. |
 | `AUDIO_DEVICE_HEADPHONES` | empty | Ordered comma/semicolon hints for ambiguous "headphones" devices, e.g. `BrandA,Realtek`. |
 | `AUDIO_DEVICE_SPEAKERS` | empty | Ordered comma/semicolon hints for ambiguous "speakers" devices, e.g. `BrandA,Realtek`. |
+| `JARVIS_OUTPUT_DEVICE` | empty | Preferred output device id, restored on desktop start. |
+| `ISLAND_MODE` | `always` | `always`, `active`, or `hidden`; persisted by the desktop UI. |
+| `SIDEBAR_COLLAPSED` | `0` | Initial sidebar state; persisted by the desktop UI. |
 | `AUDIO_DUCK_ENABLED` | `1` | Duck other sessions during a turn. |
 | `AUDIO_DUCK_LEVEL` | `0.25` | Multiplier applied to original session volume, clamped to 0–1. |
 | `JARVIS_APPS` | `apps.json` | App alias file. |
@@ -651,6 +693,8 @@ sentences when available.
 | `pc_map.json` | fixed `pc_map.json` | `folders`, `apps`, `playlists`, `macros`, and `notes` for the environment passport and tools. |
 | `user_context.txt` | fixed `user_context.txt` | Appended to the system prompt as a separate personal-context section. |
 | `system_prompt.txt` | fixed `system_prompt.txt` | Re-read every turn; `{now}` placeholder. |
+| `data/settings.json` | next to `JARVIS_DB_PATH` | Desktop user settings; atomic temp-file + rename write, overlays `.env`. |
+| `data/secrets.dat` | next to `JARVIS_DB_PATH` | DPAPI-encrypted provider keys; never contains plaintext on disk. |
 | `.env` | resolved path | Loaded before configuration; project values override the shell. |
 
 Example `apps.json`:

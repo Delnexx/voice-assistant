@@ -5,6 +5,53 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 export type AssistantState = "idle" | "listening" | "thinking" | "speaking" | "muted";
 export type BargeMode = "classic" | "live";
 export type IslandMode = "always" | "active" | "hidden";
+export type SpeechMode = "local" | "api";
+export type LlmProvider =
+  | "opencode"
+  | "openai"
+  | "openrouter"
+  | "groq"
+  | "deepseek"
+  | "gemini"
+  | "anthropic"
+  | "ollama"
+  | "custom";
+
+export interface LlmSettings {
+  provider: LlmProvider;
+  base_url: string;
+  model: string;
+}
+
+export interface SttSettings {
+  mode: SpeechMode;
+  local_model: "gigaam" | "parakeet" | "qwen";
+  api_provider: "openai" | "groq" | "custom";
+  api_base_url: string;
+  api_model: string;
+  language: string;
+}
+
+export interface TtsSettings {
+  mode: SpeechMode;
+  local_engine: "supertonic" | "silero" | "piper";
+  local_voice: string;
+  api_provider: "openai" | "elevenlabs" | "custom";
+  api_base_url: string;
+  api_model: string;
+  api_voice: string;
+  volume: number;
+}
+
+export interface JarvisSettings {
+  llm: LlmSettings;
+  stt: SttSettings;
+  tts: TtsSettings;
+  barge_mode: BargeMode;
+  preferred_output_device: string | null;
+  island_mode: IslandMode;
+  sidebar_collapsed: boolean;
+}
 
 export interface AudioOutput {
   id: string;
@@ -40,6 +87,7 @@ export interface InitialState {
   muted: boolean;
   barge_mode: BargeMode;
   hotkey: string;
+  settings: JarvisSettings;
   transcript: TranscriptEntry[];
   audio_outputs: AudioOutput[];
   audio_level: AudioLevel;
@@ -86,13 +134,65 @@ export interface ApiKeyStatus {
   label: string;
   configured: boolean;
   source: "app" | "env" | "none";
+  description: string;
 }
+
+export interface ModelStatus {
+  id: string;
+  group: "stt" | "tts";
+  label: string;
+  detail: string;
+  installed: boolean;
+  size_bytes: number;
+  total_bytes: number;
+  path: string;
+}
+
+export interface DownloadProgress {
+  id: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  done: boolean;
+  error?: string;
+}
+
+export const fallbackSettings: JarvisSettings = {
+  llm: {
+    provider: "opencode",
+    base_url: "https://opencode.ai/inference/go",
+    model: "deepseek-v4.1-flash",
+  },
+  stt: {
+    mode: "local",
+    local_model: "gigaam",
+    api_provider: "openai",
+    api_base_url: "https://api.openai.com/v1",
+    api_model: "gpt-4o-mini-transcribe",
+    language: "ru",
+  },
+  tts: {
+    mode: "local",
+    local_engine: "supertonic",
+    local_voice: "M3",
+    api_provider: "openai",
+    api_base_url: "https://api.openai.com/v1",
+    api_model: "gpt-4o-mini-tts",
+    api_voice: "alloy",
+    volume: 100,
+  },
+  barge_mode: "classic",
+  preferred_output_device: null,
+  island_mode: "always",
+  sidebar_collapsed: false,
+};
 
 export const fallbackState: InitialState = {
   state: "idle",
   muted: false,
   barge_mode: "classic",
   hotkey: "Ctrl+Shift+Space",
+  settings: fallbackSettings,
   transcript: [],
   audio_outputs: [],
   audio_level: { input: 0, output: 0 },
@@ -232,6 +332,38 @@ export async function listApiKeys(): Promise<ApiKeyStatus[]> {
 
 export async function setApiKey(id: string, value: string): Promise<void> {
   await invoke("set_api_key", { id, value });
+}
+
+export async function getSettings(): Promise<JarvisSettings> {
+  return invoke<JarvisSettings>("get_settings");
+}
+
+export async function saveSettings(settings: JarvisSettings): Promise<JarvisSettings> {
+  return invoke<JarvisSettings>("save_settings", { settings });
+}
+
+export async function listModels(): Promise<ModelStatus[]> {
+  return invoke<ModelStatus[]>("list_models");
+}
+
+export async function downloadModel(id: string): Promise<void> {
+  await invoke("download_model", { id });
+}
+
+export function listenDownloadProgress(
+  handler: (progress: DownloadProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<DownloadProgress>("jarvis://download-progress", (event) =>
+    handler(event.payload),
+  );
+}
+
+export async function testLlm(
+  provider: LlmProvider,
+  baseUrl: string,
+  model: string,
+): Promise<string> {
+  return invoke<string>("test_llm", { provider, baseUrl, model });
 }
 
 export async function showMainWindow(): Promise<void> {

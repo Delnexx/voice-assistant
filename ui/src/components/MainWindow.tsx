@@ -7,9 +7,9 @@ import {
   listAudioOutputs,
   listenEngine,
   listenMainVisibility,
+  saveSettings,
   sendAsk,
   setAudioOutput,
-  setBargeMode,
   setMuted,
   setOutputVolume,
   setTtsVolume,
@@ -22,22 +22,16 @@ import {
   type BargeMode,
   type InitialState,
   type IslandMode,
+  type JarvisSettings,
   type SourceLink,
   type ToolActivity,
   type TranscriptEntry,
 } from "../lib/ipc";
-import {
-  applyIslandMode,
-  readIslandMode,
-  writeIslandMode,
-} from "../lib/islandMode";
+import { applyIslandMode, readIslandMode, writeIslandMode } from "../lib/islandMode";
 import type { ViewId } from "../lib/views";
-import ComputerView from "./ComputerView";
 import DialogueView from "./DialogueView";
-import RemindersView from "./RemindersView";
 import SettingsView from "./SettingsView";
 import Sidebar from "./Sidebar";
-import SoundView from "./SoundView";
 import TitleBar from "./TitleBar";
 
 function humanizeError(raw: string): string {
@@ -59,12 +53,8 @@ function humanizeError(raw: string): string {
   return "Что-то пошло не так. Попробуйте ещё раз.";
 }
 
-function readSidebarState(): boolean {
-  try {
-    return localStorage.getItem("jarvis.sidebar.collapsed") === "1";
-  } catch {
-    return false;
-  }
+function readSidebarState(settingsValue: boolean): boolean {
+  return settingsValue;
 }
 
 function sourceCountLabel(count: number): string {
@@ -80,25 +70,31 @@ function sourceCountLabel(count: number): string {
 export default function MainWindow({ initial }: { initial: InitialState }) {
   const [state, setState] = useState<AssistantState>(initial.state);
   const [muted, setMutedState] = useState(initial.muted);
-  const [mode, setModeState] = useState<BargeMode>(initial.barge_mode);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>(initial.transcript);
   const [outputs, setOutputs] = useState<AudioOutput[]>(initial.audio_outputs);
   const [selectedOutput, setSelectedOutput] = useState(
-    initial.audio_outputs.find((output) => output.is_default)?.id ??
+    initial.settings.preferred_output_device ??
+      initial.audio_outputs.find((output) => output.is_default)?.id ??
       initial.audio_outputs[0]?.id ??
       "",
   );
   const [outputVolume, setOutputVolumeState] = useState(0);
   const [ttsVolume, setTtsVolumeState] = useState(100);
   const [view, setView] = useState<ViewId>("dialogue");
-  const [collapsed, setCollapsed] = useState(readSidebarState);
-  const [islandMode, setIslandModeState] = useState<IslandMode>(readIslandMode);
+  const [settings, setSettings] = useState<JarvisSettings>(initial.settings);
+  const [collapsed, setCollapsed] = useState(() =>
+    readSidebarState(initial.settings.sidebar_collapsed),
+  );
+  const [islandMode, setIslandModeState] = useState<IslandMode>(
+    initial.settings.island_mode ?? readIslandMode(),
+  );
+  const islandModeRef = useRef(islandMode);
+  islandModeRef.current = islandMode;
   const [input, setInput] = useState("");
   const [notice, setNotice] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [activity, setActivity] = useState<ToolActivity | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
-  const [reminderRefresh, setReminderRefresh] = useState(0);
   const levelRef = useRef<AudioLevel>(initial.audio_level);
   const pendingSourcesRef = useRef<SourceLink[]>([]);
   const outputTimer = useRef<number | undefined>(undefined);
@@ -125,8 +121,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       if (list.length > 0) {
         setOutputs(list);
         const preferred =
-          list.find((output) => output.is_default) ??
           list.find((output) => output.id === selectedOutputRef.current) ??
+          list.find((output) => output.is_default) ??
           list[0];
         setSelectedOutput(preferred.id);
         setOutputVolumeState(await getOutputVolume(preferred.id));
@@ -173,7 +169,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   }, []);
 
   useEffect(() => {
-    if (view === "sound") void refreshVolumes();
+    if (view === "settings") void refreshVolumes();
   }, [refreshVolumes, view]);
 
   useEffect(() => {
@@ -208,7 +204,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           setActivity(null);
         }
         if (next === "thinking") setStreaming(true);
-        void applyIslandMode(readIslandMode(), next);
+        void applyIslandMode(islandModeRef.current, next);
       } else if (event.type === "audio_level") {
         const data = event.data as { input?: number; output?: number };
         levelRef.current = {
@@ -271,7 +267,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           }
         }
       } else if (event.type === "barge_mode_changed") {
-        setModeState(event.data as BargeMode);
+        const next = event.data as BargeMode;
+        setSettings((current) => ({ ...current, barge_mode: next }));
       } else if (event.type === "tts_volume_changed") {
         if (Date.now() > ttsDraggingUntil.current) {
           const value = Number(event.data);
@@ -279,8 +276,6 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
             setTtsVolumeState(Math.round(Math.max(0, Math.min(1, value)) * 100));
           }
         }
-      } else if (event.type === "reminder_fired") {
-        setReminderRefresh((value) => value + 1);
       } else if (event.type === "error") {
         setActivity(null);
         pendingSourcesRef.current = [];
@@ -297,6 +292,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   }, [showNotice]);
 
   useEffect(() => {
+    writeIslandMode(islandMode);
     void applyIslandMode(islandMode, state);
   }, [islandMode, state]);
 
@@ -308,8 +304,32 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     [],
   );
 
+  const persistSettings = useCallback(
+    async (next: JarvisSettings) => {
+      setSettings(next);
+      setIslandModeState(next.island_mode);
+      writeIslandMode(next.island_mode);
+      try {
+        localStorage.setItem(
+          "jarvis.sidebar.collapsed",
+          next.sidebar_collapsed ? "1" : "0",
+        );
+      } catch {
+        // The desktop store below is the source of truth.
+      }
+      try {
+        const saved = await saveSettings(next);
+        setSettings(saved);
+      } catch {
+        showNotice("Не удалось сохранить настройки.");
+      }
+    },
+    [showNotice],
+  );
+
   const chooseOutput = async (id: string) => {
     setSelectedOutput(id);
+    setSettings((current) => ({ ...current, preferred_output_device: id }));
     setOutputs((current) =>
       current.map((output) => ({ ...output, is_default: output.id === id })),
     );
@@ -342,6 +362,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
 
   const changeTtsVolume = (value: number) => {
     setTtsVolumeState(value);
+    setSettings((current) => ({
+      ...current,
+      tts: { ...current.tts, volume: Math.max(0, Math.min(100, Math.round(value))) },
+    }));
     ttsDraggingUntil.current = Date.now() + 700;
     window.clearTimeout(ttsTimer.current);
     ttsTimer.current = window.setTimeout(() => {
@@ -360,30 +384,6 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       setMutedState(!next);
       showNotice("Не удалось переключить микрофон.");
     }
-  };
-
-  const changeMode = async (next: BargeMode) => {
-    const previous = mode;
-    setModeState(next);
-    try {
-      await setBargeMode(next);
-    } catch {
-      setModeState(previous);
-      showNotice("Не удалось изменить режим разговора.");
-    }
-  };
-
-  const changeIslandMode = (next: IslandMode) => {
-    setIslandModeState(next);
-    writeIslandMode(next);
-    void applyIslandMode(next, state);
-    showNotice(
-      next === "always"
-        ? "Островок будет всегда на экране."
-        : next === "active"
-          ? "Островок появится во время разговора."
-          : "Островок скрыт. Вернуть его можно из меню в трее.",
-    );
   };
 
   const submit = async () => {
@@ -420,6 +420,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       } catch {
         // Keep the in-memory state.
       }
+      void persistSettings({ ...settings, sidebar_collapsed: next });
       return next;
     });
   };
@@ -450,9 +451,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           />
 
           <main className="relative min-w-0 flex-1">
-            {notice && view !== "sound" && view !== "settings" && (
-              <div className="notice-toast">{notice}</div>
-            )}
+            {notice && view === "dialogue" && <div className="notice-toast">{notice}</div>}
 
             {view === "dialogue" && (
               <DialogueView
@@ -470,26 +469,21 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 onInterrupt={() => void interrupt()}
               />
             )}
-            {view === "sound" && (
-              <SoundView
+            {view === "settings" && (
+              <SettingsView
+                settings={settings}
+                hotkey={hotkey}
+                notice={notice}
                 outputs={outputs}
                 selectedOutput={selectedOutput}
                 outputVolume={outputVolume}
                 ttsVolume={ttsVolume}
-                mode={mode}
-                islandMode={islandMode}
-                notice={notice}
+                onSave={persistSettings}
+                onNotice={showNotice}
                 onSelectOutput={(id) => void chooseOutput(id)}
                 onOutputVolume={changeOutputVolume}
                 onTtsVolume={changeTtsVolume}
-                onMode={(next) => void changeMode(next)}
-                onIslandMode={changeIslandMode}
               />
-            )}
-            {view === "reminders" && <RemindersView refreshKey={reminderRefresh} />}
-            {view === "computer" && <ComputerView onNotice={showNotice} />}
-            {view === "settings" && (
-              <SettingsView hotkey={hotkey} notice={notice} onNotice={showNotice} />
             )}
           </main>
         </div>
