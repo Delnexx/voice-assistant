@@ -438,6 +438,24 @@ indexed apps/folders, and connected-service toggles. Service changes apply
 after restarting JARVIS. The root `npm run tauri:build` script builds `ui/`
 before the release binary so `ui/dist` is never stale.
 
+### Local release folder
+
+`release/` is a local-only, ignored folder for built binaries and launchers. It
+is not part of GitHub PRs. A typical local build is:
+
+```powershell
+npm --prefix ui run build
+cargo build --release
+cargo build --release --manifest-path src-tauri/Cargo.toml
+# copy target\release\jarvis-rs.exe and
+# src-tauri\target\release\jarvis-desktop.exe into release\
+```
+
+Run `release\run-desktop.cmd` or `release\run-cli.cmd`; the launchers keep the
+working directory at the repository root so `.env`, `models/`, `tools/`, and
+the Python workers resolve normally. Never copy `.env` into `release/` and never
+commit `release/`, `models/`, `tools/`, or venvs.
+
 ---
 
 ## 5. CLI Reference

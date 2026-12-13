@@ -1,4 +1,6 @@
 /target
+# Local release binaries and launchers (never pushed)
+/release/
 /node_modules/
 /ui/node_modules/
 /ui/dist/
