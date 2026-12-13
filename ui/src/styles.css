@@ -1419,3 +1419,15 @@ select.field-input {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.download-state {
+  flex-basis: 100%;
+  font-size: 10px;
+  line-height: 1.45;
+  color: #83d9b2;
+  overflow-wrap: anywhere;
+}
+
+.download-state.is-error {
+  color: #e6a3ad;
+}

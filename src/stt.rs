@@ -19,6 +19,17 @@ use crate::config::{self, Config, SpeechMode};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn http_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(STT_HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SttOutcome {
@@ -245,9 +256,7 @@ fn transcription_request(cfg: &Config) -> TranscriptionRequest {
 
 fn transcribe_api(cfg: &Config, wav: &Path) -> Result<String> {
     let request = transcription_request(cfg);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()?;
+    let client = http_client();
     let mut form = reqwest::blocking::multipart::Form::new()
         .text("model", request.model)
         .text("response_format", "json")
@@ -287,19 +296,20 @@ struct ParakeetEngine {
 }
 
 #[cfg(feature = "qwen-fallback")]
-static PARAKEET_ENGINE: OnceLock<std::result::Result<Mutex<ParakeetEngine>, String>> =
-    OnceLock::new();
+static PARAKEET_ENGINE: OnceLock<Mutex<Option<ParakeetEngine>>> = OnceLock::new();
 
 #[cfg(feature = "qwen-fallback")]
-fn parakeet_engine(cfg: &Config) -> Result<&'static Mutex<ParakeetEngine>> {
-    match PARAKEET_ENGINE.get_or_init(|| {
-        ParakeetEngine::new(cfg)
-            .map(Mutex::new)
-            .map_err(|err| format!("{err:#}"))
-    }) {
-        Ok(engine) => Ok(engine),
-        Err(err) => bail!("{err}"),
+fn parakeet_engine(cfg: &Config) -> Result<std::sync::MutexGuard<'static, Option<ParakeetEngine>>> {
+    let slot = PARAKEET_ENGINE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Parakeet lock poisoned"))?;
+    if guard.is_none() {
+        // A failed load (for example before the model is downloaded) must not
+        // be cached: leave the slot empty so the next call retries.
+        *guard = Some(ParakeetEngine::new(cfg)?);
     }
+    Ok(guard)
 }
 
 #[cfg(feature = "qwen-fallback")]
@@ -342,9 +352,7 @@ fn transcribe_parakeet_raw(cfg: &Config, wav: &Path) -> Result<String> {
     let wave_path = wav.to_string_lossy();
     let wave = Wave::read(wave_path.as_ref()).with_context(|| format!("WAV {}", wav.display()))?;
     let engine = parakeet_engine(cfg)?;
-    let engine = engine
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Parakeet lock poisoned"))?;
+    let engine = engine.as_ref().context("Parakeet-TDT не загрузился")?;
     let stream = engine.recognizer.create_stream();
     stream.accept_waveform(wave.sample_rate(), wave.samples());
     engine.recognizer.decode(&stream);
@@ -686,6 +694,46 @@ mod tests {
     use crate::config::Config;
 
     use regex::Regex;
+
+    #[cfg(feature = "qwen-fallback")]
+    #[test]
+    fn parakeet_failed_load_is_not_cached_and_retries() {
+        let first = std::env::temp_dir().join(format!(
+            "jarvis-parakeet-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let second = first.with_file_name("jarvis-parakeet-retry");
+        let mut cfg = Config::from_env().unwrap();
+        cfg.parakeet_dir = first.clone();
+        let first_error = match super::parakeet_engine(&cfg) {
+            Ok(_) => panic!("missing model directory must fail"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(first_error.contains(&first.display().to_string()));
+        assert!(
+            super::PARAKEET_ENGINE
+                .get()
+                .expect("initialized")
+                .lock()
+                .expect("lock")
+                .is_none(),
+            "failed load must leave the slot empty"
+        );
+
+        cfg.parakeet_dir = second.clone();
+        let second_error = match super::parakeet_engine(&cfg) {
+            Ok(_) => panic!("missing model directory must still fail"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            second_error.contains(&second.display().to_string()),
+            "the second call must retry with the new path: {second_error}"
+        );
+    }
 
     #[test]
     fn api_transcription_request_uses_openai_compatible_paths() {

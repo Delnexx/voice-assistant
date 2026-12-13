@@ -237,7 +237,61 @@ fn runtime_ready(spec: &ModelSpec, dir: &Path) -> bool {
         "silero" => config::resolve_runtime_path("silero-venv/Scripts/python.exe"),
         _ => return false,
     };
-    python.exists() && dir.exists() && dir_size(dir) > 0
+    python.exists() && runtime_cache_ready(spec.id, dir)
+}
+
+pub const RUNTIME_MARKER: &str = ".installed";
+
+/// Write the completion marker only after a runtime/model finishes loading
+/// successfully. Status checks look for this marker or a real model artifact.
+pub fn mark_runtime_installed(engine: &str) -> std::io::Result<()> {
+    let dir = tts_root().join(engine);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(RUNTIME_MARKER), b"ok\n")
+}
+
+fn runtime_cache_ready(spec_id: &str, dir: &Path) -> bool {
+    if dir.join(RUNTIME_MARKER).is_file() {
+        return true;
+    }
+    let expected: &[&str] = match spec_id {
+        "supertonic" => &["onnx", "safetensors", "bin"],
+        "silero" => &["pt", "onnx", "jit"],
+        _ => return false,
+    };
+    has_model_artifact(dir, expected)
+}
+
+fn has_model_artifact(dir: &Path, extensions: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if has_model_artifact(&path, extensions) {
+                return true;
+            }
+            continue;
+        }
+        if metadata.len() == 0 {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_lowercase);
+        if extension
+            .as_deref()
+            .is_some_and(|ext| extensions.contains(&ext))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn legacy_qwen_dir() -> PathBuf {
@@ -314,6 +368,40 @@ mod tests {
         let dir = spec_dir(parakeet);
         assert!(dir.starts_with(stt_root()));
         assert!(dir.ends_with("parakeet-tdt-0.6b-v3-int8"));
+    }
+
+    #[test]
+    fn runtime_cache_requires_a_real_model_artifact() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-runtime-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!runtime_cache_ready("supertonic", &dir));
+
+        // Lock/partial/log files alone must not count as an installation.
+        std::fs::write(dir.join("model.onnx.lock"), b"x").unwrap();
+        std::fs::write(dir.join("download.log"), b"x").unwrap();
+        std::fs::write(dir.join("empty.safetensors"), b"").unwrap();
+        assert!(!runtime_cache_ready("supertonic", &dir));
+
+        let nested = dir.join("hub").join("model");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("weights.onnx"), b"weights").unwrap();
+        assert!(runtime_cache_ready("supertonic", &dir));
+        assert!(runtime_cache_ready("silero", &dir));
+
+        std::fs::write(nested.join("voice.pt"), b"voice").unwrap();
+        assert!(runtime_cache_ready("silero", &dir));
+
+        let marker = dir.join(RUNTIME_MARKER);
+        std::fs::write(&marker, b"ok\n").unwrap();
+        assert!(runtime_cache_ready("supertonic", &dir));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

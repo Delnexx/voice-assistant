@@ -20,7 +20,6 @@ __pycache__/
 /user_context.txt
 /pc_map.json
 data/
-/data/settings.json
 *.db
 *.db-wal
 *.db-shm

@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  downloadModel,
   getOutputVolume,
   getTtsVolume,
   interruptTurn,
   isMainWindowVisible,
   listAudioOutputs,
+  listenDownloadProgress,
   listenEngine,
   listenMainVisibility,
+  listenSettingsChanged,
   saveSettings,
   sendAsk,
   setAudioOutput,
@@ -20,6 +23,7 @@ import {
   type AudioLevel,
   type AudioOutput,
   type BargeMode,
+  type DownloadProgress,
   type InitialState,
   type IslandMode,
   type JarvisSettings,
@@ -79,7 +83,16 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       "",
   );
   const [outputVolume, setOutputVolumeState] = useState(0);
-  const [ttsVolume, setTtsVolumeState] = useState(100);
+  const [ttsVolume, setTtsVolumeState] = useState(() => {
+    const stored = initial.settings?.tts?.volume ?? initial.tts_volume;
+    return Number.isFinite(stored)
+      ? Math.max(0, Math.min(100, Math.round(Number(stored))))
+      : 100;
+  });
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<
+    Record<string, DownloadProgress>
+  >({});
   const [view, setView] = useState<ViewId>("dialogue");
   const [settings, setSettings] = useState<JarvisSettings>(initial.settings);
   const [collapsed, setCollapsed] = useState(() =>
@@ -171,6 +184,54 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   useEffect(() => {
     if (view === "settings") void refreshVolumes();
   }, [refreshVolumes, view]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten = () => {};
+    void listenDownloadProgress((event) => {
+      if (cancelled) return;
+      setDownloadProgress((current) => ({ ...current, [event.id]: event }));
+      if (event.done) {
+        setDownloading((current) => (current === event.id ? null : current));
+        if (event.error) showNotice(event.error);
+        else showNotice("Модель установлена.");
+      }
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten();
+    };
+  }, [showNotice]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten = () => {};
+    void listenSettingsChanged((next) => {
+      if (cancelled) return;
+      setSettings(next);
+      const volume = Number(next.tts?.volume);
+      if (Number.isFinite(volume) && Date.now() > ttsDraggingUntil.current) {
+        setTtsVolumeState(Math.max(0, Math.min(100, Math.round(volume))));
+      }
+      setIslandModeState(next.island_mode);
+      setCollapsed(next.sidebar_collapsed);
+      writeIslandMode(next.island_mode);
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -327,7 +388,31 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     [showNotice],
   );
 
+  const startDownload = useCallback(
+    async (id: string) => {
+      if (downloading) {
+        showNotice("Дождитесь завершения текущего скачивания.");
+        return;
+      }
+      setDownloading(id);
+      setDownloadProgress((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+      try {
+        await downloadModel(id);
+      } catch (error) {
+        setDownloading((current) => (current === id ? null : current));
+        showNotice(String(error));
+      }
+    },
+    [downloading, showNotice],
+  );
+
   const chooseOutput = async (id: string) => {
+    const previous = selectedOutput;
+    const previousPreferred = settings.preferred_output_device;
     setSelectedOutput(id);
     setSettings((current) => ({ ...current, preferred_output_device: id }));
     setOutputs((current) =>
@@ -346,6 +431,16 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         setOutputVolumeState(await getOutputVolume(active.id));
       }
     } catch {
+      setSelectedOutput(previous);
+      setSettings((current) => ({
+        ...current,
+        preferred_output_device: previousPreferred,
+      }));
+      try {
+        setOutputs(await listAudioOutputs());
+      } catch {
+        // Keep the last known list.
+      }
       showNotice("Не удалось переключить звук. Попробуйте ещё раз.");
     }
   };
@@ -413,16 +508,14 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   };
 
   const toggleSidebar = () => {
-    setCollapsed((value) => {
-      const next = !value;
-      try {
-        localStorage.setItem("jarvis.sidebar.collapsed", next ? "1" : "0");
-      } catch {
-        // Keep the in-memory state.
-      }
-      void persistSettings({ ...settings, sidebar_collapsed: next });
-      return next;
-    });
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      localStorage.setItem("jarvis.sidebar.collapsed", next ? "1" : "0");
+    } catch {
+      // Keep the in-memory state.
+    }
+    void persistSettings({ ...settings, sidebar_collapsed: next });
   };
 
   return (
@@ -478,6 +571,9 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 selectedOutput={selectedOutput}
                 outputVolume={outputVolume}
                 ttsVolume={ttsVolume}
+                downloading={downloading}
+                downloadProgress={downloadProgress}
+                onDownloadModel={(id) => void startDownload(id)}
                 onSave={persistSettings}
                 onNotice={showNotice}
                 onSelectOutput={(id) => void chooseOutput(id)}

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,7 @@ use tokio::sync::{broadcast, mpsc};
 const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
 const EVENT_NAME: &str = "jarvis://event";
 const MAIN_VISIBILITY_EVENT: &str = "jarvis://main-visibility";
+const SETTINGS_CHANGED_EVENT: &str = "jarvis://settings-changed";
 const DOWNLOAD_EVENT: &str = "jarvis://download-progress";
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -204,6 +205,11 @@ struct DesktopState {
     snapshot: Mutex<Snapshot>,
     config: Mutex<Config>,
     settings: Mutex<Settings>,
+    /// Serializes every read-modify-write of settings/config. All writers must
+    /// hold this lock across save/apply so concurrent mutations cannot drop or
+    /// overwrite each other.
+    settings_write_lock: Mutex<()>,
+    active_downloads: Mutex<BTreeSet<String>>,
     tray_mic: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_mode: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_island: Mutex<Option<MenuItem<tauri::Wry>>>,
@@ -370,6 +376,8 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
         snapshot: Mutex::new(Snapshot::new(hotkey, &config)),
         config: Mutex::new(config),
         settings: Mutex::new(settings),
+        settings_write_lock: Mutex::new(()),
+        active_downloads: Mutex::new(BTreeSet::new()),
         tray_mic: Mutex::new(None),
         tray_mode: Mutex::new(None),
         tray_island: Mutex::new(None),
@@ -404,22 +412,71 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
     Ok(())
 }
 
-fn persist_settings(state: &DesktopState, mutate: impl FnOnce(&mut Settings)) -> Settings {
-    let mut settings = state.settings();
-    mutate(&mut settings);
-    settings = settings.normalized();
-    let path = state.config().settings_path;
-    if let Err(err) = settings.save(&path) {
-        eprintln!("settings: {err:#}");
+/// Read-modify-write of the settings store under one process-wide critical
+/// section. This is intentionally synchronous: call it from
+/// `spawn_blocking`/sync commands/tray handlers, never directly on an async
+/// task.
+fn persist_settings(
+    state: &DesktopState,
+    mutate: impl FnOnce(&mut Settings),
+) -> Result<(Settings, Settings), String> {
+    let _write_guard = state
+        .settings_write_lock
+        .lock()
+        .map_err(|_| "settings write lock poisoned".to_string())?;
+    let old = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let mut next = old.clone();
+    mutate(&mut next);
+    next = next.normalized();
+    let path = state
+        .config
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?
+        .settings_path
+        .clone();
+    next.save(&path).map_err(|err| format!("{err:#}"))?;
+
+    {
+        let mut config = state
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        config.apply_settings(&next);
     }
-    if let Ok(mut current) = state.settings.lock() {
-        *current = settings.clone();
-    }
+    *state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())? = next.clone();
     if let Ok(mut snapshot) = state.snapshot.lock() {
-        snapshot.settings = settings.clone();
-        snapshot.barge_mode = settings.barge_mode;
+        snapshot.settings = next.clone();
+        snapshot.barge_mode = next.barge_mode;
     }
-    settings
+    Ok((old, next))
+}
+
+/// Re-resolve DPAPI/env keys and model paths from the current settings without
+/// writing the settings file. The write lock keeps this consistent with any
+/// concurrent save.
+fn reapply_config_from_settings(state: &DesktopState) -> Result<Settings, String> {
+    let _write_guard = state
+        .settings_write_lock
+        .lock()
+        .map_err(|_| "settings write lock poisoned".to_string())?;
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    state
+        .config
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?
+        .apply_settings(&settings);
+    Ok(settings)
 }
 
 fn show_main(app: &AppHandle) {
@@ -536,26 +593,43 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
             "mode" => {
                 let state = app.state::<DesktopState>();
                 let mode = {
-                    let Ok(mut snapshot) = state.snapshot.lock() else {
+                    let Ok(snapshot) = state.snapshot.lock() else {
                         return;
                     };
-                    snapshot.barge_mode = match snapshot.barge_mode {
+                    match snapshot.barge_mode {
                         BargeMode::Classic => BargeMode::Live,
                         BargeMode::Live => BargeMode::Classic,
-                    };
-                    let _ = state
-                        .commands
-                        .send(EngineCommand::SetBargeMode(snapshot.barge_mode));
-                    snapshot.barge_mode
+                    }
                 };
-                persist_settings(&state, |settings| settings.barge_mode = mode);
-                let _ = mode_event.set_text(match mode {
-                    BargeMode::Classic => "Режим: Обычный",
-                    BargeMode::Live => "Режим: Живой диалог",
-                });
+                match persist_settings(&state, |settings| settings.barge_mode = mode) {
+                    Ok((_, saved)) => {
+                        let _ = state.commands.send(EngineCommand::SetBargeMode(mode));
+                        let _ = app.emit(SETTINGS_CHANGED_EVENT, saved);
+                        let _ = mode_event.set_text(match mode {
+                            BargeMode::Classic => "Режим: Обычный",
+                            BargeMode::Live => "Режим: Живой диалог",
+                        });
+                    }
+                    Err(err) => eprintln!("settings: {err}"),
+                }
             }
             "island" => {
-                let _ = apply_island_visibility(app, !island_visible(app));
+                let visible = !island_visible(app);
+                if apply_island_visibility(app, visible).is_ok() {
+                    let state = app.state::<DesktopState>();
+                    match persist_settings(&state, |settings| {
+                        settings.island_mode = if visible {
+                            jarvis_rs::config::IslandMode::Always
+                        } else {
+                            jarvis_rs::config::IslandMode::Hidden
+                        };
+                    }) {
+                        Ok((_, saved)) => {
+                            let _ = app.emit(SETTINGS_CHANGED_EVENT, saved);
+                        }
+                        Err(err) => eprintln!("settings: {err}"),
+                    }
+                }
             }
             "quit" => {
                 let state = app.state::<DesktopState>();
@@ -656,22 +730,38 @@ async fn list_audio_outputs(
 
 #[tauri::command]
 async fn set_audio_output(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     device: String,
     target: Option<String>,
 ) -> Result<String, String> {
     let cfg = state.config();
     let target = target.unwrap_or_else(|| "system".to_string());
-    let device_for_save = device.clone();
+    let device_for_set = device.clone();
+    let target_for_set = target.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        jarvis_rs::audio_output::set(&cfg, &target, &device_for_save)
+        jarvis_rs::audio_output::set(&cfg, &target_for_set, &device_for_set)
     })
     .await
     .map_err(|err| err.to_string())?
     .map_err(|err| format!("{err:#}"))?;
-    persist_settings(&state, |settings| {
-        settings.preferred_output_device = Some(device.clone());
-    });
+
+    if target == "system" {
+        let app_for_save = app.clone();
+        let device_for_save = device.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            let Some(state) = app_for_save.try_state::<DesktopState>() else {
+                return Err("JARVIS is still starting".to_string());
+            };
+            persist_settings(&state, |settings| {
+                settings.preferred_output_device = Some(device_for_save);
+            })
+            .map(|(_, settings)| settings)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        let _ = app.emit(SETTINGS_CHANGED_EVENT, saved);
+    }
     Ok(result)
 }
 
@@ -761,20 +851,31 @@ fn get_tts_volume() -> u8 {
 }
 
 #[tauri::command]
-fn set_tts_volume(state: State<'_, DesktopState>, value: u8) -> Result<(), String> {
+async fn set_tts_volume(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    value: u8,
+) -> Result<(), String> {
     let volume = tts_unit(value);
+    let app_for_save = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_save.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        persist_settings(&state, |settings| {
+            settings.tts.volume = value.min(100);
+        })
+        .map(|(_, settings)| settings)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     jarvis_rs::tts::set_volume(volume);
-    let saved = persist_settings(&state, |settings| {
-        settings.tts.volume = value.min(100);
-    });
-    if let Ok(mut config) = state.config.lock() {
-        config.tts_volume = volume;
-        config.app_settings.tts.volume = saved.tts.volume;
-    }
     state
         .commands
         .send(EngineCommand::SetTtsVolume(volume))
-        .map_err(|_| "engine is not running".to_string())
+        .map_err(|_| "engine is not running".to_string())?;
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, saved);
+    Ok(())
 }
 
 #[tauri::command]
@@ -788,20 +889,27 @@ fn is_island_visible(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn set_barge_mode(state: State<'_, DesktopState>, mode: BargeMode) -> Result<(), String> {
-    if let Ok(mut snapshot) = state.snapshot.lock() {
-        snapshot.barge_mode = mode;
-    }
-    persist_settings(&state, |settings| settings.barge_mode = mode);
-    if let Ok(mut config) = state.config.lock() {
-        config.voice_barge_mode = mode;
-        config.realtime_barge_in = mode == BargeMode::Live;
-        config.app_settings.barge_mode = mode;
-    }
+async fn set_barge_mode(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    mode: BargeMode,
+) -> Result<(), String> {
+    let app_for_save = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_save.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        persist_settings(&state, |settings| settings.barge_mode = mode)
+            .map(|(_, settings)| settings)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     state
         .commands
         .send(EngineCommand::SetBargeMode(mode))
-        .map_err(|_| "engine is not running".to_string())
+        .map_err(|_| "engine is not running".to_string())?;
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, saved);
+    Ok(())
 }
 
 fn human_reminder_time(value: &str) -> String {
@@ -1006,8 +1114,37 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
 }
 
 fn env_api_key_set(id: &str) -> bool {
+    if id == "opencode" {
+        // LLM_API_KEY is provider-neutral. Report it for OpenCode only when the
+        // `.env` configuration actually targets OpenCode.
+        if std::env::var("OPENCODE_API_KEY")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let llm_key_set = std::env::var("LLM_API_KEY")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !llm_key_set {
+            return false;
+        }
+        let base = std::env::var("LLM_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OPENCODE_BASE_URL")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or_else(|| LlmProvider::Opencode.default_base_url().to_string());
+        let provider = jarvis_rs::config::resolve_llm_provider(
+            std::env::var("LLM_PROVIDER").ok().as_deref(),
+            &base,
+        );
+        return provider == LlmProvider::Opencode;
+    }
     let names: &[&str] = match id {
-        "opencode" => &["LLM_API_KEY", "OPENCODE_API_KEY"],
         "openai" => &["OPENAI_API_KEY"],
         "openrouter" => &["OPENROUTER_API_KEY"],
         "groq" => &["GROQ_API_KEY"],
@@ -1088,15 +1225,22 @@ async fn set_api_key(
     .await
     .map_err(|err| err.to_string())??;
 
-    // Re-resolve the provider key in the running engine immediately.
-    let settings = state.settings();
-    {
-        if let Ok(mut config) = state.config.lock() {
-            config.apply_settings(&settings);
-        }
-    }
-    let _ = state.commands.send(EngineCommand::ApplySettings(Box::new(settings)));
-    let _ = app.emit(EVENT_NAME, ());
+    // Re-resolve the provider key in the running engine immediately. This
+    // touches DPAPI, so keep it on the blocking pool and under the settings
+    // write lock.
+    let app_for_refresh = app.clone();
+    let settings = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_refresh.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        reapply_config_from_settings(&state)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    let _ = state
+        .commands
+        .send(EngineCommand::ApplySettings(Box::new(settings.clone())));
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, settings);
     Ok(())
 }
 
@@ -1122,15 +1266,15 @@ async fn save_settings(
     state: State<'_, DesktopState>,
     settings: Settings,
 ) -> Result<Settings, String> {
-    let settings = settings.normalized();
-    let old = state.settings();
-    let config = state.config();
-    let path = config.settings_path.clone();
-    let stored = settings.clone();
-    tauri::async_runtime::spawn_blocking(move || stored.save(&path))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| format!("{err:#}"))?;
+    let app_for_save = app.clone();
+    let (old, settings) = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_save.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        persist_settings(&state, |current| *current = settings)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
 
     if old.barge_mode != settings.barge_mode {
         let _ = state
@@ -1148,30 +1292,9 @@ async fn save_settings(
             .send(EngineCommand::ApplySettings(Box::new(settings.clone())));
     }
 
-    {
-        if let Ok(mut current) = state.config.lock() {
-            current.apply_settings(&settings);
-        }
-        if let Ok(mut current) = state.settings.lock() {
-            *current = settings.clone();
-        }
-        if let Ok(mut snapshot) = state.snapshot.lock() {
-            snapshot.settings = settings.clone();
-            snapshot.barge_mode = settings.barge_mode;
-        }
-    }
-
-    if old.preferred_output_device != settings.preferred_output_device
-        && let Some(device) = settings.preferred_output_device.clone()
-    {
-        let cfg = state.config();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            jarvis_rs::audio_output::set(&cfg, "system", &device)
-        })
-        .await;
-    }
-
-    let _ = app.emit(EVENT_NAME, ());
+    // Preferred output device is persisted by `set_audio_output` after the
+    // device switch succeeds; never apply it twice from a generic save.
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, settings.clone());
     Ok(settings)
 }
 
@@ -1244,7 +1367,8 @@ async fn download_file(
     if !status.is_success() {
         return Err(format!("Сервер вернул {status}"));
     }
-    let expected = response.content_length().unwrap_or(estimate);
+    let content_length = response.content_length();
+    let expected = content_length.unwrap_or(estimate);
     let mut file = tokio::fs::File::create(&part)
         .await
         .map_err(|err| format!("{err:#}"))?;
@@ -1264,14 +1388,18 @@ async fn download_file(
     }
     file.flush().await.map_err(|err| format!("{err:#}"))?;
     drop(file);
-    if expected > 0 {
-        let size = tokio::fs::metadata(&part)
-            .await
-            .map_err(|err| format!("{err:#}"))?
-            .len();
-        if size < expected {
+    let size = tokio::fs::metadata(&part)
+        .await
+        .map_err(|err| format!("{err:#}"))?
+        .len();
+    match content_length {
+        Some(expected) if size < expected => {
             return Err("Файл скачался не полностью. Попробуйте ещё раз.".to_string());
         }
+        None if size == 0 => {
+            return Err("Сервер вернул пустой файл. Попробуйте ещё раз.".to_string());
+        }
+        _ => {}
     }
     if dest.exists() {
         let _ = tokio::fs::remove_file(dest).await;
@@ -1338,16 +1466,58 @@ fn prefetch_runtime_model(spec: &models::ModelSpec, dir: &std::path::Path) -> Re
             stderr.lines().last().unwrap_or("не удалось скачать модель")
         );
     }
+    if let Err(err) = models::mark_runtime_installed(spec.id) {
+        eprintln!("models: {} marker: {err}", spec.id);
+    }
+    Ok(())
+}
+
+async fn apply_settings_to_engine(app: &AppHandle) -> Result<(), String> {
+    let app_for_refresh = app.clone();
+    let settings = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_refresh.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        reapply_config_from_settings(&state)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    if let Some(state) = app.try_state::<DesktopState>() {
+        let _ = state
+            .commands
+            .send(EngineCommand::ApplySettings(Box::new(settings)));
+    }
     Ok(())
 }
 
 #[tauri::command]
 async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
-    let Some(spec) = models::spec(&id) else {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return Err("JARVIS is still starting".to_string());
+    };
+    let inserted = state
+        .active_downloads
+        .lock()
+        .map_err(|_| "download lock poisoned".to_string())?
+        .insert(id.clone());
+    if !inserted {
+        return Err("Эта модель уже скачивается. Дождитесь завершения.".to_string());
+    }
+    let result = download_model_inner(&app, &id).await;
+    if let Some(state) = app.try_state::<DesktopState>()
+        && let Ok(mut active) = state.active_downloads.lock()
+    {
+        active.remove(&id);
+    }
+    result
+}
+
+async fn download_model_inner(app: &AppHandle, id: &str) -> Result<(), String> {
+    let Some(spec) = models::spec(id) else {
         return Err("Неизвестная модель".to_string());
     };
     let dir = models::spec_dir(spec);
-    emit_download(&app, &id, 0, 1, false, None);
+    emit_download(app, id, 0, 1, false, None);
     if spec.runtime {
         let spec_copy = *spec;
         let dir_copy = dir.clone();
@@ -1358,20 +1528,13 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
         match result {
             Ok(()) => {
-                emit_download(&app, &id, 1, 1, true, None);
-                if let Some(state) = app.try_state::<DesktopState>() {
-                    if let Ok(mut config) = state.config.lock() {
-                        config.apply_settings(&state.settings());
-                    }
-                    let _ = state
-                        .commands
-                        .send(EngineCommand::ApplySettings(Box::new(state.settings())));
-                }
+                emit_download(app, id, 1, 1, true, None);
+                let _ = apply_settings_to_engine(app).await;
                 return Ok(());
             }
             Err(err) => {
                 let message = format!("{err:#}");
-                emit_download(&app, &id, 0, 1, true, Some(message.clone()));
+                emit_download(app, id, 0, 1, true, Some(message.clone()));
                 return Err(message);
             }
         }
@@ -1381,23 +1544,16 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
     let mut done = 0u64;
     for file in spec.files {
         let dest = dir.join(file.name);
-        match download_file(&app, &id, file.url, &dest, done, file.size, total).await {
+        match download_file(app, id, file.url, &dest, done, file.size, total).await {
             Ok(now) => done = now,
             Err(err) => {
-                emit_download(&app, &id, done, total, true, Some(err.clone()));
+                emit_download(app, id, done, total, true, Some(err.clone()));
                 return Err(err);
             }
         }
     }
-    emit_download(&app, &id, total, total, true, None);
-    if let Some(state) = app.try_state::<DesktopState>() {
-        if let Ok(mut config) = state.config.lock() {
-            config.apply_settings(&state.settings());
-        }
-        let _ = state
-            .commands
-            .send(EngineCommand::ApplySettings(Box::new(state.settings())));
-    }
+    emit_download(app, id, total, total, true, None);
+    let _ = apply_settings_to_engine(app).await;
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -823,7 +823,12 @@ fn ensure_silero(cfg: &Config, slot: &mut Option<SileroWorker>, engine: &mut Str
         return;
     }
     match SileroWorker::start(cfg) {
-        Ok(worker) => *slot = Some(worker),
+        Ok(worker) => {
+            *slot = Some(worker);
+            if let Err(err) = crate::models::mark_runtime_installed("silero") {
+                eprintln!("tts: silero marker: {err}");
+            }
+        }
         Err(err) => {
             eprintln!("silero недоступен ({err}), переключаюсь на Piper");
             *engine = "piper".to_string();
@@ -838,6 +843,9 @@ fn ensure_supertonic(cfg: &Config, slot: &mut Option<SupertonicWorker>, engine: 
     match SupertonicWorker::start(cfg) {
         Ok(worker) => {
             *slot = Some(worker);
+            if let Err(err) = crate::models::mark_runtime_installed("supertonic") {
+                eprintln!("tts: supertonic marker: {err}");
+            }
             eprintln!("tts: supertonic {} ready", cfg.supertonic_voice);
         }
         Err(err) => {
@@ -1054,10 +1062,18 @@ fn elevenlabs_speech_url(base: &str, voice: &str) -> String {
     format!("{base}/v1/text-to-speech/{voice}?output_format=pcm_44100")
 }
 
+fn http_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
+
 fn synthesize_api(cfg: &Config, text: &str, path: &Path) -> Result<String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = http_client();
     let provider = cfg.tts_api_provider.trim().to_lowercase();
     if provider == "elevenlabs" {
         let url = elevenlabs_speech_url(&cfg.tts_api_base_url, &cfg.tts_api_voice);
