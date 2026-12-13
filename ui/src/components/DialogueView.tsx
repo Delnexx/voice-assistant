@@ -1,5 +1,5 @@
 import { useEffect, useRef, type FormEvent, type MutableRefObject } from "react";
-import type { AssistantState, AudioLevel, TranscriptEntry } from "../lib/ipc";
+import { openSource, type AssistantState, type AudioLevel, type SourceLink, type ToolActivity, type TranscriptEntry } from "../lib/ipc";
 import { Icon } from "./Icon";
 import Orb from "./Orb";
 
@@ -8,6 +8,7 @@ interface DialogueViewProps {
   transcript: TranscriptEntry[];
   levelRef: MutableRefObject<AudioLevel>;
   streaming: boolean;
+  activity: ToolActivity | null;
   suspended: boolean;
   muted: boolean;
   input: string;
@@ -35,11 +36,40 @@ const statusHint: Record<AssistantState, string> = {
 
 const suggestions = ["Что ты умеешь?", "Какая сегодня погода?", "Включи спокойную музыку"];
 
+function sourceDomain(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+function SourceList({ sources }: { sources: SourceLink[] }) {
+  return (
+    <div className="source-list">
+      <span className="source-list-label">Источники</span>
+      {sources.map((source) => (
+        <button
+          key={source.url}
+          type="button"
+          className="source-link"
+          title={source.url}
+          onClick={() => void openSource(source.url).catch(() => {})}
+        >
+          <span className="source-link-title">{source.title}</span>
+          <span className="source-link-domain">{sourceDomain(source.url)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export default function DialogueView({
   state,
   transcript,
   levelRef,
   streaming,
+  activity,
   suspended,
   muted,
   input,
@@ -54,7 +84,7 @@ export default function DialogueView({
   useEffect(() => {
     const node = scrollRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [streaming, transcript]);
+  }, [activity, streaming, transcript]);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -115,16 +145,21 @@ export default function DialogueView({
                     {system ? "!" : <span className="mini-orb is-small" />}
                   </span>
                 )}
-                <div
-                  className={`max-w-[82%] rounded-[20px] px-4 py-3 text-[12.5px] leading-relaxed ${
-                    user
-                      ? "message-user"
-                      : system
-                        ? "message-system"
-                        : "message-assistant"
-                  }`}
-                >
-                  {entry.text}
+                <div className="flex max-w-[82%] flex-col items-start gap-2">
+                  <div
+                    className={`rounded-[20px] px-4 py-3 text-[12.5px] leading-relaxed ${
+                      user
+                        ? "message-user"
+                        : system
+                          ? "message-system"
+                          : "message-assistant"
+                    }`}
+                  >
+                    {entry.text}
+                  </div>
+                  {!user && !system && (entry.sources?.length ?? 0) > 0 && (
+                    <SourceList sources={entry.sources!} />
+                  )}
                 </div>
               </div>
             );
@@ -135,10 +170,22 @@ export default function DialogueView({
               <span className="message-orb">
                 <span className="mini-orb is-small" />
               </span>
-              <div className="message-assistant flex items-center gap-1.5 rounded-[20px] px-4 py-3.5">
-                <span className="typing-dot" />
-                <span className="typing-dot [animation-delay:120ms]" />
-                <span className="typing-dot [animation-delay:240ms]" />
+              <div className="message-assistant flex min-w-0 max-w-[82%] items-center gap-2 overflow-hidden rounded-[20px] px-4 py-3.5">
+                {activity ? (
+                  <>
+                    <span className="search-spinner" />
+                    <span className="activity-label">{activity.label}</span>
+                    {activity.detail && (
+                      <span className="activity-detail">{activity.detail}</span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span className="typing-dot" />
+                    <span className="typing-dot [animation-delay:120ms]" />
+                    <span className="typing-dot [animation-delay:240ms]" />
+                  </>
+                )}
               </div>
             </div>
           )}

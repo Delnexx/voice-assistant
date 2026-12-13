@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use jarvis_rs::pc_control::PcSummary;
+use jarvis_rs::tools::SourceLink;
 use jarvis_rs::{AssistantState, BargeMode, Config, EngineCommand, EngineEvent, JarvisEngine};
 use serde::Serialize;
 use serde_json::Value;
@@ -31,6 +32,8 @@ struct TranscriptEntry {
     role: String,
     text: String,
     at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<SourceLink>,
 }
 
 #[derive(Clone, Serialize)]
@@ -42,6 +45,8 @@ struct Snapshot {
     transcript: Vec<TranscriptEntry>,
     audio_outputs: Vec<AudioOutputView>,
     audio_level: AudioLevel,
+    #[serde(skip)]
+    pending_sources: Vec<SourceLink>,
 }
 
 impl Snapshot {
@@ -54,6 +59,7 @@ impl Snapshot {
             transcript: Vec::new(),
             audio_outputs: Vec::new(),
             audio_level: AudioLevel::default(),
+            pending_sources: Vec::new(),
         }
     }
 }
@@ -103,7 +109,7 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str) {
+fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str, sources: Vec<SourceLink>) {
     if text.trim().is_empty() {
         return;
     }
@@ -111,6 +117,7 @@ fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str) {
         role: role.to_string(),
         text: text.to_string(),
         at: now_ms(),
+        sources,
     });
     if snapshot.transcript.len() > 80 {
         snapshot.transcript.remove(0);
@@ -129,13 +136,33 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
                 output: *output,
             };
         }
-        EngineEvent::Transcript { text, .. } => push_transcript(snapshot, "user", text),
-        EngineEvent::AssistantReply { text, .. } => push_transcript(snapshot, "assistant", text),
+        EngineEvent::Transcript { text, .. } => {
+            snapshot.pending_sources.clear();
+            push_transcript(snapshot, "user", text, Vec::new());
+        }
+        EngineEvent::AssistantReply { text, .. } => {
+            let sources = std::mem::take(&mut snapshot.pending_sources);
+            push_transcript(snapshot, "assistant", text, sources);
+        }
+        EngineEvent::ToolFinished {
+            name, sources, ..
+        } if name == "web_search" => {
+            for source in sources {
+                if !snapshot
+                    .pending_sources
+                    .iter()
+                    .any(|known| known.url == source.url)
+                {
+                    snapshot.pending_sources.push(source.clone());
+                }
+            }
+        }
+        EngineEvent::ToolFinished { .. } => {}
         EngineEvent::BargeModeChanged(mode) => snapshot.barge_mode = *mode,
         EngineEvent::TtsVolumeChanged(_) => {}
         // Technical diagnostics stay out of the human-facing transcript; the
         // UI maps live errors to friendly notices instead.
-        EngineEvent::Error(_) => {}
+        EngineEvent::Error(_) => snapshot.pending_sources.clear(),
         _ => {}
     }
 }
@@ -520,6 +547,13 @@ fn interrupt_turn(state: State<'_, DesktopState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_source(url: String) -> Result<(), String> {
+    jarvis_rs::tools::open_external_url(&url)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
 fn set_muted(state: State<'_, DesktopState>, muted: bool) -> Result<(), String> {
     if let Ok(mut snapshot) = state.snapshot.lock() {
         snapshot.muted = muted;
@@ -872,6 +906,7 @@ fn main() {
             get_initial_state,
             send_ask,
             interrupt_turn,
+            open_source,
             set_muted,
             set_barge_mode,
             get_output_volume,

@@ -463,6 +463,89 @@ button {
   }
 }
 
+.search-spinner {
+  height: 12px;
+  width: 12px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1.5px solid rgba(125, 235, 255, 0.18);
+  border-top-color: #8ceeff;
+  animation: search-spin 700ms linear infinite;
+}
+
+@keyframes search-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.activity-label {
+  flex-shrink: 0;
+  color: #b9cbe0;
+  font-size: 11.5px;
+}
+
+.activity-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7488a2;
+  font-size: 11px;
+}
+
+.source-list {
+  display: flex;
+  width: 100%;
+  min-width: min(260px, 70vw);
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 1px;
+}
+
+.source-list-label {
+  margin-left: 2px;
+  color: #5f7189;
+  font-size: 9px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.source-link {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: baseline;
+  gap: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  background: rgba(255, 255, 255, 0.018);
+  padding: 7px 10px;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.source-link:hover {
+  border-color: rgba(125, 235, 255, 0.2);
+  background: rgba(125, 235, 255, 0.05);
+}
+
+.source-link-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #b8c7da;
+  font-size: 11px;
+}
+
+.source-link-domain {
+  flex-shrink: 0;
+  color: #607089;
+  font-size: 9.5px;
+}
+
 .dialogue-input {
   display: flex;
   height: 54px;

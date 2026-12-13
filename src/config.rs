@@ -94,6 +94,7 @@ pub struct Config {
     pub input_device: Option<String>,
     pub adb_bin: String,
     pub adb_serial: Option<String>,
+    pub tavily_api_key: Option<String>,
     pub brightdata_api_key: Option<String>,
     pub brightdata_zone: String,
     pub piper_length: String,
@@ -260,6 +261,9 @@ impl Config {
             adb_serial: std::env::var("ADB_SERIAL")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            tavily_api_key: std::env::var("TAVILY_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             brightdata_api_key: std::env::var("BRIGHTDATA_API_KEY")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -390,6 +394,7 @@ impl Config {
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
             secret_line("LLM_API_KEY", Some(self.api_key.as_str())),
             secret_line("VISION_API_KEY", Some(self.vision_api_key.as_str())),
+            secret_line("TAVILY_API_KEY", self.tavily_api_key.as_deref()),
             secret_line("BRIGHTDATA_API_KEY", self.brightdata_api_key.as_deref()),
         ]
     }
@@ -789,6 +794,10 @@ mod tests {
         assert_eq!(
             secret_line("BRIGHTDATA_API_KEY", None),
             "BRIGHTDATA_API_KEY=<unset>"
+        );
+        assert_eq!(
+            secret_line("TAVILY_API_KEY", None),
+            "TAVILY_API_KEY=<unset>"
         );
     }
 

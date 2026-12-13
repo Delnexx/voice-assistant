@@ -17,6 +17,17 @@ export interface TranscriptEntry {
   role: string;
   text: string;
   at: number;
+  sources?: SourceLink[];
+}
+
+export interface SourceLink {
+  title: string;
+  url: string;
+}
+
+export interface ToolActivity {
+  label: string;
+  detail?: string;
 }
 
 export interface AudioLevel {
@@ -120,6 +131,10 @@ export async function sendAsk(text: string): Promise<void> {
 
 export async function interruptTurn(): Promise<void> {
   await invoke("interrupt_turn");
+}
+
+export async function openSource(url: string): Promise<void> {
+  await invoke("open_source", { url });
 }
 
 export async function setMuted(muted: boolean): Promise<void> {

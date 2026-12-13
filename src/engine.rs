@@ -19,6 +19,7 @@ use crate::audio;
 use crate::config::{BargeMode, Config};
 use crate::llm::{self, LlmRoundMetrics, LlmTurnMetrics, ToolCallMetrics, TurnCallbacks};
 use crate::memory::{self, MemoryStore};
+use crate::tools::SourceLink;
 use crate::tts::{Tts, TtsHandle, TtsUtteranceMetric};
 use crate::wake::{WakeEvent, WakeHandle, WakeMetrics};
 use crate::{mcp, stt, windows_media};
@@ -111,10 +112,14 @@ pub enum EngineEvent {
     TurnPerf(TurnMetrics),
     ToolStarted {
         name: String,
+        #[serde(default)]
+        detail: String,
     },
     ToolFinished {
         name: String,
         summary: String,
+        #[serde(default)]
+        sources: Vec<SourceLink>,
     },
     ReminderFired {
         id: i64,
@@ -914,15 +919,17 @@ impl JarvisEngine {
         let on_sentence = move |sentence: &str| {
             let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
         };
-        let on_tool_started = move |name: &str| {
+        let on_tool_started = move |name: &str, detail: &str| {
             let _ = tool_started_events.send(EngineEvent::ToolStarted {
                 name: name.to_string(),
+                detail: detail.to_string(),
             });
         };
-        let on_tool_finished = move |name: &str, summary: &str| {
+        let on_tool_finished = move |name: &str, summary: &str, sources: &[SourceLink]| {
             let _ = tool_finished_events.send(EngineEvent::ToolFinished {
                 name: name.to_string(),
                 summary: summary.to_string(),
+                sources: sources.to_vec(),
             });
         };
 
@@ -1940,10 +1947,16 @@ mod tests {
         let tool = EngineEvent::ToolFinished {
             name: "get_time".to_string(),
             summary: "12:00".to_string(),
+            sources: vec![SourceLink {
+                title: "Example".to_string(),
+                url: "https://example.com".to_string(),
+            }],
         };
         let value = serde_json::to_value(&tool).unwrap();
         assert_eq!(value["type"], "tool_finished");
         assert_eq!(value["data"]["name"], "get_time");
+        assert_eq!(value["data"]["sources"][0]["title"], "Example");
+        assert_eq!(value["data"]["sources"][0]["url"], "https://example.com");
 
         let reminder = EngineEvent::ReminderFired {
             id: 7,

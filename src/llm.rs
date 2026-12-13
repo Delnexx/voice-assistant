@@ -74,13 +74,13 @@ pub struct Call {
 /// invoked from the async turn loop but must stay cheap and non-blocking.
 pub struct TurnCallbacks<'a> {
     pub on_sentence: &'a (dyn Fn(&str) + Send + Sync),
-    pub on_tool_started: &'a (dyn Fn(&str) + Send + Sync),
-    pub on_tool_finished: &'a (dyn Fn(&str, &str) + Send + Sync),
+    pub on_tool_started: &'a (dyn Fn(&str, &str) + Send + Sync),
+    pub on_tool_finished: &'a (dyn Fn(&str, &str, &[tools::SourceLink]) + Send + Sync),
 }
 
 fn noop_sentence(_: &str) {}
-fn noop_tool_started(_: &str) {}
-fn noop_tool_finished(_: &str, _: &str) {}
+fn noop_tool_started(_: &str, _: &str) {}
+fn noop_tool_finished(_: &str, _: &str, _: &[tools::SourceLink]) {}
 
 /// Wrap a potentially long await so it is dropped as soon as the turn is
 /// interrupted. Atomic polling is enough for keyboard/barge cancellation and
@@ -661,7 +661,10 @@ pub async fn run_turn_with_metrics(
             }
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
             let result = if seen.insert(key) {
-                (callbacks.on_tool_started)(&call.name);
+                (callbacks.on_tool_started)(
+                    &call.name,
+                    &tool_started_detail(&call.name, &call.args),
+                );
                 let outcome = match cancellable(
                     interrupted,
                     tools::execute_timed(client, cfg, &call.name, &call.args),
@@ -682,7 +685,7 @@ pub async fn run_turn_with_metrics(
                     ),
                     _ => format!("{} ({}ms)", truncate(preview, 120), outcome.duration_ms),
                 };
-                (callbacks.on_tool_finished)(&call.name, &summary);
+                (callbacks.on_tool_finished)(&call.name, &summary, &outcome.sources);
                 if cfg.debug {
                     match (outcome.capture_ms, outcome.vision_http_ms) {
                         (Some(cap), Some(http)) => eprintln!(
@@ -734,6 +737,17 @@ fn round_mode(round: usize) -> ToolMode {
         ToolMode::None
     } else {
         ToolMode::Auto
+    }
+}
+
+/// Short human-readable argument shown while a tool is running. Only search
+/// tools need it; the voice loop stays quiet for everything else.
+fn tool_started_detail(name: &str, raw_args: &str) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+    match name {
+        "web_search" => args["query"].as_str().unwrap_or("").trim().to_string(),
+        "fetch_page" | "open_url" => args["url"].as_str().unwrap_or("").trim().to_string(),
+        _ => String::new(),
     }
 }
 
