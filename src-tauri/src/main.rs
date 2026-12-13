@@ -93,6 +93,27 @@ struct ConnectedServiceView {
     enabled: bool,
 }
 
+#[derive(Clone, Serialize)]
+struct ApiKeyView {
+    id: String,
+    label: String,
+    configured: bool,
+    source: String,
+}
+
+const API_KEY_DEFS: [(&str, &str, &str); 2] = [
+    (
+        "tavily",
+        "Tavily",
+        jarvis_rs::secrets::TAVILY_API_KEY,
+    ),
+    (
+        "brightdata",
+        "Bright Data",
+        jarvis_rs::secrets::BRIGHTDATA_API_KEY,
+    ),
+];
+
 struct DesktopState {
     commands: mpsc::UnboundedSender<EngineCommand>,
     snapshot: Mutex<Snapshot>,
@@ -845,6 +866,68 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
+async fn list_api_keys(state: State<'_, DesktopState>) -> Result<Vec<ApiKeyView>, String> {
+    let db_path = state.config.db_path.clone();
+    let tavily_env = state.config.tavily_api_key.is_some();
+    let brightdata_env = state.config.brightdata_api_key.is_some();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ApiKeyView>, String> {
+        Ok(API_KEY_DEFS
+            .iter()
+            .map(|(id, label, env_name)| {
+                let stored = jarvis_rs::secrets::get(&db_path, env_name).is_some();
+                let env_set = match *id {
+                    "tavily" => tavily_env,
+                    _ => brightdata_env,
+                };
+                let source = if stored {
+                    "app"
+                } else if env_set {
+                    "env"
+                } else {
+                    "none"
+                };
+                ApiKeyView {
+                    id: (*id).to_string(),
+                    label: (*label).to_string(),
+                    configured: stored || env_set,
+                    source: source.to_string(),
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn set_api_key(
+    state: State<'_, DesktopState>,
+    id: String,
+    value: String,
+) -> Result<(), String> {
+    let env_name = API_KEY_DEFS
+        .iter()
+        .find(|(key, _, _)| *key == id.as_str())
+        .map(|(_, _, env_name)| *env_name)
+        .ok_or_else(|| "unknown API key".to_string())?;
+    let value = value.trim().to_string();
+    if value.len() > 4096 {
+        return Err("API key is too long".to_string());
+    }
+    let db_path = state.config.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = if value.is_empty() {
+            None
+        } else {
+            Some(value.as_str())
+        };
+        jarvis_rs::secrets::set(&db_path, env_name, value).map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 fn show_main_window(app: AppHandle) {
     show_main(&app);
 }
@@ -923,6 +1006,8 @@ fn main() {
             rescan_pc_map,
             list_connected_services,
             set_service_enabled,
+            list_api_keys,
+            set_api_key,
             list_audio_outputs,
             set_audio_output,
             show_main_window,

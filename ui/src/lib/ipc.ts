@@ -81,6 +81,13 @@ export interface ConnectedService {
   enabled: boolean;
 }
 
+export interface ApiKeyStatus {
+  id: string;
+  label: string;
+  configured: boolean;
+  source: "app" | "env" | "none";
+}
+
 export const fallbackState: InitialState = {
   state: "idle",
   muted: false,
@@ -217,6 +224,14 @@ export async function listConnectedServices(): Promise<ConnectedService[]> {
 
 export async function setServiceEnabled(name: string, enabled: boolean): Promise<void> {
   await invoke("set_service_enabled", { name, enabled });
+}
+
+export async function listApiKeys(): Promise<ApiKeyStatus[]> {
+  return invoke<ApiKeyStatus[]>("list_api_keys");
+}
+
+export async function setApiKey(id: string, value: string): Promise<void> {
+  await invoke("set_api_key", { id, value });
 }
 
 export async function showMainWindow(): Promise<void> {

@@ -938,6 +938,89 @@ button {
   box-shadow: 0 0 10px rgba(125, 235, 255, 0.6);
 }
 
+.api-key-row {
+  border-radius: 15px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.018);
+  padding: 12px;
+}
+
+.api-key-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.api-key-badge {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  padding: 2px 7px;
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  color: #7f8fa6;
+}
+
+.api-key-badge.is-app {
+  border-color: rgba(125, 235, 255, 0.2);
+  background: rgba(125, 235, 255, 0.06);
+  color: #9df6ff;
+}
+
+.api-key-badge.is-env {
+  border-color: rgba(154, 171, 194, 0.16);
+  background: rgba(154, 171, 194, 0.05);
+  color: #b9cbe0;
+}
+
+.api-key-badge.is-none {
+  color: #64748b;
+}
+
+.api-key-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.api-key-input {
+  height: 34px;
+  min-width: 0;
+  flex: 1 1 220px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(4, 10, 20, 0.45);
+  padding: 0 11px;
+  font-size: 11px;
+  color: #dce8f7;
+  outline: none;
+  transition: border-color 140ms ease;
+}
+
+.api-key-input:focus {
+  border-color: rgba(125, 235, 255, 0.28);
+}
+
+.api-key-input::placeholder {
+  color: #5d6c82;
+}
+
+.api-key-remove {
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid rgba(246, 143, 164, 0.14);
+  background: rgba(246, 122, 145, 0.06);
+  padding: 0 10px;
+  font-size: 10.5px;
+  color: #f4a5b4;
+  transition: background-color 140ms ease;
+}
+
+.api-key-remove:hover {
+  background: rgba(246, 122, 145, 0.11);
+}
+
 /* ---------- Scrollbars ---------- */
 
 .scrollbar-soft {

@@ -69,7 +69,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information: news, prices, patches, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. Distinguish hardware builds from unofficial ports when the user asks about them.",
+                "description": "Search the web for fresh information: news, prices, patches, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. For GitHub repositories, issues, releases and README pages include site:github.com or the repository name; prefer official docs and GitHub for technical questions. Distinguish hardware builds from unofficial ports when the user asks about them.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -762,7 +762,8 @@ async fn run_audio_output(
 }
 
 async fn tavily_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Option<Vec<String>> {
-    let key = cfg.tavily_api_key.as_deref()?;
+    let key = crate::secrets::get(&cfg.db_path, crate::secrets::TAVILY_API_KEY)
+        .or_else(|| cfg.tavily_api_key.clone())?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -772,7 +773,7 @@ async fn tavily_search(client: &reqwest::Client, cfg: &Config, query: &str) -> O
         return None;
     }
 
-    match tokio::time::timeout(Duration::from_secs(5), tavily_request(client, key, query)).await {
+    match tokio::time::timeout(Duration::from_secs(5), tavily_request(client, &key, query)).await {
         Ok(Ok(lines)) => Some(lines),
         Ok(Err(err)) => {
             eprintln!("Tavily: {err}");
@@ -890,7 +891,8 @@ async fn brightdata_search(
     cfg: &Config,
     query: &str,
 ) -> Option<Vec<String>> {
-    let key = cfg.brightdata_api_key.as_deref()?;
+    let key = crate::secrets::get(&cfg.db_path, crate::secrets::BRIGHTDATA_API_KEY)
+        .or_else(|| cfg.brightdata_api_key.clone())?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -902,7 +904,7 @@ async fn brightdata_search(
 
     match tokio::time::timeout(
         Duration::from_secs(5),
-        brightdata_request(client, key, &cfg.brightdata_zone, query),
+        brightdata_request(client, &key, &cfg.brightdata_zone, query),
     )
     .await
     {

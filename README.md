@@ -193,7 +193,8 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   auth/server errors), then DuckDuckGo and Bing in parallel, Google News for
   news queries, and Wikipedia for encyclopedic queries. Results are cached for
   5 minutes; Tavily and Bright Data return up to six entries, fallback lists
-  are capped at five.
+  are capped at five. Search keys can be entered in **Settings -> API keys**;
+  they are stored locally with Windows DPAPI and override `.env` values.
 - `fetch_page` — HTTP/HTTPS only, 10 s timeout, 512 KiB download cap, strips
   scripts/styles/comments, returns up to ~6,000 characters.
 - `get_weather` — Open-Meteo geocoding and current conditions; `get_time` —
@@ -438,7 +439,9 @@ debounced output/assistant volume sliders, and human-friendly reminders,
 indexed apps/folders, and connected-service toggles. Service changes apply
 after restarting JARVIS. The dialogue view shows a live search activity row
 ("Searching the web…", "N sources found") while `web_search` runs and renders
-clickable source links under the final answer.
+clickable source links under the final answer. **Settings -> API keys** stores
+the Tavily and Bright Data keys with Windows DPAPI in `data/secrets.dat`; saved
+keys apply immediately and override `.env` values.
 The root `npm run tauri:build` script builds `ui/`
 before the release binary so `ui/dist` is never stale.
 
@@ -511,7 +514,8 @@ Relative runtime paths are resolved in this order:
    `target\release`;
 4. compile-time manifest directory (development fallback only).
 
-`--config` prints the resolved values without secrets. Boolean variables accept
+`--config` prints the resolved values without secrets (including keys stored in
+the app settings) and never writes raw keys to stdout. Boolean variables accept
 `1`, `true`, `yes`, or `on` (case-insensitive), plus the Russian word for yes.
 
 ### LLM and vision
@@ -615,8 +619,8 @@ sentences when available.
 | `JARVIS_TOOL_ROOT` | `%USERPROFILE%` | Root for file and shell tools. |
 | `ADB_BIN` | `adb` | ADB executable. |
 | `ADB_SERIAL` | empty | Device serial for ADB. |
-| `TAVILY_API_KEY` | empty | Optional Tavily search key; when set, Tavily is tried before Bright Data. |
-| `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. |
+| `TAVILY_API_KEY` | empty | Optional Tavily search key; when set, Tavily is tried before Bright Data. A key saved in Settings -> API keys overrides it. |
+| `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_ZONE` | `serp_api1` | Bright Data zone. |
 
 ### Local files
