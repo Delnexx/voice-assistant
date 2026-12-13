@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 /// Process-wide config, published by `main`. The Android DJ bridge is built
 /// from a tool call site that has no `&Config`, so it reads this instead of
@@ -40,11 +41,458 @@ impl BargeMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandMode {
+    #[default]
+    Always,
+    Active,
+    Hidden,
+}
+
+impl IslandMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IslandMode::Always => "always",
+            IslandMode::Active => "active",
+            IslandMode::Hidden => "hidden",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechMode {
+    #[default]
+    Local,
+    Api,
+}
+
+impl SpeechMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpeechMode::Local => "local",
+            SpeechMode::Api => "api",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProvider {
+    #[default]
+    Opencode,
+    Openai,
+    Openrouter,
+    Groq,
+    Deepseek,
+    Gemini,
+    Anthropic,
+    Ollama,
+    Custom,
+}
+
+impl LlmProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LlmProvider::Opencode => "opencode",
+            LlmProvider::Openai => "openai",
+            LlmProvider::Openrouter => "openrouter",
+            LlmProvider::Groq => "groq",
+            LlmProvider::Deepseek => "deepseek",
+            LlmProvider::Gemini => "gemini",
+            LlmProvider::Anthropic => "anthropic",
+            LlmProvider::Ollama => "ollama",
+            LlmProvider::Custom => "custom",
+        }
+    }
+
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_lowercase().as_str() {
+            "openai" => LlmProvider::Openai,
+            "openrouter" => LlmProvider::Openrouter,
+            "groq" => LlmProvider::Groq,
+            "deepseek" => LlmProvider::Deepseek,
+            "gemini" | "google" => LlmProvider::Gemini,
+            "anthropic" | "claude" => LlmProvider::Anthropic,
+            "ollama" | "lmstudio" | "lm_studio" | "local" => LlmProvider::Ollama,
+            "custom" => LlmProvider::Custom,
+            _ => LlmProvider::Opencode,
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            LlmProvider::Opencode => "https://opencode.ai/inference/go",
+            LlmProvider::Openai => "https://api.openai.com/v1",
+            LlmProvider::Openrouter => "https://openrouter.ai/api/v1",
+            LlmProvider::Groq => "https://api.groq.com/openai/v1",
+            LlmProvider::Deepseek => "https://api.deepseek.com/v1",
+            LlmProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
+            LlmProvider::Anthropic => "https://api.anthropic.com",
+            LlmProvider::Ollama => "http://localhost:11434/v1",
+            LlmProvider::Custom => "",
+        }
+    }
+
+    pub fn needs_api_key(self) -> bool {
+        !matches!(self, LlmProvider::Ollama)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmSettings {
+    pub provider: LlmProvider,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl Default for LlmSettings {
+    fn default() -> Self {
+        Self {
+            provider: LlmProvider::Opencode,
+            base_url: LlmProvider::Opencode.default_base_url().to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SttSettings {
+    pub mode: SpeechMode,
+    pub local_model: String,
+    pub api_provider: String,
+    pub api_base_url: String,
+    pub api_model: String,
+    pub language: String,
+}
+
+impl Default for SttSettings {
+    fn default() -> Self {
+        Self {
+            mode: SpeechMode::Local,
+            local_model: "gigaam".to_string(),
+            api_provider: "openai".to_string(),
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            api_model: "gpt-4o-mini-transcribe".to_string(),
+            language: "ru".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsSettings {
+    pub mode: SpeechMode,
+    pub local_engine: String,
+    pub local_voice: String,
+    pub api_provider: String,
+    pub api_base_url: String,
+    pub api_model: String,
+    pub api_voice: String,
+    pub volume: u8,
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        Self {
+            mode: SpeechMode::Local,
+            local_engine: "supertonic".to_string(),
+            local_voice: "M3".to_string(),
+            api_provider: "openai".to_string(),
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            api_model: "gpt-4o-mini-tts".to_string(),
+            api_voice: "alloy".to_string(),
+            volume: 100,
+        }
+    }
+}
+
+/// User-editable settings persisted in `data/settings.json`.
+///
+/// Secrets are never stored here: API keys live in the DPAPI-protected
+/// `data/secrets.dat` store. `.env` remains the default source for every field
+/// until the first save, after which this file overlays the environment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub llm: LlmSettings,
+    pub stt: SttSettings,
+    pub tts: TtsSettings,
+    pub barge_mode: BargeMode,
+    pub preferred_output_device: Option<String>,
+    pub island_mode: IslandMode,
+    pub sidebar_collapsed: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            llm: LlmSettings::default(),
+            stt: SttSettings::default(),
+            tts: TtsSettings::default(),
+            barge_mode: BargeMode::Classic,
+            preferred_output_device: None,
+            island_mode: IslandMode::Always,
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn path(db_path: &Path) -> PathBuf {
+        db_path.with_file_name("settings.json")
+    }
+
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        let settings = serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}'))
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        Ok(Some(settings.normalized()))
+    }
+
+    /// Atomic temp-file + rename write. The destination is replaced only after
+    /// the full JSON payload has been flushed to disk.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let settings = self.clone().normalized();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let temp = path.with_extension("json.part");
+        let payload = serde_json::to_vec_pretty(&settings).context("serialize settings")?;
+        std::fs::write(&temp, payload)
+            .with_context(|| format!("failed to write {}", temp.display()))?;
+        if path.exists() {
+            std::fs::remove_file(path)
+                .with_context(|| format!("failed to replace {}", path.display()))?;
+        }
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("failed to store {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.llm.base_url = self.llm.base_url.trim().to_string();
+        self.llm.model = self.llm.model.trim().to_string();
+        self.stt.local_model = match self.stt.local_model.trim().to_lowercase().as_str() {
+            "parakeet" | "parakeet-tdt" | "nemo" => "parakeet".to_string(),
+            "qwen" | "qwen3-asr" => "qwen".to_string(),
+            _ => "gigaam".to_string(),
+        };
+        self.stt.api_provider = match self.stt.api_provider.trim().to_lowercase().as_str() {
+            "groq" => "groq".to_string(),
+            "custom" => "custom".to_string(),
+            _ => "openai".to_string(),
+        };
+        self.stt.api_base_url = self
+            .stt
+            .api_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.stt.api_model = self.stt.api_model.trim().to_string();
+        self.stt.language = self.stt.language.trim().to_lowercase();
+        self.tts.local_engine = match self.tts.local_engine.trim().to_lowercase().as_str() {
+            "silero" => "silero".to_string(),
+            "piper" => "piper".to_string(),
+            _ => "supertonic".to_string(),
+        };
+        self.tts.local_voice = match self.tts.local_engine.as_str() {
+            "silero" => {
+                let voice = self.tts.local_voice.trim().to_lowercase();
+                if ["baya", "aidar", "kseniya", "xenia", "eugene"].contains(&voice.as_str()) {
+                    voice
+                } else {
+                    "baya".to_string()
+                }
+            }
+            "piper" => {
+                if self.tts.local_voice.trim().is_empty() {
+                    "irina".to_string()
+                } else {
+                    self.tts.local_voice.trim().to_string()
+                }
+            }
+            _ => {
+                let voice = self.tts.local_voice.trim().to_uppercase();
+                if ["M1", "M2", "M3", "M4", "M5"].contains(&voice.as_str()) {
+                    voice
+                } else {
+                    "M3".to_string()
+                }
+            }
+        };
+        self.tts.api_provider = match self.tts.api_provider.trim().to_lowercase().as_str() {
+            "elevenlabs" => "elevenlabs".to_string(),
+            "custom" => "custom".to_string(),
+            _ => "openai".to_string(),
+        };
+        self.tts.api_base_url = self
+            .tts
+            .api_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.tts.api_model = self.tts.api_model.trim().to_string();
+        self.tts.api_voice = self.tts.api_voice.trim().to_string();
+        self.tts.volume = self.tts.volume.min(100);
+        if self
+            .preferred_output_device
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            self.preferred_output_device = None;
+        }
+        self
+    }
+
+    pub fn from_config(cfg: &Config) -> Self {
+        let local_voice = match cfg.tts_engine.as_str() {
+            "silero" => cfg.silero_speaker.clone(),
+            "piper" => "irina".to_string(),
+            _ => cfg.supertonic_voice.clone(),
+        };
+        Self {
+            llm: LlmSettings {
+                provider: cfg.llm_provider,
+                base_url: cfg.base_url.clone(),
+                model: cfg.model.clone(),
+            },
+            stt: SttSettings {
+                mode: cfg.stt_mode,
+                local_model: if cfg.stt_engine == "parakeet" {
+                    "parakeet".to_string()
+                } else if cfg.stt_engine == "gigaam" {
+                    "gigaam".to_string()
+                } else {
+                    "qwen".to_string()
+                },
+                api_provider: cfg.stt_api_provider.clone(),
+                api_base_url: cfg.stt_api_base_url.clone(),
+                api_model: cfg.stt_api_model.clone(),
+                language: if cfg.stt_mode == SpeechMode::Local {
+                    cfg.gigaam_language.clone()
+                } else {
+                    cfg.stt_api_language.clone()
+                },
+            },
+            tts: TtsSettings {
+                mode: cfg.tts_mode,
+                local_engine: cfg.tts_engine.clone(),
+                local_voice,
+                api_provider: cfg.tts_api_provider.clone(),
+                api_base_url: cfg.tts_api_base_url.clone(),
+                api_model: cfg.tts_api_model.clone(),
+                api_voice: cfg.tts_api_voice.clone(),
+                volume: tts_percent(cfg.tts_volume),
+            },
+            barge_mode: cfg.voice_barge_mode,
+            preferred_output_device: cfg.preferred_output_device.clone(),
+            island_mode: cfg.island_mode,
+            sidebar_collapsed: cfg.sidebar_collapsed,
+        }
+    }
+}
+
+fn tts_percent(volume: f32) -> u8 {
+    if volume.is_finite() {
+        (volume.clamp(0.0, 1.0) * 100.0).round() as u8
+    } else {
+        100
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeyUse {
+    Llm,
+    Stt,
+    Tts,
+}
+
+fn parse_speech_mode(raw: Option<&str>) -> SpeechMode {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("api") => SpeechMode::Api,
+        _ => SpeechMode::Local,
+    }
+}
+
+fn parse_island_mode(raw: Option<&str>) -> IslandMode {
+    match raw.map(str::trim).map(str::to_lowercase).as_deref() {
+        Some("active") => IslandMode::Active,
+        Some("hidden") => IslandMode::Hidden,
+        _ => IslandMode::Always,
+    }
+}
+
+fn parse_stt_provider(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_lowercase).as_deref() {
+        Some("groq") => "groq".to_string(),
+        Some("custom") => "custom".to_string(),
+        _ => "openai".to_string(),
+    }
+}
+
+fn parse_tts_provider(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_lowercase).as_deref() {
+        Some("elevenlabs") => "elevenlabs".to_string(),
+        Some("custom") => "custom".to_string(),
+        _ => "openai".to_string(),
+    }
+}
+
+fn normalize_stt_api_base(raw: Option<&str>, default: &str) -> String {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn normalize_tts_api_base(raw: Option<&str>, default: &str) -> String {
+    normalize_stt_api_base(raw, default)
+}
+
+fn infer_llm_provider(base_url: &str) -> LlmProvider {
+    let lower = base_url.to_lowercase();
+    if lower.contains("anthropic") {
+        LlmProvider::Anthropic
+    } else if lower.contains("openrouter") {
+        LlmProvider::Openrouter
+    } else if lower.contains("groq") {
+        LlmProvider::Groq
+    } else if lower.contains("deepseek") {
+        LlmProvider::Deepseek
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        LlmProvider::Gemini
+    } else if lower.contains("api.openai.com") {
+        LlmProvider::Openai
+    } else if lower.contains("localhost") || lower.contains("127.0.0.1") {
+        LlmProvider::Ollama
+    } else if lower.contains("opencode") {
+        LlmProvider::Opencode
+    } else {
+        LlmProvider::Custom
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub api_key: String,
+    pub llm_provider: LlmProvider,
     pub base_url: String,
     pub model: String,
+    pub app_settings: Settings,
+    pub settings_path: PathBuf,
     pub vision_url: String,
     pub vision_api_key: String,
     pub vision_model: String,
@@ -52,11 +500,19 @@ pub struct Config {
     pub temperature: f64,
     pub reasoning_effort: Option<String>,
     pub stt_engine: String,
+    pub stt_mode: SpeechMode,
+    pub stt_api_provider: String,
+    pub stt_api_base_url: String,
+    pub stt_api_model: String,
+    pub stt_api_language: String,
+    pub stt_api_key: String,
     pub stt_fallback_qwen: bool,
     pub gigaam_bin: PathBuf,
     pub gigaam_model: PathBuf,
     pub gigaam_threads: i32,
     pub gigaam_language: String,
+    pub parakeet_dir: PathBuf,
+    pub parakeet_threads: i32,
     pub qwen_asr_dir: PathBuf,
     pub qwen_asr_provider: String,
     pub qwen_asr_threads: i32,
@@ -100,6 +556,15 @@ pub struct Config {
     pub piper_length: String,
     pub piper_silence: String,
     pub tts_engine: String,
+    pub tts_mode: SpeechMode,
+    pub tts_api_provider: String,
+    pub tts_api_base_url: String,
+    pub tts_api_model: String,
+    pub tts_api_voice: String,
+    pub tts_api_key: String,
+    pub preferred_output_device: Option<String>,
+    pub island_mode: IslandMode,
+    pub sidebar_collapsed: bool,
     pub tts_max_sentences: usize,
     pub tts_max_chars: usize,
     pub tts_volume: f32,
@@ -127,13 +592,27 @@ impl Config {
         let api_key = pick_api_key(llm_key.as_deref(), opencode_key.as_deref());
         let llm_url = std::env::var("LLM_URL").ok();
         let opencode_url = std::env::var("OPENCODE_BASE_URL").ok();
+        let env_base_url = pick_string(
+            llm_url.as_deref(),
+            opencode_url.as_deref(),
+            LlmProvider::Opencode.default_base_url(),
+        );
+        let llm_provider = match std::env::var("LLM_PROVIDER")
+            .ok()
+            .map(|value| LlmProvider::from_id(&value))
+        {
+            Some(provider) if !matches!(provider, LlmProvider::Opencode) => provider,
+            _ => infer_llm_provider(&env_base_url),
+        };
         let base_url = pick_string(
             llm_url.as_deref(),
             opencode_url.as_deref(),
-            "https://opencode.ai/inference/go",
+            llm_provider.default_base_url(),
         );
         let model =
             std::env::var("JARVIS_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".to_string());
+        let db_path = env_path("JARVIS_DB_PATH", "data/jarvis.db");
+        let settings_path = Settings::path(&db_path);
         let vision_url_env = std::env::var("VISION_URL").ok();
         let vision_key_env = std::env::var("VISION_API_KEY").ok();
         let vision_model_env = std::env::var("VISION_MODEL").ok();
@@ -162,10 +641,15 @@ impl Config {
         let temp_dir = std::env::temp_dir().join("jarvis-rs");
         std::fs::create_dir_all(&temp_dir)?;
 
-        Ok(Config {
+        let settings_path_for_load = settings_path.clone();
+        let db_path_for_settings = db_path.clone();
+        let mut cfg = Config {
             api_key,
+            llm_provider,
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
+            app_settings: Settings::default(),
+            settings_path,
             vision_url: vision_url.trim_end_matches('/').to_string(),
             vision_api_key,
             vision_model,
@@ -180,6 +664,23 @@ impl Config {
                 .unwrap_or_else(|_| "gigaam".to_string())
                 .trim()
                 .to_lowercase(),
+            stt_mode: parse_speech_mode(std::env::var("STT_MODE").ok().as_deref()),
+            stt_api_provider: parse_stt_provider(std::env::var("STT_API_PROVIDER").ok().as_deref()),
+            stt_api_base_url: normalize_stt_api_base(
+                std::env::var("STT_API_URL").ok().as_deref(),
+                "https://api.openai.com/v1",
+            ),
+            stt_api_model: std::env::var("STT_API_MODEL")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "gpt-4o-mini-transcribe".to_string()),
+            stt_api_language: std::env::var("STT_API_LANGUAGE")
+                .ok()
+                .map(|value| value.trim().to_lowercase())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "ru".to_string()),
+            stt_api_key: String::new(),
             stt_fallback_qwen: env_bool("STT_FALLBACK_QWEN", true),
             gigaam_bin: env_path("GIGAAM_BIN", "tools/audio-cpp/audiocpp_cli.exe"),
             gigaam_model: env_path(
@@ -191,6 +692,8 @@ impl Config {
                 .unwrap_or_else(|_| "auto".to_string())
                 .trim()
                 .to_lowercase(),
+            parakeet_dir: env_path("PARAKEET_DIR", "models/stt/parakeet-tdt-0.6b-v3-int8"),
+            parakeet_threads: env_i32("PARAKEET_THREADS", 8),
             qwen_asr_dir: env_path("QWEN_ASR_DIR", "models/qwen3-asr-1.7b-int8"),
             qwen_asr_provider: std::env::var("QWEN_ASR_PROVIDER")
                 .unwrap_or_else(|_| "cpu".to_string())
@@ -232,7 +735,7 @@ impl Config {
             piper_voice: env_path("PIPER_VOICE", "models/ru_RU-irina-medium.onnx"),
             piper_voice_en: env_path("PIPER_VOICE_EN", "models/en_US-lessac-medium.onnx"),
             apps_file: env_path("JARVIS_APPS", "apps.json"),
-            db_path: env_path("JARVIS_DB_PATH", "data/jarvis.db"),
+            db_path,
             tool_root: std::env::var("JARVIS_TOOL_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| {
@@ -277,6 +780,28 @@ impl Config {
                 .unwrap_or_else(|_| "supertonic".to_string())
                 .trim()
                 .to_lowercase(),
+            tts_mode: parse_speech_mode(std::env::var("TTS_MODE").ok().as_deref()),
+            tts_api_provider: parse_tts_provider(std::env::var("TTS_API_PROVIDER").ok().as_deref()),
+            tts_api_base_url: normalize_tts_api_base(
+                std::env::var("TTS_API_URL").ok().as_deref(),
+                "https://api.openai.com/v1",
+            ),
+            tts_api_model: std::env::var("TTS_API_MODEL")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "gpt-4o-mini-tts".to_string()),
+            tts_api_voice: std::env::var("TTS_API_VOICE")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "alloy".to_string()),
+            tts_api_key: String::new(),
+            preferred_output_device: std::env::var("JARVIS_OUTPUT_DEVICE")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            island_mode: parse_island_mode(std::env::var("ISLAND_MODE").ok().as_deref()),
+            sidebar_collapsed: env_bool("SIDEBAR_COLLAPSED", false),
             tts_max_sentences: env_u64("TTS_MAX_SENTENCES", 2).clamp(1, 32) as usize,
             tts_max_chars: env_u64("TTS_MAX_CHARS", 300).clamp(50, 5_000) as usize,
             tts_volume: tts_volume_from(std::env::var("TTS_VOLUME").ok().as_deref()),
@@ -299,11 +824,183 @@ impl Config {
                 .unwrap_or_else(|_| "1.0".to_string()),
             supertonic_steps: std::env::var("SUPERTONIC_STEPS").unwrap_or_else(|_| "8".to_string()),
             temp_dir,
-        })
+        };
+
+        cfg.app_settings = Settings::from_config(&cfg);
+        match Settings::load(&settings_path_for_load) {
+            Ok(Some(settings)) => cfg.apply_settings(&settings),
+            Ok(None) => cfg.refresh_provider_keys(),
+            Err(err) => {
+                eprintln!("settings: {err:#}; using .env defaults");
+                cfg.refresh_provider_keys();
+            }
+        }
+        // Keep the store path consistent with the effective database path.
+        cfg.settings_path = Settings::path(&db_path_for_settings);
+        Ok(cfg)
+    }
+
+    /// Apply persisted user settings on top of environment defaults and
+    /// re-resolve the provider keys from DPAPI. Safe to call at runtime after a
+    /// settings change.
+    pub fn apply_settings(&mut self, settings: &Settings) {
+        let settings = settings.clone().normalized();
+        self.app_settings = settings.clone();
+        self.llm_provider = settings.llm.provider;
+        let base_url = if settings.llm.base_url.trim().is_empty() {
+            settings.llm.provider.default_base_url().to_string()
+        } else {
+            settings.llm.base_url.trim_end_matches('/').to_string()
+        };
+        self.base_url = base_url;
+        if !settings.llm.model.trim().is_empty() {
+            self.model = settings.llm.model.trim().to_string();
+        }
+
+        self.stt_mode = settings.stt.mode;
+        self.stt_engine = settings.stt.local_model.clone();
+        self.stt_api_provider = settings.stt.api_provider.clone();
+        self.stt_api_base_url = if settings.stt.api_base_url.trim().is_empty() {
+            "https://api.openai.com/v1".to_string()
+        } else {
+            settings.stt.api_base_url.trim_end_matches('/').to_string()
+        };
+        self.stt_api_model = if settings.stt.api_model.trim().is_empty() {
+            "gpt-4o-mini-transcribe".to_string()
+        } else {
+            settings.stt.api_model.trim().to_string()
+        };
+        self.stt_api_language = if settings.stt.language.trim().is_empty() {
+            "ru".to_string()
+        } else {
+            settings.stt.language.trim().to_lowercase()
+        };
+        self.gigaam_language = self.stt_api_language.clone();
+
+        self.tts_mode = settings.tts.mode;
+        self.tts_engine = settings.tts.local_engine.clone();
+        self.tts_api_provider = settings.tts.api_provider.clone();
+        self.tts_api_base_url = if settings.tts.api_base_url.trim().is_empty() {
+            "https://api.openai.com/v1".to_string()
+        } else {
+            settings.tts.api_base_url.trim_end_matches('/').to_string()
+        };
+        self.tts_api_model = if settings.tts.api_model.trim().is_empty() {
+            "gpt-4o-mini-tts".to_string()
+        } else {
+            settings.tts.api_model.trim().to_string()
+        };
+        self.tts_api_voice = if settings.tts.api_voice.trim().is_empty() {
+            "alloy".to_string()
+        } else {
+            settings.tts.api_voice.trim().to_string()
+        };
+        self.tts_volume = settings.tts.volume as f32 / 100.0;
+        match self.tts_engine.as_str() {
+            "silero" => self.silero_speaker = settings.tts.local_voice.clone(),
+            "piper" => {}
+            _ => self.supertonic_voice = settings.tts.local_voice.to_uppercase(),
+        }
+
+        self.voice_barge_mode = settings.barge_mode;
+        self.realtime_barge_in = settings.barge_mode == BargeMode::Live;
+        self.preferred_output_device = settings.preferred_output_device.clone();
+        self.island_mode = settings.island_mode;
+        self.sidebar_collapsed = settings.sidebar_collapsed;
+
+        self.refresh_model_paths();
+        self.refresh_provider_keys();
+    }
+
+    fn refresh_model_paths(&mut self) {
+        let gigaam = model_dir("stt").join("gigaam/gigaam-v4-rnnt-q8_0.gguf");
+        if gigaam.exists() {
+            self.gigaam_model = gigaam;
+        }
+        self.parakeet_dir = model_dir("stt").join("parakeet-tdt-0.6b-v3-int8");
+        let piper_ru = model_dir("tts").join("piper/ru_RU-irina-medium.onnx");
+        if piper_ru.exists() {
+            self.piper_voice = piper_ru;
+        }
+        let piper_en = model_dir("tts").join("piper/en_US-lessac-medium.onnx");
+        if piper_en.exists() {
+            self.piper_voice_en = piper_en;
+        }
+    }
+
+    fn refresh_provider_keys(&mut self) {
+        self.api_key = self.provider_key(self.llm_provider.as_str(), KeyUse::Llm);
+        self.stt_api_key = self.provider_key(&self.stt_api_provider, KeyUse::Stt);
+        self.tts_api_key = self.provider_key(&self.tts_api_provider, KeyUse::Tts);
+        self.vision_api_key = pick_string(
+            Some(self.api_key.as_str()),
+            Some(self.vision_api_key.as_str()),
+            "",
+        );
+    }
+
+    fn provider_key(&self, provider: &str, usage: KeyUse) -> String {
+        let secret_name = match (usage, provider) {
+            (KeyUse::Llm, "opencode") => crate::secrets::OPENCODE_API_KEY,
+            (_, "openai") => crate::secrets::OPENAI_API_KEY,
+            (KeyUse::Llm, "openrouter") => crate::secrets::OPENROUTER_API_KEY,
+            (_, "groq") => crate::secrets::GROQ_API_KEY,
+            (KeyUse::Llm, "deepseek") => crate::secrets::DEEPSEEK_API_KEY,
+            (KeyUse::Llm, "gemini") => crate::secrets::GEMINI_API_KEY,
+            (KeyUse::Llm, "anthropic") => crate::secrets::ANTHROPIC_API_KEY,
+            (KeyUse::Tts, "elevenlabs") => crate::secrets::ELEVENLABS_API_KEY,
+            (KeyUse::Llm, "custom") => crate::secrets::CUSTOM_LLM_API_KEY,
+            (KeyUse::Stt, "custom") => crate::secrets::CUSTOM_STT_API_KEY,
+            (KeyUse::Tts, "custom") => crate::secrets::CUSTOM_TTS_API_KEY,
+            (_, "ollama") => return String::new(),
+            _ => "",
+        };
+        let stored = crate::secrets::get(&self.db_path, secret_name);
+        if let Some(value) = stored {
+            return value;
+        }
+        let env_names: &[&str] = match (usage, provider) {
+            (KeyUse::Llm, "opencode") => &["LLM_API_KEY", "OPENCODE_API_KEY"],
+            (KeyUse::Llm, "anthropic") => &["ANTHROPIC_API_KEY"],
+            (KeyUse::Llm, "gemini") => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            (KeyUse::Llm, "custom") => &["CUSTOM_LLM_API_KEY", "LLM_API_KEY"],
+            (KeyUse::Stt, "custom") => &["CUSTOM_STT_API_KEY"],
+            (KeyUse::Tts, "custom") => &["CUSTOM_TTS_API_KEY"],
+            (KeyUse::Tts, "elevenlabs") => &["ELEVENLABS_API_KEY"],
+            (KeyUse::Llm, "openai") | (KeyUse::Stt, "openai") | (KeyUse::Tts, "openai") => {
+                &["OPENAI_API_KEY"]
+            }
+            (KeyUse::Llm, "openrouter") => &["OPENROUTER_API_KEY"],
+            (_, "groq") => &["GROQ_API_KEY"],
+            (KeyUse::Llm, "deepseek") => &["DEEPSEEK_API_KEY"],
+            _ => &[],
+        };
+        env_names
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn llm_provider_api_key(&self, provider: LlmProvider) -> String {
+        self.provider_key(provider.as_str(), KeyUse::Llm)
+    }
+
+    pub fn stt_provider_api_key(&self, provider: &str) -> String {
+        self.provider_key(provider, KeyUse::Stt)
+    }
+
+    pub fn tts_provider_api_key(&self, provider: &str) -> String {
+        self.provider_key(provider, KeyUse::Tts)
     }
 
     pub fn chat_url(&self) -> String {
-        build_chat_url(&self.base_url)
+        llm_chat_url(self.llm_provider, &self.base_url)
+    }
+
+    pub fn anthropic_messages_url(&self) -> String {
+        anthropic_messages_url(&self.base_url)
     }
 
     pub fn vision_chat_url(&self) -> String {
@@ -331,9 +1028,22 @@ impl Config {
             .brightdata_api_key
             .as_deref()
             .or(stored_brightdata.as_deref());
+        let opencode_key = self.provider_key("opencode", KeyUse::Llm);
+        let openai_key = self.provider_key("openai", KeyUse::Llm);
+        let openrouter_key = self.provider_key("openrouter", KeyUse::Llm);
+        let groq_key = self.provider_key("groq", KeyUse::Llm);
+        let deepseek_key = self.provider_key("deepseek", KeyUse::Llm);
+        let gemini_key = self.provider_key("gemini", KeyUse::Llm);
+        let anthropic_key = self.provider_key("anthropic", KeyUse::Llm);
+        let elevenlabs_key = self.provider_key("elevenlabs", KeyUse::Tts);
+        let custom_llm_key = self.provider_key("custom", KeyUse::Llm);
+        let custom_stt_key = self.provider_key("custom", KeyUse::Stt);
+        let custom_tts_key = self.provider_key("custom", KeyUse::Tts);
         vec![
             format!("JARVIS_MODEL={}", self.model),
+            format!("LLM_PROVIDER={}", self.llm_provider.as_str()),
             format!("LLM_URL={}", self.base_url),
+            format!("SETTINGS_FILE={}", self.settings_path.display()),
             format!("JARVIS_MAX_TOKENS={}", self.max_tokens),
             format!("JARVIS_DB_PATH={}", self.db_path.display()),
             format!(
@@ -359,11 +1069,18 @@ impl Config {
                 self.reasoning_effort.as_deref().unwrap_or("<omitted>")
             ),
             format!("STT_ENGINE={}", self.stt_engine),
+            format!("STT_MODE={}", self.stt_mode.as_str()),
+            format!("STT_API_PROVIDER={}", self.stt_api_provider),
+            format!("STT_API_URL={}", self.stt_api_base_url),
+            format!("STT_API_MODEL={}", self.stt_api_model),
+            format!("STT_API_LANGUAGE={}", self.stt_api_language),
             format!("STT_FALLBACK_QWEN={}", self.stt_fallback_qwen),
             format!("GIGAAM_BIN={}", self.gigaam_bin.display()),
             format!("GIGAAM_MODEL={}", self.gigaam_model.display()),
             format!("GIGAAM_THREADS={}", self.gigaam_threads),
             format!("GIGAAM_LANGUAGE={}", self.gigaam_language),
+            format!("PARAKEET_DIR={}", self.parakeet_dir.display()),
+            format!("PARAKEET_THREADS={}", self.parakeet_threads),
             format!("QWEN_ASR_DIR={}", self.qwen_asr_dir.display()),
             format!("QWEN_ASR_PROVIDER={}", self.qwen_asr_provider),
             format!("QWEN_ASR_THREADS={}", self.qwen_asr_threads),
@@ -375,6 +1092,11 @@ impl Config {
             ),
             format!("PIPER_LENGTH_SCALE={}", self.piper_length),
             format!("TTS_ENGINE={}", self.tts_engine),
+            format!("TTS_MODE={}", self.tts_mode.as_str()),
+            format!("TTS_API_PROVIDER={}", self.tts_api_provider),
+            format!("TTS_API_URL={}", self.tts_api_base_url),
+            format!("TTS_API_MODEL={}", self.tts_api_model),
+            format!("TTS_API_VOICE={}", self.tts_api_voice),
             format!("TTS_MAX_SENTENCES={}", self.tts_max_sentences),
             format!("TTS_MAX_CHARS={}", self.tts_max_chars),
             format!("TTS_VOLUME={}", (self.tts_volume * 100.0).round() as u8),
@@ -386,6 +1108,12 @@ impl Config {
             format!("BARGE_IN_MIN_RMS={}", self.barge_in_min_rms),
             format!("AEC_ENABLED={}", self.aec_enabled),
             format!("VOICE_BARGE_MODE={}", self.voice_barge_mode.as_str()),
+            format!("ISLAND_MODE={}", self.island_mode.as_str()),
+            format!(
+                "JARVIS_OUTPUT_DEVICE={}",
+                option_or_unset(self.preferred_output_device.as_deref())
+            ),
+            format!("SIDEBAR_COLLAPSED={}", self.sidebar_collapsed),
             format!("BARGE_WARMUP_MS={}", self.barge_warmup_ms),
             format!("REALTIME_BARGE_IN={}", self.realtime_barge_in),
             format!("BARGE_SPEECH_TRIGGER_MS={}", self.barge_speech_trigger_ms),
@@ -401,6 +1129,17 @@ impl Config {
             format!("ADB_BIN={}", self.adb_bin),
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
             secret_line("LLM_API_KEY", Some(self.api_key.as_str())),
+            secret_line("LLM_OPENCODE_API_KEY", Some(opencode_key.as_str())),
+            secret_line("OPENAI_API_KEY", Some(openai_key.as_str())),
+            secret_line("OPENROUTER_API_KEY", Some(openrouter_key.as_str())),
+            secret_line("GROQ_API_KEY", Some(groq_key.as_str())),
+            secret_line("DEEPSEEK_API_KEY", Some(deepseek_key.as_str())),
+            secret_line("GEMINI_API_KEY", Some(gemini_key.as_str())),
+            secret_line("ANTHROPIC_API_KEY", Some(anthropic_key.as_str())),
+            secret_line("ELEVENLABS_API_KEY", Some(elevenlabs_key.as_str())),
+            secret_line("CUSTOM_LLM_API_KEY", Some(custom_llm_key.as_str())),
+            secret_line("CUSTOM_STT_API_KEY", Some(custom_stt_key.as_str())),
+            secret_line("CUSTOM_TTS_API_KEY", Some(custom_tts_key.as_str())),
             secret_line("VISION_API_KEY", Some(self.vision_api_key.as_str())),
             secret_line("TAVILY_API_KEY", tavily),
             secret_line("BRIGHTDATA_API_KEY", brightdata),
@@ -440,6 +1179,87 @@ fn pick_string(primary: Option<&str>, fallback: Option<&str>, default: &str) -> 
         .or_else(|| fallback.filter(|value| !value.trim().is_empty()))
         .map(|value| value.trim().to_string())
         .unwrap_or_else(|| default.trim().to_string())
+}
+
+/// Chat-completions URL for the selected provider. Anthropic uses its native
+/// Messages API and has a separate builder.
+pub fn llm_chat_url(provider: LlmProvider, base: &str) -> String {
+    if provider == LlmProvider::Anthropic {
+        return anthropic_messages_url(base);
+    }
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return llm_chat_url(provider, provider.default_base_url());
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with("/chat/completions") {
+        base.to_string()
+    } else if lower.ends_with("/v1")
+        || lower.ends_with("/openai")
+        || lower.ends_with("/v1beta/openai")
+    {
+        format!("{base}/chat/completions")
+    } else if lower.contains("opencode") {
+        format!("{base}/openai/v1/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+pub fn anthropic_messages_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return format!("{}/v1/messages", LlmProvider::Anthropic.default_base_url());
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with("/v1/messages") {
+        base.to_string()
+    } else if lower.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+/// Directory that owns runtime data (`models/`, `.env`, `tools/`).
+///
+/// The current working directory wins when it looks like the app root; then
+/// the executable directory and its ancestors are probed. This keeps release
+/// builds portable without depending on `CARGO_MANIFEST_DIR`.
+pub fn app_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if looks_like_app_dir(&cwd) {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(Path::to_path_buf);
+        let mut depth = 0;
+        while let Some(current) = dir {
+            if looks_like_app_dir(&current) {
+                return current;
+            }
+            depth += 1;
+            if depth > 5 {
+                break;
+            }
+            dir = current.parent().map(Path::to_path_buf);
+        }
+        if let Some(parent) = exe.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    cwd
+}
+
+fn looks_like_app_dir(path: &Path) -> bool {
+    ["models", ".env", "Cargo.toml", "apps.json"]
+        .iter()
+        .any(|marker| path.join(marker).exists())
+}
+
+/// `<app_dir>/models/<kind>`; created on demand by the downloader.
+pub fn model_dir(kind: &str) -> PathBuf {
+    app_dir().join("models").join(kind)
 }
 
 /// Accept both OpenCode's prefixed endpoint and standard OpenAI-compatible
@@ -876,6 +1696,100 @@ mod tests {
             "explicit empty LLM_API_KEY disables auth for local endpoints"
         );
         assert_eq!(pick_api_key(None, None), "");
+    }
+
+    #[test]
+    fn settings_roundtrip_is_atomic_and_reloadable() {
+        let dir = test_dir("settings");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.llm.provider = LlmProvider::Openrouter;
+        settings.llm.base_url = "https://openrouter.ai/api/v1".to_string();
+        settings.llm.model = "openrouter/auto".to_string();
+        settings.stt.mode = SpeechMode::Api;
+        settings.stt.api_provider = "groq".to_string();
+        settings.tts.mode = SpeechMode::Api;
+        settings.tts.api_provider = "elevenlabs".to_string();
+        settings.tts.volume = 42;
+        settings.barge_mode = BargeMode::Live;
+        settings.island_mode = IslandMode::Active;
+        settings.sidebar_collapsed = true;
+        settings.save(&path).unwrap();
+
+        assert!(path.exists());
+        assert!(!dir.join("settings.json.part").exists());
+        let loaded = Settings::load(&path).unwrap().expect("settings");
+        assert_eq!(loaded, settings.normalized());
+        assert_eq!(loaded.tts.volume, 42);
+        assert_eq!(loaded.barge_mode, BargeMode::Live);
+        assert_eq!(loaded.island_mode, IslandMode::Active);
+
+        // A corrupt file is reported, not silently treated as valid.
+        std::fs::write(&path, "{").unwrap();
+        assert!(Settings::load(&path).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_overlay_updates_provider_mode_and_device() {
+        let mut cfg = Config::from_env().unwrap();
+        let mut settings = Settings::from_config(&cfg);
+        settings.llm.provider = LlmProvider::Openai;
+        settings.llm.base_url = "https://api.openai.com/v1".to_string();
+        settings.llm.model = "gpt-test".to_string();
+        settings.stt.mode = SpeechMode::Api;
+        settings.stt.api_provider = "groq".to_string();
+        settings.stt.api_model = "whisper-large-v3".to_string();
+        settings.tts.mode = SpeechMode::Api;
+        settings.tts.local_engine = "silero".to_string();
+        settings.tts.local_voice = "aidar".to_string();
+        settings.tts.volume = 25;
+        settings.preferred_output_device = Some("device-1".to_string());
+        settings.island_mode = IslandMode::Hidden;
+        cfg.apply_settings(&settings);
+
+        assert_eq!(cfg.llm_provider, LlmProvider::Openai);
+        assert_eq!(cfg.model, "gpt-test");
+        assert_eq!(cfg.stt_mode, SpeechMode::Api);
+        assert_eq!(cfg.stt_api_provider, "groq");
+        assert_eq!(cfg.stt_api_model, "whisper-large-v3");
+        assert_eq!(cfg.tts_mode, SpeechMode::Api);
+        assert_eq!(cfg.tts_engine, "silero");
+        assert_eq!(cfg.silero_speaker, "aidar");
+        assert!((cfg.tts_volume - 0.25).abs() < f32::EPSILON);
+        assert_eq!(cfg.preferred_output_device.as_deref(), Some("device-1"));
+        assert_eq!(cfg.island_mode, IslandMode::Hidden);
+    }
+
+    #[test]
+    fn provider_urls_cover_native_and_compatible_endpoints() {
+        assert_eq!(
+            llm_chat_url(LlmProvider::Openai, "https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            llm_chat_url(
+                LlmProvider::Gemini,
+                "https://generativelanguage.googleapis.com/v1beta/openai"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            llm_chat_url(LlmProvider::Opencode, "https://opencode.ai/inference/go"),
+            "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            llm_chat_url(LlmProvider::Anthropic, "https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_url("https://proxy.example/v1/messages"),
+            "https://proxy.example/v1/messages"
+        );
     }
 
     #[test]

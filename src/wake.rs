@@ -1104,12 +1104,12 @@ fn process_segment(
         }
         Err(err) => {
             eprintln!("wake: распознавание: {err}");
-            let fallback_engine = if cfg.stt_engine.starts_with("gigaam") {
-                "gigaam"
+            let fallback_engine = if cfg.stt_mode == crate::config::SpeechMode::Api {
+                "api".to_string()
             } else {
-                "qwen"
+                cfg.stt_engine.clone()
             };
-            (String::new(), fallback_engine.to_string(), 0, 0)
+            (String::new(), fallback_engine, 0, 0)
         }
     };
 

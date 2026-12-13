@@ -9,10 +9,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 #[cfg(feature = "qwen-fallback")]
-use sherpa_onnx::{OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig, Wave};
+use sherpa_onnx::{
+    OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
+    OfflineTransducerModelConfig, Wave,
+};
 
 use crate::aliases;
-use crate::config::{self, Config};
+use crate::config::{self, Config, SpeechMode};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,8 +35,13 @@ fn is_gigaam(cfg: &Config) -> bool {
     )
 }
 
-/// Transcribe a WAV file. GigaAM-v4 (ru/en) is the primary engine; Qwen3-ASR
-/// is an optional fallback if the GigaAM binary/model is unavailable or fails.
+fn is_parakeet(cfg: &Config) -> bool {
+    cfg.stt_engine == "parakeet"
+}
+
+/// Transcribe a WAV file. GigaAM-v4 (ru/en) and Parakeet-TDT are local
+/// engines; Qwen3-ASR is an optional fallback. API mode uploads the WAV
+/// directly with no word-replacement post-processing.
 pub fn transcribe(cfg: &Config, wav: &Path) -> Result<String> {
     transcribe_timed(cfg, wav).map(|outcome| outcome.text)
 }
@@ -41,7 +49,9 @@ pub fn transcribe(cfg: &Config, wav: &Path) -> Result<String> {
 /// Transcribe a WAV file and return engine/timing metrics alongside the text.
 pub fn transcribe_timed(cfg: &Config, wav: &Path) -> Result<SttOutcome> {
     let engine_started = Instant::now();
-    let (raw, engine) = if is_gigaam(cfg) {
+    let (raw, engine) = if cfg.stt_mode == SpeechMode::Api {
+        (transcribe_api(cfg, wav)?, "api")
+    } else if is_gigaam(cfg) {
         match transcribe_gigaam_raw(cfg, wav) {
             Ok(raw) => (raw, "gigaam"),
             Err(err) if cfg.stt_fallback_qwen => {
@@ -50,13 +60,21 @@ pub fn transcribe_timed(cfg: &Config, wav: &Path) -> Result<SttOutcome> {
             }
             Err(err) => return Err(err),
         }
+    } else if is_parakeet(cfg) {
+        (transcribe_parakeet_raw(cfg, wav)?, "parakeet")
     } else {
         (transcribe_qwen_raw(cfg, wav)?, "qwen")
     };
     let stt_ms = engine_started.elapsed().as_millis() as u64;
 
     let aliases_started = Instant::now();
-    let text = fix_asr(&filter_hallucinations(&raw));
+    let text = if cfg.stt_mode == SpeechMode::Api || is_parakeet(cfg) {
+        // Provider transcripts and Parakeet are multilingual and already
+        // punctuated. Do not apply the local GigaAM alias dictionary to them.
+        filter_hallucinations(&raw)
+    } else {
+        fix_asr(&filter_hallucinations(&raw))
+    };
     let aliases_ms = aliases_started.elapsed().as_millis() as u64;
 
     if cfg.debug {
@@ -77,6 +95,29 @@ pub fn transcribe_timed(cfg: &Config, wav: &Path) -> Result<SttOutcome> {
 /// GigaAM needs no model load in this process: the GGUF is memory-mapped by
 /// audiocpp_cli on every call. Just verify the files and report readiness.
 pub fn warmup(cfg: &Config) {
+    if cfg.stt_mode == SpeechMode::Api {
+        eprintln!(
+            "stt: API {} ({})",
+            cfg.stt_api_model,
+            if cfg.stt_api_provider == "custom" {
+                cfg.stt_api_base_url.as_str()
+            } else {
+                cfg.stt_api_provider.as_str()
+            }
+        );
+        return;
+    }
+    if is_parakeet(cfg) {
+        if crate::models::parakeet_ready(&cfg.parakeet_dir) {
+            eprintln!("stt: Parakeet-TDT 0.6B v3 ready");
+        } else {
+            eprintln!(
+                "stt: Parakeet-TDT не скачан ({}) — откройте Настройки → Модели",
+                cfg.parakeet_dir.display()
+            );
+        }
+        return;
+    }
     if is_gigaam(cfg) {
         let bin_ok = cfg.gigaam_bin.exists();
         let model_ok = cfg.gigaam_model.exists();
@@ -171,6 +212,154 @@ fn transcribe_gigaam_raw(cfg: &Config, wav: &Path) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ");
     Ok(cleaned)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptionRequest {
+    url: String,
+    model: String,
+    language: Option<String>,
+}
+
+fn transcription_request(cfg: &Config) -> TranscriptionRequest {
+    let base = cfg.stt_api_base_url.trim_end_matches('/');
+    let url = if base.ends_with("/audio/transcriptions") {
+        base.to_string()
+    } else if base.ends_with("/v1") || base.ends_with("/openai") {
+        format!("{base}/audio/transcriptions")
+    } else {
+        format!("{base}/v1/audio/transcriptions")
+    };
+    let language = match cfg.stt_api_language.trim().to_lowercase().as_str() {
+        "" | "auto" => None,
+        "russian" | "ru" => Some("ru".to_string()),
+        "english" | "en" => Some("en".to_string()),
+        other => Some(other.to_string()),
+    };
+    TranscriptionRequest {
+        url,
+        model: cfg.stt_api_model.trim().to_string(),
+        language,
+    }
+}
+
+fn transcribe_api(cfg: &Config, wav: &Path) -> Result<String> {
+    let request = transcription_request(cfg);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+    let mut form = reqwest::blocking::multipart::Form::new()
+        .text("model", request.model)
+        .text("response_format", "json")
+        .file("file", wav)
+        .with_context(|| format!("open {} for STT upload", wav.display()))?;
+    if let Some(language) = request.language {
+        form = form.text("language", language);
+    }
+    let mut builder = client.post(&request.url);
+    if !cfg.stt_api_key.trim().is_empty() {
+        builder = builder.bearer_auth(cfg.stt_api_key.trim());
+    }
+    let response = builder
+        .multipart(form)
+        .send()
+        .with_context(|| format!("STT API {}", request.url))?;
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "STT API HTTP {status}: {}",
+            text.chars().take(300).collect::<String>()
+        );
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&text).context("STT API returned invalid JSON")?;
+    Ok(value["text"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
+#[cfg(feature = "qwen-fallback")]
+struct ParakeetEngine {
+    recognizer: OfflineRecognizer,
+}
+
+#[cfg(feature = "qwen-fallback")]
+static PARAKEET_ENGINE: OnceLock<std::result::Result<Mutex<ParakeetEngine>, String>> =
+    OnceLock::new();
+
+#[cfg(feature = "qwen-fallback")]
+fn parakeet_engine(cfg: &Config) -> Result<&'static Mutex<ParakeetEngine>> {
+    match PARAKEET_ENGINE.get_or_init(|| {
+        ParakeetEngine::new(cfg)
+            .map(Mutex::new)
+            .map_err(|err| format!("{err:#}"))
+    }) {
+        Ok(engine) => Ok(engine),
+        Err(err) => bail!("{err}"),
+    }
+}
+
+#[cfg(feature = "qwen-fallback")]
+impl ParakeetEngine {
+    fn new(cfg: &Config) -> Result<Self> {
+        let dir = &cfg.parakeet_dir;
+        let encoder = dir.join("encoder.int8.onnx");
+        let decoder = dir.join("decoder.int8.onnx");
+        let joiner = dir.join("joiner.int8.onnx");
+        let tokens = dir.join("tokens.txt");
+        for path in [&encoder, &decoder, &joiner, &tokens] {
+            if !path.exists() {
+                bail!(
+                    "не найден {} (скачай Parakeet-TDT 0.6B v3 в настройках)",
+                    path.display()
+                );
+            }
+        }
+        let mut config = OfflineRecognizerConfig::default();
+        config.feat_config.sample_rate = 16000;
+        config.feat_config.feature_dim = 128;
+        config.model_config.transducer = OfflineTransducerModelConfig {
+            encoder: Some(encoder.to_string_lossy().to_string()),
+            decoder: Some(decoder.to_string_lossy().to_string()),
+            joiner: Some(joiner.to_string_lossy().to_string()),
+        };
+        config.model_config.tokens = Some(tokens.to_string_lossy().to_string());
+        config.model_config.num_threads = cfg.parakeet_threads.max(1);
+        config.model_config.provider = Some("cpu".to_string());
+        config.model_config.model_type = Some("nemo_transducer".to_string());
+        config.decoding_method = Some("greedy_search".to_string());
+        let recognizer =
+            OfflineRecognizer::create(&config).context("не удалось создать Parakeet-TDT")?;
+        Ok(ParakeetEngine { recognizer })
+    }
+}
+
+#[cfg(feature = "qwen-fallback")]
+fn transcribe_parakeet_raw(cfg: &Config, wav: &Path) -> Result<String> {
+    let wave_path = wav.to_string_lossy();
+    let wave = Wave::read(wave_path.as_ref()).with_context(|| format!("WAV {}", wav.display()))?;
+    let engine = parakeet_engine(cfg)?;
+    let engine = engine
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Parakeet lock poisoned"))?;
+    let stream = engine.recognizer.create_stream();
+    stream.accept_waveform(wave.sample_rate(), wave.samples());
+    engine.recognizer.decode(&stream);
+    let result = stream
+        .get_result()
+        .context("Parakeet-TDT не вернул результат")?;
+    Ok(result.text.trim().to_string())
+}
+
+#[cfg(not(feature = "qwen-fallback"))]
+fn transcribe_parakeet_raw(_cfg: &Config, _wav: &Path) -> Result<String> {
+    bail!(
+        "Parakeet-TDT отключён при сборке. Пересобери с feature `qwen-fallback` \
+         (по умолчанию включена) или выбери GigaAM."
+    )
 }
 
 #[cfg(feature = "qwen-fallback")]
@@ -490,9 +679,41 @@ fn is_repetitive(norm: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AliasFix, apply_alias_rules, apply_builtin_fixes, filter_hallucinations};
+    use super::{
+        AliasFix, apply_alias_rules, apply_builtin_fixes, filter_hallucinations,
+        transcription_request,
+    };
+    use crate::config::Config;
 
     use regex::Regex;
+
+    #[test]
+    fn api_transcription_request_uses_openai_compatible_paths() {
+        let mut cfg = Config::from_env().unwrap();
+        cfg.stt_api_base_url = "https://api.openai.com/v1".to_string();
+        cfg.stt_api_model = "gpt-4o-mini-transcribe".to_string();
+        cfg.stt_api_language = "ru".to_string();
+        let request = transcription_request(&cfg);
+        assert_eq!(
+            request.url,
+            "https://api.openai.com/v1/audio/transcriptions"
+        );
+        assert_eq!(request.model, "gpt-4o-mini-transcribe");
+        assert_eq!(request.language.as_deref(), Some("ru"));
+
+        cfg.stt_api_base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.stt_api_language = "auto".to_string();
+        let request = transcription_request(&cfg);
+        assert_eq!(
+            request.url,
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        );
+        assert_eq!(request.language, None);
+
+        cfg.stt_api_base_url = "https://stt.example/audio/transcriptions".to_string();
+        let request = transcription_request(&cfg);
+        assert_eq!(request.url, "https://stt.example/audio/transcriptions");
+    }
 
     #[test]
     fn drops_known_asr_artifacts() {

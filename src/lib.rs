@@ -10,6 +10,7 @@ pub mod engine;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+pub mod models;
 pub mod pc_control;
 pub mod secrets;
 pub mod stt;

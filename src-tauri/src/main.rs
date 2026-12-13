@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use jarvis_rs::config::{LlmProvider, Settings};
+use jarvis_rs::models::{self, ModelStatus};
 use jarvis_rs::pc_control::PcSummary;
 use jarvis_rs::tools::SourceLink;
 use jarvis_rs::{AssistantState, BargeMode, Config, EngineCommand, EngineEvent, JarvisEngine};
@@ -20,6 +22,7 @@ use tokio::sync::{broadcast, mpsc};
 const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
 const EVENT_NAME: &str = "jarvis://event";
 const MAIN_VISIBILITY_EVENT: &str = "jarvis://main-visibility";
+const DOWNLOAD_EVENT: &str = "jarvis://download-progress";
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct AudioLevel {
@@ -42,6 +45,7 @@ struct Snapshot {
     muted: bool,
     barge_mode: BargeMode,
     hotkey: String,
+    settings: Settings,
     transcript: Vec<TranscriptEntry>,
     audio_outputs: Vec<AudioOutputView>,
     audio_level: AudioLevel,
@@ -50,18 +54,30 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(hotkey: String, barge_mode: BargeMode) -> Self {
+    fn new(hotkey: String, config: &Config) -> Self {
         Self {
             state: AssistantState::Idle,
             muted: false,
-            barge_mode,
+            barge_mode: config.voice_barge_mode,
             hotkey,
+            settings: Settings::from_config(config),
             transcript: Vec::new(),
             audio_outputs: Vec::new(),
             audio_level: AudioLevel::default(),
             pending_sources: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Serialize)]
+struct DownloadProgress {
+    id: String,
+    downloaded: u64,
+    total: u64,
+    percent: u8,
+    done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -99,28 +115,114 @@ struct ApiKeyView {
     label: String,
     configured: bool,
     source: String,
+    description: String,
 }
 
-const API_KEY_DEFS: [(&str, &str, &str); 2] = [
+const API_KEY_DEFS: [(&str, &str, &str, &str); 13] = [
+    (
+        "opencode",
+        "OpenCode Go",
+        jarvis_rs::secrets::OPENCODE_API_KEY,
+        "Основная модель JARVIS",
+    ),
+    (
+        "openai",
+        "OpenAI",
+        jarvis_rs::secrets::OPENAI_API_KEY,
+        "Модели, распознавание и озвучка OpenAI",
+    ),
+    (
+        "openrouter",
+        "OpenRouter",
+        jarvis_rs::secrets::OPENROUTER_API_KEY,
+        "Единый доступ к разным моделям",
+    ),
+    (
+        "groq",
+        "Groq",
+        jarvis_rs::secrets::GROQ_API_KEY,
+        "Быстрые модели и распознавание речи",
+    ),
+    (
+        "deepseek",
+        "DeepSeek",
+        jarvis_rs::secrets::DEEPSEEK_API_KEY,
+        "Модели DeepSeek",
+    ),
+    (
+        "gemini",
+        "Gemini",
+        jarvis_rs::secrets::GEMINI_API_KEY,
+        "Модели Google Gemini",
+    ),
+    (
+        "anthropic",
+        "Anthropic",
+        jarvis_rs::secrets::ANTHROPIC_API_KEY,
+        "Модели Claude",
+    ),
+    (
+        "elevenlabs",
+        "ElevenLabs",
+        jarvis_rs::secrets::ELEVENLABS_API_KEY,
+        "Озвучка ElevenLabs",
+    ),
+    (
+        "custom_llm",
+        "Своя языковая модель",
+        jarvis_rs::secrets::CUSTOM_LLM_API_KEY,
+        "Ключ для своего адреса языковой модели",
+    ),
+    (
+        "custom_stt",
+        "Своё распознавание",
+        jarvis_rs::secrets::CUSTOM_STT_API_KEY,
+        "Ключ для своего адреса распознавания речи",
+    ),
+    (
+        "custom_tts",
+        "Своя озвучка",
+        jarvis_rs::secrets::CUSTOM_TTS_API_KEY,
+        "Ключ для своего адреса озвучки",
+    ),
     (
         "tavily",
         "Tavily",
         jarvis_rs::secrets::TAVILY_API_KEY,
+        "Основной поиск в интернете",
     ),
     (
         "brightdata",
         "Bright Data",
         jarvis_rs::secrets::BRIGHTDATA_API_KEY,
+        "Резервный поиск в интернете",
     ),
 ];
 
 struct DesktopState {
     commands: mpsc::UnboundedSender<EngineCommand>,
     snapshot: Mutex<Snapshot>,
-    config: Config,
+    config: Mutex<Config>,
+    settings: Mutex<Settings>,
     tray_mic: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_mode: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_island: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+impl DesktopState {
+    fn config(&self) -> Config {
+        self.config
+            .lock()
+            .map(|config| config.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .map(|settings| settings.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
 }
 
 fn now_ms() -> u64 {
@@ -262,11 +364,12 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
     let mut events = handle.subscribe();
     drop(handle);
 
-    let initial_mode = config.voice_barge_mode;
+    let settings = Settings::from_config(&config);
     let state = DesktopState {
         commands,
-        snapshot: Mutex::new(Snapshot::new(hotkey, initial_mode)),
-        config,
+        snapshot: Mutex::new(Snapshot::new(hotkey, &config)),
+        config: Mutex::new(config),
+        settings: Mutex::new(settings),
         tray_mic: Mutex::new(None),
         tray_mode: Mutex::new(None),
         tray_island: Mutex::new(None),
@@ -301,10 +404,28 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
     Ok(())
 }
 
+fn persist_settings(state: &DesktopState, mutate: impl FnOnce(&mut Settings)) -> Settings {
+    let mut settings = state.settings();
+    mutate(&mut settings);
+    settings = settings.normalized();
+    let path = state.config().settings_path;
+    if let Err(err) = settings.save(&path) {
+        eprintln!("settings: {err:#}");
+    }
+    if let Ok(mut current) = state.settings.lock() {
+        *current = settings.clone();
+    }
+    if let Ok(mut snapshot) = state.snapshot.lock() {
+        snapshot.settings = settings.clone();
+        snapshot.barge_mode = settings.barge_mode;
+    }
+    settings
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
         let _ = window.show();
+        let _ = window.unminimize();
         let _ = window.set_focus();
         let _ = app.emit(MAIN_VISIBILITY_EVENT, true);
     }
@@ -427,6 +548,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                         .send(EngineCommand::SetBargeMode(snapshot.barge_mode));
                     snapshot.barge_mode
                 };
+                persist_settings(&state, |settings| settings.barge_mode = mode);
                 let _ = mode_event.set_text(match mode {
                     BargeMode::Classic => "Режим: Обычный",
                     BargeMode::Live => "Режим: Живой диалог",
@@ -525,7 +647,7 @@ async fn get_initial_state(app: AppHandle) -> Result<Snapshot, String> {
 async fn list_audio_outputs(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<AudioOutputView>, String> {
-    let cfg = state.config.clone();
+    let cfg = state.config();
     tauri::async_runtime::spawn_blocking(move || outputs(&cfg))
         .await
         .map_err(|err| err.to_string())?
@@ -538,14 +660,19 @@ async fn set_audio_output(
     device: String,
     target: Option<String>,
 ) -> Result<String, String> {
-    let cfg = state.config.clone();
+    let cfg = state.config();
     let target = target.unwrap_or_else(|| "system".to_string());
-    tauri::async_runtime::spawn_blocking(move || {
-        jarvis_rs::audio_output::set(&cfg, &target, &device)
+    let device_for_save = device.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        jarvis_rs::audio_output::set(&cfg, &target, &device_for_save)
     })
     .await
     .map_err(|err| err.to_string())?
-    .map_err(|err| format!("{err:#}"))
+    .map_err(|err| format!("{err:#}"))?;
+    persist_settings(&state, |settings| {
+        settings.preferred_output_device = Some(device.clone());
+    });
+    Ok(result)
 }
 
 #[tauri::command]
@@ -602,7 +729,7 @@ async fn get_output_volume(
     state: State<'_, DesktopState>,
     device: Option<String>,
 ) -> Result<u8, String> {
-    let cfg = state.config.clone();
+    let cfg = state.config();
     tauri::async_runtime::spawn_blocking(move || {
         jarvis_rs::audio_output::get_volume(&cfg, device.as_deref())
     })
@@ -618,7 +745,7 @@ async fn set_output_volume(
     device: Option<String>,
     target: Option<String>,
 ) -> Result<String, String> {
-    let cfg = state.config.clone();
+    let cfg = state.config();
     let target = target.unwrap_or_else(|| "system".to_string());
     tauri::async_runtime::spawn_blocking(move || {
         jarvis_rs::audio_output::set_volume(&cfg, &target, device.as_deref(), value)
@@ -637,6 +764,13 @@ fn get_tts_volume() -> u8 {
 fn set_tts_volume(state: State<'_, DesktopState>, value: u8) -> Result<(), String> {
     let volume = tts_unit(value);
     jarvis_rs::tts::set_volume(volume);
+    let saved = persist_settings(&state, |settings| {
+        settings.tts.volume = value.min(100);
+    });
+    if let Ok(mut config) = state.config.lock() {
+        config.tts_volume = volume;
+        config.app_settings.tts.volume = saved.tts.volume;
+    }
     state
         .commands
         .send(EngineCommand::SetTtsVolume(volume))
@@ -657,6 +791,12 @@ fn is_island_visible(app: AppHandle) -> bool {
 fn set_barge_mode(state: State<'_, DesktopState>, mode: BargeMode) -> Result<(), String> {
     if let Ok(mut snapshot) = state.snapshot.lock() {
         snapshot.barge_mode = mode;
+    }
+    persist_settings(&state, |settings| settings.barge_mode = mode);
+    if let Ok(mut config) = state.config.lock() {
+        config.voice_barge_mode = mode;
+        config.realtime_barge_in = mode == BargeMode::Live;
+        config.app_settings.barge_mode = mode;
     }
     state
         .commands
@@ -865,20 +1005,40 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
     .map_err(|err| err.to_string())?
 }
 
+fn env_api_key_set(id: &str) -> bool {
+    let names: &[&str] = match id {
+        "opencode" => &["LLM_API_KEY", "OPENCODE_API_KEY"],
+        "openai" => &["OPENAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "groq" => &["GROQ_API_KEY"],
+        "deepseek" => &["DEEPSEEK_API_KEY"],
+        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "elevenlabs" => &["ELEVENLABS_API_KEY"],
+        "custom_llm" => &["CUSTOM_LLM_API_KEY"],
+        "custom_stt" => &["CUSTOM_STT_API_KEY"],
+        "custom_tts" => &["CUSTOM_TTS_API_KEY"],
+        "tavily" => &["TAVILY_API_KEY"],
+        "brightdata" => &["BRIGHTDATA_API_KEY"],
+        _ => &[],
+    };
+    names.iter().any(|name| {
+        std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
 #[tauri::command]
 async fn list_api_keys(state: State<'_, DesktopState>) -> Result<Vec<ApiKeyView>, String> {
-    let db_path = state.config.db_path.clone();
-    let tavily_env = state.config.tavily_api_key.is_some();
-    let brightdata_env = state.config.brightdata_api_key.is_some();
+    let config = state.config();
+    let db_path = config.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ApiKeyView>, String> {
         Ok(API_KEY_DEFS
             .iter()
-            .map(|(id, label, env_name)| {
-                let stored = jarvis_rs::secrets::get(&db_path, env_name).is_some();
-                let env_set = match *id {
-                    "tavily" => tavily_env,
-                    _ => brightdata_env,
-                };
+            .map(|(id, label, secret_name, description)| {
+                let stored = jarvis_rs::secrets::get(&db_path, secret_name).is_some();
+                let env_set = env_api_key_set(id);
                 let source = if stored {
                     "app"
                 } else if env_set {
@@ -891,6 +1051,7 @@ async fn list_api_keys(state: State<'_, DesktopState>) -> Result<Vec<ApiKeyView>
                     label: (*label).to_string(),
                     configured: stored || env_set,
                     source: source.to_string(),
+                    description: (*description).to_string(),
                 }
             })
             .collect())
@@ -901,30 +1062,358 @@ async fn list_api_keys(state: State<'_, DesktopState>) -> Result<Vec<ApiKeyView>
 
 #[tauri::command]
 async fn set_api_key(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
     value: String,
 ) -> Result<(), String> {
-    let env_name = API_KEY_DEFS
+    let secret_name = API_KEY_DEFS
         .iter()
-        .find(|(key, _, _)| *key == id.as_str())
-        .map(|(_, _, env_name)| *env_name)
+        .find(|(key, _, _, _)| *key == id.as_str())
+        .map(|(_, _, secret_name, _)| *secret_name)
         .ok_or_else(|| "unknown API key".to_string())?;
     let value = value.trim().to_string();
     if value.len() > 4096 {
         return Err("API key is too long".to_string());
     }
-    let db_path = state.config.db_path.clone();
+    let db_path = state.config().db_path;
     tauri::async_runtime::spawn_blocking(move || {
         let value = if value.is_empty() {
             None
         } else {
             Some(value.as_str())
         };
-        jarvis_rs::secrets::set(&db_path, env_name, value).map_err(|err| format!("{err:#}"))
+        jarvis_rs::secrets::set(&db_path, secret_name, value).map_err(|err| format!("{err:#}"))
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())??;
+
+    // Re-resolve the provider key in the running engine immediately.
+    let settings = state.settings();
+    {
+        if let Ok(mut config) = state.config.lock() {
+            config.apply_settings(&settings);
+        }
+    }
+    let _ = state.commands.send(EngineCommand::ApplySettings(Box::new(settings)));
+    let _ = app.emit(EVENT_NAME, ());
+    Ok(())
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, DesktopState>) -> Settings {
+    state.settings()
+}
+
+fn model_settings_changed(old: &Settings, new: &Settings) -> bool {
+    if old.llm != new.llm || old.stt != new.stt {
+        return true;
+    }
+    let mut old_tts = old.tts.clone();
+    let mut new_tts = new.tts.clone();
+    old_tts.volume = 0;
+    new_tts.volume = 0;
+    old_tts != new_tts
+}
+
+#[tauri::command]
+async fn save_settings(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    settings: Settings,
+) -> Result<Settings, String> {
+    let settings = settings.normalized();
+    let old = state.settings();
+    let config = state.config();
+    let path = config.settings_path.clone();
+    let stored = settings.clone();
+    tauri::async_runtime::spawn_blocking(move || stored.save(&path))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("{err:#}"))?;
+
+    if old.barge_mode != settings.barge_mode {
+        let _ = state
+            .commands
+            .send(EngineCommand::SetBargeMode(settings.barge_mode));
+    }
+    if old.tts.volume != settings.tts.volume {
+        let volume = settings.tts.volume as f32 / 100.0;
+        jarvis_rs::tts::set_volume(volume);
+        let _ = state.commands.send(EngineCommand::SetTtsVolume(volume));
+    }
+    if model_settings_changed(&old, &settings) {
+        let _ = state
+            .commands
+            .send(EngineCommand::ApplySettings(Box::new(settings.clone())));
+    }
+
+    {
+        if let Ok(mut current) = state.config.lock() {
+            current.apply_settings(&settings);
+        }
+        if let Ok(mut current) = state.settings.lock() {
+            *current = settings.clone();
+        }
+        if let Ok(mut snapshot) = state.snapshot.lock() {
+            snapshot.settings = settings.clone();
+            snapshot.barge_mode = settings.barge_mode;
+        }
+    }
+
+    if old.preferred_output_device != settings.preferred_output_device
+        && let Some(device) = settings.preferred_output_device.clone()
+    {
+        let cfg = state.config();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            jarvis_rs::audio_output::set(&cfg, "system", &device)
+        })
+        .await;
+    }
+
+    let _ = app.emit(EVENT_NAME, ());
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn list_models() -> Result<Vec<ModelStatus>, String> {
+    tauri::async_runtime::spawn_blocking(models::statuses)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+fn emit_download(
+    app: &AppHandle,
+    id: &str,
+    downloaded: u64,
+    total: u64,
+    done: bool,
+    error: Option<String>,
+) {
+    let percent = downloaded
+        .min(total)
+        .checked_mul(100)
+        .and_then(|value| value.checked_div(total))
+        .unwrap_or(0) as u8;
+    let _ = app.emit(
+        DOWNLOAD_EVENT,
+        DownloadProgress {
+            id: id.to_string(),
+            downloaded,
+            total,
+            percent,
+            done,
+            error,
+        },
+    );
+}
+
+async fn download_file(
+    app: &AppHandle,
+    id: &str,
+    url: &str,
+    dest: &std::path::Path,
+    already: u64,
+    estimate: u64,
+    total: u64,
+) -> Result<u64, String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|err| format!("{err:#}"))?;
+    }
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model")
+    ));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60 * 60))
+        .build()
+        .map_err(|err| err.to_string())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Сервер вернул {status}"));
+    }
+    let expected = response.content_length().unwrap_or(estimate);
+    let mut file = tokio::fs::File::create(&part)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    let mut downloaded = already;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| format!("{err:#}"))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| format!("{err:#}"))?;
+        downloaded += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            emit_download(app, id, downloaded, total.max(expected + already), false, None);
+        }
+    }
+    file.flush().await.map_err(|err| format!("{err:#}"))?;
+    drop(file);
+    if expected > 0 {
+        let size = tokio::fs::metadata(&part)
+            .await
+            .map_err(|err| format!("{err:#}"))?
+            .len();
+        if size < expected {
+            return Err("Файл скачался не полностью. Попробуйте ещё раз.".to_string());
+        }
+    }
+    if dest.exists() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    tokio::fs::rename(&part, dest)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    emit_download(app, id, downloaded, total, false, None);
+    Ok(downloaded)
+}
+
+fn prefetch_runtime_model(spec: &models::ModelSpec, dir: &std::path::Path) -> Result<()> {
+    let Some(python) = models::runtime_python(spec.id) else {
+        anyhow::bail!(
+            "Не найдено окружение Python для {}. Создайте {} и установите зависимости.",
+            spec.label,
+            if spec.id == "supertonic" {
+                "supertonic-venv"
+            } else {
+                "silero-venv"
+            }
+        );
+    };
+    let script = jarvis_rs::config::resolve_runtime_path(if spec.id == "supertonic" {
+        "supertonic_worker.py"
+    } else {
+        "silero_worker.py"
+    });
+    if !script.exists() {
+        anyhow::bail!("Не найден {}", script.display());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut command = std::process::Command::new(&python);
+    command
+        .arg(&script)
+        .arg(if spec.id == "supertonic" { "M3" } else { "baya" })
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .current_dir(jarvis_rs::config::app_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if spec.id == "supertonic" {
+        command
+            .env("HF_HOME", dir)
+            .env("HF_HUB_CACHE", dir.join("hub"))
+            .env("XDG_CACHE_HOME", dir);
+    } else {
+        command.env("TORCH_HOME", dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("запуск {}", python.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "{}: {}",
+            spec.label,
+            stderr.lines().last().unwrap_or("не удалось скачать модель")
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
+    let Some(spec) = models::spec(&id) else {
+        return Err("Неизвестная модель".to_string());
+    };
+    let dir = models::spec_dir(spec);
+    emit_download(&app, &id, 0, 1, false, None);
+    if spec.runtime {
+        let spec_copy = *spec;
+        let dir_copy = dir.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            prefetch_runtime_model(&spec_copy, &dir_copy)
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        match result {
+            Ok(()) => {
+                emit_download(&app, &id, 1, 1, true, None);
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    if let Ok(mut config) = state.config.lock() {
+                        config.apply_settings(&state.settings());
+                    }
+                    let _ = state
+                        .commands
+                        .send(EngineCommand::ApplySettings(Box::new(state.settings())));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                emit_download(&app, &id, 0, 1, true, Some(message.clone()));
+                return Err(message);
+            }
+        }
+    }
+
+    let total: u64 = spec.files.iter().map(|file| file.size).sum();
+    let mut done = 0u64;
+    for file in spec.files {
+        let dest = dir.join(file.name);
+        match download_file(&app, &id, file.url, &dest, done, file.size, total).await {
+            Ok(now) => done = now,
+            Err(err) => {
+                emit_download(&app, &id, done, total, true, Some(err.clone()));
+                return Err(err);
+            }
+        }
+    }
+    emit_download(&app, &id, total, total, true, None);
+    if let Some(state) = app.try_state::<DesktopState>() {
+        if let Ok(mut config) = state.config.lock() {
+            config.apply_settings(&state.settings());
+        }
+        let _ = state
+            .commands
+            .send(EngineCommand::ApplySettings(Box::new(state.settings())));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_llm(
+    state: State<'_, DesktopState>,
+    provider: String,
+    base_url: String,
+    model: String,
+) -> Result<String, String> {
+    let provider = LlmProvider::from_id(&provider);
+    let config = state.config();
+    let key = config.llm_provider_api_key(provider);
+    jarvis_rs::llm::test_connection(provider, &base_url, &model, &key)
+        .await
+        .map_err(|err| format!("{err:#}"))
 }
 
 #[tauri::command]
@@ -968,6 +1457,9 @@ fn main() {
         .unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main(app);
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -979,10 +1471,37 @@ fn main() {
         )
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            // Launching the desktop executable must always present the main
+            // window; the tray is only a secondary entry point.
+            show_main(&app_handle);
             start_engine(app_handle.clone(), hotkey.clone())?;
+            let initial_settings = app.state::<DesktopState>().settings();
+            if !matches!(
+                initial_settings.island_mode,
+                jarvis_rs::config::IslandMode::Always
+            ) && let Some(island) = app.get_webview_window("island")
+            {
+                let _ = island.hide();
+            }
             setup_windows(app)?;
             setup_tray(app)?;
             register_hotkey(&app_handle, &hotkey);
+            show_main(&app_handle);
+            let focus_app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                show_main(&focus_app);
+            });
+
+            if let Some(device) = initial_settings.preferred_output_device {
+                let cfg = app.state::<DesktopState>().config();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        jarvis_rs::audio_output::set(&cfg, "system", &device)
+                    })
+                    .await;
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1008,6 +1527,11 @@ fn main() {
             set_service_enabled,
             list_api_keys,
             set_api_key,
+            get_settings,
+            save_settings,
+            list_models,
+            download_model,
+            test_llm,
             list_audio_outputs,
             set_audio_output,
             show_main_window,

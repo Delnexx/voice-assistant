@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    config::{self, Config},
+    config::{self, Config, LlmProvider},
     tools,
 };
 
@@ -866,6 +866,300 @@ fn existing_tool_notes(system: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Anthropic Messages API tool schema derived from the OpenAI function schema.
+fn anthropic_tools(mode: ToolMode) -> Value {
+    if mode == ToolMode::None {
+        return Value::Null;
+    }
+    let tools: Vec<Value> = tools::schema()
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let function = item.get("function")?;
+                    Some(json!({
+                        "name": function.get("name")?.clone(),
+                        "description": function.get("description").cloned().unwrap_or(Value::String(String::new())),
+                        "input_schema": function.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!(tools)
+}
+
+fn anthropic_messages(history: &[Value]) -> (String, Vec<Value>) {
+    let mut system = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+
+    fn push_block(messages: &mut Vec<Value>, role: &str, block: Value) {
+        if let Some(last) = messages.last_mut()
+            && last["role"] == role
+            && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.push(block);
+            return;
+        }
+        messages.push(json!({"role": role, "content": [block]}));
+    }
+
+    for message in history {
+        match message["role"].as_str().unwrap_or("") {
+            "system" => {
+                if let Some(text) = message["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    system.push(text.trim().to_string());
+                }
+            }
+            "user" => {
+                if let Some(text) = message["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    push_block(&mut messages, "user", json!({"type": "text", "text": text}));
+                }
+            }
+            "assistant" => {
+                if let Some(text) = message["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    push_block(
+                        &mut messages,
+                        "assistant",
+                        json!({"type": "text", "text": text}),
+                    );
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let id = call["id"].as_str().unwrap_or("tool");
+                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let input = call["function"]["arguments"]
+                            .as_str()
+                            .and_then(|args| serde_json::from_str::<Value>(args).ok())
+                            .unwrap_or_else(|| json!({}));
+                        push_block(
+                            &mut messages,
+                            "assistant",
+                            json!({"type": "tool_use", "id": id, "name": name, "input": input}),
+                        );
+                    }
+                }
+            }
+            "tool" => {
+                let id = message["tool_call_id"].as_str().unwrap_or("tool");
+                let content = message["content"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| message["content"].to_string());
+                push_block(
+                    &mut messages,
+                    "user",
+                    json!({"type": "tool_result", "tool_use_id": id, "content": content}),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    (system.join("\n\n"), messages)
+}
+
+fn anthropic_request_body(
+    model: &str,
+    history: &[Value],
+    max_tokens: u32,
+    temperature: f64,
+    mode: ToolMode,
+) -> Value {
+    let (system, messages) = anthropic_messages(history);
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "temperature": temperature.clamp(0.0, 1.0),
+        "max_tokens": max_tokens,
+    });
+    if !system.is_empty() {
+        body["system"] = json!(system);
+    }
+    if mode == ToolMode::Auto {
+        body["tools"] = anthropic_tools(mode);
+    }
+    body
+}
+
+async fn stream_anthropic_once(
+    client: &reqwest::Client,
+    cfg: &Config,
+    history: &[Value],
+    say: &(dyn Fn(&str) + Send + Sync),
+    interrupted: &AtomicBool,
+    settings: StreamSettings,
+) -> Result<StreamOutcome> {
+    let round_started = Instant::now();
+    let body = anthropic_request_body(
+        &cfg.model,
+        history,
+        cfg.max_tokens,
+        cfg.temperature,
+        settings.mode,
+    );
+    let url = cfg.anthropic_messages_url();
+    let mut request = client
+        .post(&url)
+        .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1")
+        .header("anthropic-version", "2023-06-01");
+    if !cfg.api_key.trim().is_empty() {
+        request = request.header("x-api-key", cfg.api_key.trim());
+    }
+    let request_started = Instant::now();
+    let response = match cancellable(interrupted, request.json(&body).send()).await {
+        Some(response) => response?,
+        None => bail!("interrupted"),
+    };
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        bail!("anthropic HTTP {status}: {text}");
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut content = String::new();
+    let mut calls: BTreeMap<usize, Acc> = BTreeMap::new();
+    let mut splitter = Splitter::new();
+    let mut ttft_ms: Option<u64> = None;
+    let first_sentence_ms: OnceLock<u64> = OnceLock::new();
+    let gate = Mutex::new(SentenceGate::default());
+    let say_timed = |sentence: &str| {
+        let _ = first_sentence_ms.get_or_init(|| round_started.elapsed().as_millis() as u64);
+        let mut gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.feed(sentence, settings.gate_claims, say);
+    };
+
+    while let Some(chunk) = match cancellable(interrupted, stream.next()).await {
+        Some(chunk) => chunk,
+        None => bail!("interrupted"),
+    } {
+        if interrupted.load(Ordering::Relaxed) {
+            bail!("interrupted");
+        }
+        pending.extend_from_slice(&chunk?);
+        while let Some(position) = pending.iter().position(|&byte| byte == b'\n') {
+            let raw: Vec<u8> = pending.drain(..=position).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            match event["type"].as_str().unwrap_or("") {
+                "content_block_start" => {
+                    let index = event["index"].as_u64().unwrap_or(0) as usize;
+                    let block = &event["content_block"];
+                    if block["type"] == "tool_use" {
+                        let acc = calls.entry(index).or_default();
+                        acc.id = block["id"].as_str().unwrap_or("tool").to_string();
+                        acc.name = block["name"].as_str().unwrap_or("tool").to_string();
+                        if ttft_ms.is_none() {
+                            ttft_ms = Some(request_started.elapsed().as_millis() as u64);
+                        }
+                    } else if let Some(text) = block["text"].as_str()
+                        && !text.is_empty()
+                    {
+                        if ttft_ms.is_none() {
+                            ttft_ms = Some(request_started.elapsed().as_millis() as u64);
+                        }
+                        content.push_str(text);
+                        splitter.push(text, &say_timed);
+                    }
+                }
+                "content_block_delta" => {
+                    let index = event["index"].as_u64().unwrap_or(0) as usize;
+                    let delta = &event["delta"];
+                    match delta["type"].as_str().unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(text) = delta["text"].as_str()
+                                && !text.is_empty()
+                            {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(request_started.elapsed().as_millis() as u64);
+                                }
+                                content.push_str(text);
+                                splitter.push(text, &say_timed);
+                            }
+                        }
+                        "input_json_delta" => {
+                            let acc = calls.entry(index).or_default();
+                            if let Some(fragment) = delta["partial_json"].as_str() {
+                                acc.args.push_str(fragment);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "error" => {
+                    let message = event["error"]["message"]
+                        .as_str()
+                        .unwrap_or("unknown Anthropic error");
+                    bail!("anthropic stream: {message}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if interrupted.load(Ordering::Relaxed) {
+        bail!("interrupted");
+    }
+    splitter.flush(&say_timed);
+    let held = gate
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .finish();
+    let total_ms = round_started.elapsed().as_millis() as u64;
+    let round_metrics = LlmRoundMetrics {
+        round: settings.round,
+        ttft_ms: ttft_ms.unwrap_or(total_ms),
+        first_sentence_ms: first_sentence_ms.get().copied(),
+        total_ms,
+    };
+    if cfg.debug {
+        eprintln!(
+            "[{}] [llm] anthropic round {}: ttft_ms={}ms, total_ms={}ms, tool_calls={}",
+            config::log_timestamp(),
+            round_metrics.round,
+            round_metrics.ttft_ms,
+            round_metrics.total_ms,
+            calls.len()
+        );
+    }
+    Ok(StreamOutcome {
+        content,
+        calls: calls
+            .into_values()
+            .map(|acc| Call {
+                id: acc.id,
+                name: acc.name,
+                args: if acc.args.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    acc.args
+                },
+            })
+            .collect(),
+        metrics: round_metrics,
+        held,
+    })
+}
+
 fn request_body(
     model: &str,
     history: &[Value],
@@ -955,6 +1249,55 @@ pub async fn analyze_image(
         .ok_or_else(|| anyhow::anyhow!("vision: пустой ответ модели"))
 }
 
+/// Minimal non-streaming probe used by the Settings "Проверить" button.
+/// The raw API key is placed only into the request header; errors and the
+/// returned message never include it.
+pub async fn test_connection(
+    provider: LlmProvider,
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let history = vec![json!({"role": "user", "content": "ping"})];
+    let (url, body) = if provider == LlmProvider::Anthropic {
+        let mut body = anthropic_request_body(model, &history, 8, 0.0, ToolMode::None);
+        body["stream"] = json!(false);
+        (config::anthropic_messages_url(base_url), body)
+    } else {
+        let mut body = request_body(model, &history, 8, 0.0, None);
+        body["stream"] = json!(false);
+        (config::llm_chat_url(provider, base_url), body)
+    };
+    let mut request = client
+        .post(&url)
+        .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1");
+    if provider == LlmProvider::Anthropic {
+        request = request
+            .header("x-api-key", api_key.trim())
+            .header("anthropic-version", "2023-06-01");
+    } else if !api_key.trim().is_empty() {
+        request = request.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", api_key.trim()),
+        );
+    }
+    let response = request.json(&body).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        let preview: String = text.chars().take(300).collect();
+        bail!("HTTP {status}: {preview}");
+    }
+    Ok(format!(
+        "Подключение работает: {} / {}",
+        provider.as_str(),
+        model
+    ))
+}
+
 fn api_key_header(api_key: &str) -> Option<String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
@@ -976,13 +1319,20 @@ async fn stream_once(
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
+    if cfg.llm_provider == LlmProvider::Anthropic {
+        return stream_anthropic_once(client, cfg, history, say, interrupted, settings).await;
+    }
     let round_started = Instant::now();
+    let reasoning_effort = match cfg.llm_provider {
+        LlmProvider::Opencode | LlmProvider::Deepseek => cfg.reasoning_effort.as_deref(),
+        _ => None,
+    };
     let mut body = request_body(
         &cfg.model,
         history,
         cfg.max_tokens,
         cfg.temperature,
-        cfg.reasoning_effort.as_deref(),
+        reasoning_effort,
     );
 
     match settings.mode {
@@ -1175,10 +1525,83 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        MAX_TOOL_ROUNDS, SentenceGate, Splitter, ToolMode, api_key_header, compact_history,
-        looks_like_action_request, looks_like_unbacked_action_claim, parse_dsml_calls,
-        request_body, round_mode, strip_dsml, vision_body, wants_opencode_session,
+        MAX_TOOL_ROUNDS, SentenceGate, Splitter, ToolMode, anthropic_messages,
+        anthropic_request_body, api_key_header, compact_history, looks_like_action_request,
+        looks_like_unbacked_action_claim, parse_dsml_calls, request_body, round_mode, strip_dsml,
+        vision_body, wants_opencode_session,
     };
+
+    #[test]
+    fn anthropic_body_moves_system_and_converts_tool_history() {
+        let history = vec![
+            json!({"role": "system", "content": "Ты JARVIS."}),
+            json!({"role": "user", "content": "Открой Spotify"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "open_app", "arguments": "{\"name\":\"Spotify\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "Готово"}),
+            json!({"role": "assistant", "content": "Открываю."}),
+        ];
+        let body = anthropic_request_body("claude-test", &history, 256, 0.2, ToolMode::None);
+        assert_eq!(body["model"], "claude-test");
+        assert_eq!(body["system"], "Ты JARVIS.");
+        assert_eq!(body["max_tokens"], 256);
+        assert!(body.get("tools").is_none());
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+        assert_eq!(messages[1]["content"][0]["input"]["name"], "Spotify");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_1");
+        assert_eq!(messages[3]["role"], "assistant");
+    }
+
+    #[test]
+    fn anthropic_tool_mode_declares_openai_schema_as_input_schema() {
+        let body = anthropic_request_body(
+            "claude-test",
+            &[json!({"role": "user", "content": "hi"})],
+            64,
+            0.0,
+            ToolMode::Auto,
+        );
+        let tools = body["tools"].as_array().expect("tools");
+        assert!(!tools.is_empty());
+        assert!(tools.iter().all(|tool| tool.get("input_schema").is_some()));
+        assert!(tools.iter().all(|tool| tool.get("function").is_none()));
+    }
+
+    #[test]
+    fn anthropic_messages_merge_consecutive_roles() {
+        let (system, messages) = anthropic_messages(&[
+            json!({"role": "system", "content": "A"}),
+            json!({"role": "system", "content": "B"}),
+            json!({"role": "user", "content": "one"}),
+            json!({"role": "user", "content": "two"}),
+        ]);
+        assert_eq!(system, "A\n\nB");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn openai_request_body_is_streaming_and_provider_agnostic() {
+        let history = vec![json!({"role": "user", "content": "hello"})];
+        let body = request_body("gpt-test", &history, 128, 0.4, Some("none"));
+        assert_eq!(body["model"], "gpt-test");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["max_tokens"], 128);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["messages"][0]["content"], "hello");
+    }
 
     #[test]
     fn splitter_does_not_pause_on_a_comma() {

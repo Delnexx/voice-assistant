@@ -461,14 +461,24 @@ fn perf_line(metrics: &TurnMetrics) -> String {
 }
 
 fn stt_label(cfg: &Config) -> &'static str {
-    if cfg.stt_engine.starts_with("gigaam") {
+    if cfg.stt_mode == config::SpeechMode::Api {
+        "API"
+    } else if cfg.stt_engine.starts_with("gigaam") {
         "GigaAM-v4"
+    } else if cfg.stt_engine == "parakeet" {
+        "Parakeet-TDT 0.6B v3"
     } else {
         "Qwen3-ASR 1.7B INT8"
     }
 }
 
 fn voice_label(cfg: &Config) -> String {
+    if cfg.tts_mode == config::SpeechMode::Api {
+        return format!(
+            "{}:{}:{}",
+            cfg.tts_api_provider, cfg.tts_api_model, cfg.tts_api_voice
+        );
+    }
     match cfg.tts_engine.as_str() {
         "silero" => format!("silero:{}", cfg.silero_speaker),
         "supertonic" => format!("supertonic:{}", cfg.supertonic_voice),
