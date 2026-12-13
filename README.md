@@ -422,12 +422,21 @@ For UI hot reload, run `npm --prefix ui run dev` in one terminal and
 another. Direct release builds enable the bundled `custom-protocol` assets.
 
 The shell opens a floating transparent `island` and a frameless dark `main`
-window. Closing `main` hides it to the tray; left-clicking the tray toggles it.
-The tray menu opens the window, toggles microphone pause and barge mode, and
-quits cleanly. `JARVIS_HOTKEY` (default `Ctrl+Shift+Space`) toggles the main
-window or interrupts the current answer. The island is positioned at the top
-center of its monitor, and the desktop IPC exposes output/TTS volume plus
-island visibility commands.
+window. The island uses a compact frosted pill (no rectangular WebView2 frame)
+and can be set to `Всегда`, `Только при разговоре`, or `Скрыт`; the mode is
+persisted and the tray menu has a matching `Показать островок`/`Скрыть
+островок` item. Closing `main` hides it to the tray; left-clicking the tray
+toggles it. The tray menu also opens the window, toggles microphone pause and
+barge mode, and quits cleanly. `JARVIS_HOTKEY` (default `Ctrl+Shift+Space`)
+toggles the main window or interrupts the current answer.
+
+The main window has a self-contained dark glass theme, a collapsible sidebar
+with `Диалог`, `Звук и речь`, `Напоминания`, `Компьютер`, and `Настройки`, a
+canvas orb that sleeps when idle, a titlebar output-device popover with
+debounced output/assistant volume sliders, and human-friendly reminders,
+indexed apps/folders, and connected-service toggles. Service changes apply
+after restarting JARVIS. The root `npm run tauri:build` script builds `ui/`
+before the release binary so `ui/dist` is never stale.
 
 ---
 

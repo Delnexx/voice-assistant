@@ -382,6 +382,10 @@ fn audio_level_changed(previous: (f32, f32), input: f32, output: f32) -> bool {
     delta > 0.01 || ((input == 0.0 && output == 0.0) && (previous.0 != 0.0 || previous.1 != 0.0))
 }
 
+fn tts_volume_changed(previous: f32, current: f32) -> bool {
+    (current - previous).abs() > 0.001
+}
+
 fn live_barge_block_reason(
     aec_enabled: bool,
     wake_running: bool,
@@ -445,6 +449,7 @@ pub struct JarvisEngine {
     audio_route_epoch: u64,
     last_tts_reopen: Option<Instant>,
     last_audio_level: (f32, f32),
+    last_tts_volume: f32,
     wait_token: u64,
 }
 
@@ -484,6 +489,7 @@ impl JarvisEngine {
             audio_route_epoch: audio::output_route_epoch(),
             last_tts_reopen: None,
             last_audio_level: (0.0, 0.0),
+            last_tts_volume: crate::tts::global_volume(),
             wait_token: 0,
         };
 
@@ -674,6 +680,13 @@ impl JarvisEngine {
                         });
                     }
 
+                    let global_tts_volume = crate::tts::global_volume();
+                    if tts_volume_changed(self.last_tts_volume, global_tts_volume) {
+                        self.last_tts_volume = global_tts_volume;
+                        self.tts_handle.set_volume(global_tts_volume);
+                        self.emit(EngineEvent::TtsVolumeChanged(global_tts_volume));
+                    }
+
                     let route_epoch = audio::output_route_epoch();
                     let debounce_ok = self
                         .last_tts_reopen
@@ -776,6 +789,7 @@ impl JarvisEngine {
                     1.0
                 };
                 self.cfg.tts_volume = volume;
+                self.last_tts_volume = volume;
                 self.tts.set_volume(volume);
                 self.emit(EngineEvent::TtsVolumeChanged(volume));
                 CommandOutcome::Continue(None)
@@ -1865,6 +1879,13 @@ mod tests {
         assert!(fresh.exists());
         assert!(keep.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_tts_volume_changes_are_detected() {
+        assert!(!tts_volume_changed(0.5, 0.5005));
+        assert!(tts_volume_changed(0.5, 0.51));
+        assert!(tts_volume_changed(1.0, 0.0));
     }
 
     #[test]

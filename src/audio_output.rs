@@ -1,4 +1,5 @@
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 
@@ -10,6 +11,17 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// SoundVolumeView is a GUI helper that opens an error dialog on file
+/// contention. Serialize every invocation so the app never runs two copies
+/// against the same CSV/temp file during startup or a volume drag.
+static SVV_LOCK: Mutex<()> = Mutex::new(());
+
+fn svv_lock() -> MutexGuard<'static, ()> {
+    SVV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Clone, Debug)]
 pub struct AudioDevice {
     pub name: String,
@@ -20,7 +32,10 @@ pub struct AudioDevice {
 }
 
 pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
-    let csv_path = cfg.temp_dir.join("svv_devices.csv");
+    let _guard = svv_lock();
+    let csv_path = cfg
+        .temp_dir
+        .join(format!("svv_devices_{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&csv_path);
 
     let mut command = Command::new(&cfg.soundvolumeview_bin);
@@ -336,16 +351,19 @@ pub fn set_volume(cfg: &Config, target: &str, device: Option<&str>, percent: u8)
         Some(query) if !is_default_query(query) => resolve(cfg, query)?,
         _ => default_device(cfg)?,
     };
-    let mut command = Command::new(&cfg.soundvolumeview_bin);
-    command.args(["/SetVolume", &device.friendly_id, &percent.to_string()]);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    let output = command
-        .output()
-        .with_context(|| format!("failed to run {}", cfg.soundvolumeview_bin.display()))?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        bail!("SoundVolumeView: {}", error.trim());
+    {
+        let _guard = svv_lock();
+        let mut command = Command::new(&cfg.soundvolumeview_bin);
+        command.args(["/SetVolume", &device.friendly_id, &percent.to_string()]);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let output = command
+            .output()
+            .with_context(|| format!("failed to run {}", cfg.soundvolumeview_bin.display()))?;
+        if !output.status.success() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            bail!("SoundVolumeView: {}", error.trim());
+        }
     }
 
     let actual = get_volume(cfg, Some(&device.friendly_id)).unwrap_or(percent);
@@ -387,6 +405,7 @@ pub fn set(cfg: &Config, target: &str, device: &str) -> Result<String> {
             "system" | "all" | "система" | "везде" | "всё" | "все"
         );
 
+    let _guard = svv_lock();
     let mut command = Command::new(&cfg.soundvolumeview_bin);
     let label;
     if system {

@@ -37,7 +37,13 @@ export default function App() {
   }, []);
 
   if (!initial) {
-    return <div className="h-screen w-screen bg-transparent" />;
+    return (
+      <div
+        className={`h-screen w-screen ${
+          view === "island" ? "bg-transparent" : "bg-[#060a14]"
+        }`}
+      />
+    );
   }
 
   return view === "island" ? (

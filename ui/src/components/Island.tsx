@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   listenEngine,
   showMainWindow,
   type AssistantState,
   type InitialState,
+  type IslandMode,
 } from "../lib/ipc";
+import {
+  ISLAND_MODE_EVENT,
+  applyIslandMode,
+  readIslandMode,
+} from "../lib/islandMode";
 
 const labels: Record<AssistantState, string> = {
   idle: "Готов",
@@ -16,13 +23,35 @@ const labels: Record<AssistantState, string> = {
 
 export default function Island({ initial }: { initial: InitialState }) {
   const [state, setState] = useState<AssistantState>(initial.state);
-  const pulseRef = useRef<HTMLSpanElement>(null);
-  const haloRef = useRef<HTMLSpanElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const stateRef = useRef<AssistantState>(initial.state);
 
   useEffect(() => {
-    pulseRef.current?.style.setProperty("--level", initial.audio_level.input.toFixed(3));
-    haloRef.current?.style.setProperty("--level", initial.audio_level.input.toFixed(3));
-  }, [initial.audio_level.input]);
+    const apply = (nextState: AssistantState) => {
+      void applyIslandMode(readIslandMode(), nextState);
+    };
+    apply(initial.state);
+
+    const onMode = () => apply(stateRef.current);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === "jarvis.island.mode") onMode();
+    };
+    let stopTauriMode = () => {};
+    void listen<IslandMode>("jarvis://island-mode", (event) => {
+      void applyIslandMode(event.payload, stateRef.current);
+    })
+      .then((stop) => {
+        stopTauriMode = stop;
+      })
+      .catch(() => {});
+    window.addEventListener(ISLAND_MODE_EVENT, onMode);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      stopTauriMode();
+      window.removeEventListener(ISLAND_MODE_EVENT, onMode);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [initial.state]);
 
   useEffect(() => {
     let active = true;
@@ -30,12 +59,17 @@ export default function Island({ initial }: { initial: InitialState }) {
     void listenEngine((event) => {
       if (!active) return;
       if (event.type === "state_changed") {
-        setState(event.data as AssistantState);
+        const next = event.data as AssistantState;
+        stateRef.current = next;
+        setState(next);
+        void applyIslandMode(readIslandMode(), next);
       } else if (event.type === "audio_level") {
-        const data = event.data as { input?: number };
-        const level = Math.max(0, Math.min(1, data.input ?? 0));
-        pulseRef.current?.style.setProperty("--level", level.toFixed(3));
-        haloRef.current?.style.setProperty("--level", level.toFixed(3));
+        const data = event.data as { input?: number; output?: number };
+        const level = Math.max(
+          0,
+          Math.min(1, Math.max(data.input ?? 0, (data.output ?? 0) * 0.9)),
+        );
+        rootRef.current?.style.setProperty("--level", level.toFixed(3));
       }
     }).then((stop) => {
       if (active) unlisten = stop;
@@ -50,37 +84,27 @@ export default function Island({ initial }: { initial: InitialState }) {
   const active = state === "listening" || state === "thinking" || state === "speaking";
 
   return (
-    <div
-      className="flex h-screen w-screen items-center justify-center bg-transparent p-1"
-      onClick={() => void showMainWindow()}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") void showMainWindow();
-      }}
-      role="button"
-      tabIndex={0}
-      aria-label="Открыть JARVIS"
-    >
-      <div className="island-capsule island-shell relative flex h-full w-full items-center gap-3 overflow-hidden rounded-full px-4">
-        <span className="relative flex h-5 w-5 items-center justify-center">
-          <span
-            ref={haloRef}
-            className="island-halo absolute inset-0 rounded-full bg-teal-300/30 blur-md"
-          />
-          <span ref={pulseRef} className="island-pulse relative" />
+    <div ref={rootRef} className="island-root">
+      <div className={`island-glow ${active ? "is-active" : ""}`} />
+      <button
+        type="button"
+        className={`island-capsule ${active ? "is-active" : ""} state-${state}`}
+        onClick={() => void showMainWindow()}
+        aria-label="Открыть JARVIS"
+      >
+        <span className="island-orb">
+          <span className="island-halo" />
+          <span className="island-pulse" />
         </span>
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium tracking-wide text-slate-100">
+        <span className="min-w-0 flex-1 truncate text-left text-[12.5px] font-medium tracking-[0.01em] text-slate-100">
           {labels[state]}
         </span>
-        <span
-          className={`rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.22em] ${
-            active
-              ? "border-teal-300/30 bg-teal-300/10 text-teal-200"
-              : "border-slate-500/20 bg-slate-500/10 text-slate-400"
-          }`}
-        >
-          {active ? "live" : "jarvis"}
+        <span className={`island-level ${active ? "is-active" : ""}`}>
+          <span />
+          <span />
+          <span />
         </span>
-      </div>
+      </button>
     </div>
   );
 }

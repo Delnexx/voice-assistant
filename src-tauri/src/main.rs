@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use jarvis_rs::pc_control::PcSummary;
 use jarvis_rs::{AssistantState, BargeMode, Config, EngineCommand, EngineEvent, JarvisEngine};
 use serde::Serialize;
+use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -14,6 +18,7 @@ use tokio::sync::{broadcast, mpsc};
 
 const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
 const EVENT_NAME: &str = "jarvis://event";
+const MAIN_VISIBILITY_EVENT: &str = "jarvis://main-visibility";
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct AudioLevel {
@@ -61,12 +66,34 @@ struct AudioOutputView {
     is_default: bool,
 }
 
+#[derive(Clone, Serialize)]
+struct ReminderView {
+    id: i64,
+    label: String,
+    at: String,
+    display: String,
+}
+
+#[derive(Clone, Serialize)]
+struct MemoryView {
+    id: i64,
+    category: String,
+    content: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ConnectedServiceView {
+    name: String,
+    enabled: bool,
+}
+
 struct DesktopState {
     commands: mpsc::UnboundedSender<EngineCommand>,
     snapshot: Mutex<Snapshot>,
     config: Config,
     tray_mic: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_mode: Mutex<Option<MenuItem<tauri::Wry>>>,
+    tray_island: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 fn now_ms() -> u64 {
@@ -106,9 +133,43 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
         EngineEvent::AssistantReply { text, .. } => push_transcript(snapshot, "assistant", text),
         EngineEvent::BargeModeChanged(mode) => snapshot.barge_mode = *mode,
         EngineEvent::TtsVolumeChanged(_) => {}
-        EngineEvent::Error(err) => push_transcript(snapshot, "system", err),
+        // Technical diagnostics stay out of the human-facing transcript; the
+        // UI maps live errors to friendly notices instead.
+        EngineEvent::Error(_) => {}
         _ => {}
     }
+}
+
+fn island_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("island")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn update_island_tray_label(app: &AppHandle, visible: bool) {
+    let state = app.state::<DesktopState>();
+    if let Ok(item) = state.tray_island.lock()
+        && let Some(item) = item.as_ref()
+    {
+        let _ = item.set_text(if visible {
+            "Скрыть островок"
+        } else {
+            "Показать островок"
+        });
+    }
+}
+
+fn apply_island_visibility(app: &AppHandle, visible: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("island")
+        .ok_or_else(|| "island window not found".to_string())?;
+    if visible {
+        window.show().map_err(|err| err.to_string())?;
+    } else {
+        window.hide().map_err(|err| err.to_string())?;
+    }
+    update_island_tray_label(app, visible);
+    Ok(())
 }
 
 fn sync_tray_labels(app: &AppHandle) {
@@ -136,6 +197,7 @@ fn sync_tray_labels(app: &AppHandle) {
             BargeMode::Live => "Режим: Живой диалог",
         });
     }
+    update_island_tray_label(app, island_visible(app));
 }
 
 fn load_env() {
@@ -159,6 +221,7 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
         config,
         tray_mic: Mutex::new(None),
         tray_mode: Mutex::new(None),
+        tray_island: Mutex::new(None),
     };
     app.manage(state);
 
@@ -195,6 +258,7 @@ fn show_main(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = app.emit(MAIN_VISIBILITY_EVENT, true);
     }
 }
 
@@ -202,10 +266,12 @@ fn toggle_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {
             let _ = window.hide();
+            let _ = app.emit(MAIN_VISIBILITY_EVENT, false);
         } else {
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
+            let _ = app.emit(MAIN_VISIBILITY_EVENT, true);
         }
     }
 }
@@ -213,11 +279,19 @@ fn toggle_main(app: &AppHandle) {
 fn setup_windows(app: &mut tauri::App) -> tauri::Result<()> {
     if let Some(main) = app.get_webview_window("main") {
         let main_for_close = main.clone();
-        main.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let app_for_close = app.handle().clone();
+        main.on_window_event(move |event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = main_for_close.hide();
+                let _ = app_for_close.emit(MAIN_VISIBILITY_EVENT, false);
             }
+            tauri::WindowEvent::Focused(true) => {
+                if main_for_close.is_visible().unwrap_or(false) {
+                    let _ = app_for_close.emit(MAIN_VISIBILITY_EVENT, true);
+                }
+            }
+            _ => {}
         });
     }
 
@@ -225,7 +299,7 @@ fn setup_windows(app: &mut tauri::App) -> tauri::Result<()> {
         && let Ok(Some(monitor)) = island.primary_monitor()
     {
         let scale = monitor.scale_factor();
-        let width = (240.0 * scale) as i32;
+        let width = (280.0 * scale) as i32;
         let origin = monitor.position();
         let x = origin.x + ((monitor.size().width as i32 - width) / 2).max(0);
         let y = origin.y + (12.0 * scale) as i32;
@@ -239,8 +313,19 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Открыть JARVIS", true, None::<&str>)?;
     let mic = MenuItem::with_id(app, "mic", "Пауза микрофона", true, None::<&str>)?;
     let mode = MenuItem::with_id(app, "mode", "Режим: Обычный", true, None::<&str>)?;
+    let island = MenuItem::with_id(
+        app,
+        "island",
+        if island_visible(app.handle()) {
+            "Скрыть островок"
+        } else {
+            "Показать островок"
+        },
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &mic, &mode, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &mic, &mode, &island, &quit])?;
 
     {
         let state = app.state::<DesktopState>();
@@ -249,6 +334,9 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         }
         if let Ok(mut slot) = state.tray_mode.lock() {
             *slot = Some(mode.clone());
+        }
+        if let Ok(mut slot) = state.tray_island.lock() {
+            *slot = Some(island.clone());
         }
     }
 
@@ -295,6 +383,9 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     BargeMode::Classic => "Режим: Обычный",
                     BargeMode::Live => "Режим: Живой диалог",
                 });
+            }
+            "island" => {
+                let _ = apply_island_visibility(app, !island_visible(app));
             }
             "quit" => {
                 let state = app.state::<DesktopState>();
@@ -363,20 +454,23 @@ fn outputs(cfg: &Config) -> Result<Vec<AudioOutputView>> {
 }
 
 #[tauri::command]
-async fn get_initial_state(state: State<'_, DesktopState>) -> Result<Snapshot, String> {
-    let cfg = state.config.clone();
-    let audio_outputs = tauri::async_runtime::spawn_blocking(move || outputs(&cfg))
-        .await
-        .ok()
-        .and_then(|result| result.ok())
-        .unwrap_or_default();
-    let mut snapshot = state
-        .snapshot
-        .lock()
-        .map_err(|_| "snapshot lock poisoned".to_string())?
-        .clone();
-    snapshot.audio_outputs = audio_outputs;
-    Ok(snapshot)
+async fn get_initial_state(app: AppHandle) -> Result<Snapshot, String> {
+    // Tauri creates config windows before the user setup callback runs, so the
+    // bundled release frontend can call this before `DesktopState` is managed.
+    // Wait briefly for engine startup instead of panicking in the State
+    // extractor. Keep this command in-memory: the main window loads audio
+    // devices separately after the first paint.
+    for _ in 0..40 {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            return state
+                .snapshot
+                .lock()
+                .map(|snapshot| snapshot.clone())
+                .map_err(|_| "snapshot lock poisoned".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err("JARVIS is still starting".to_string())
 }
 
 #[tauri::command]
@@ -496,21 +590,12 @@ fn set_tts_volume(state: State<'_, DesktopState>, value: u8) -> Result<(), Strin
 
 #[tauri::command]
 fn set_island_visible(app: AppHandle, visible: bool) -> Result<(), String> {
-    let window = app
-        .get_webview_window("island")
-        .ok_or_else(|| "island window not found".to_string())?;
-    if visible {
-        window.show().map_err(|err| err.to_string())
-    } else {
-        window.hide().map_err(|err| err.to_string())
-    }
+    apply_island_visibility(&app, visible)
 }
 
 #[tauri::command]
 fn is_island_visible(app: AppHandle) -> bool {
-    app.get_webview_window("island")
-        .and_then(|window| window.is_visible().ok())
-        .unwrap_or(false)
+    island_visible(&app)
 }
 
 #[tauri::command]
@@ -524,6 +609,207 @@ fn set_barge_mode(state: State<'_, DesktopState>, mode: BargeMode) -> Result<(),
         .map_err(|_| "engine is not running".to_string())
 }
 
+fn human_reminder_time(value: &str) -> String {
+    let mut parts = value.split(['-', ' ', ':']);
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute)) = (
+        parts.next().and_then(|part| part.parse::<u32>().ok()),
+        parts.next().and_then(|part| part.parse::<usize>().ok()),
+        parts.next().and_then(|part| part.parse::<u32>().ok()),
+        parts.next().and_then(|part| part.parse::<u32>().ok()),
+        parts.next().and_then(|part| part.parse::<u32>().ok()),
+    ) else {
+        return value.to_string();
+    };
+    const MONTHS: [&str; 12] = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    let Some(month) = month.checked_sub(1).and_then(|index| MONTHS.get(index)) else {
+        return value.to_string();
+    };
+    format!("{day} {month} {year}, {hour:02}:{minute:02}")
+}
+
+#[tauri::command]
+async fn list_reminders() -> Result<Vec<ReminderView>, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<Vec<ReminderView>, String> {
+        let store =
+            jarvis_rs::memory::global().ok_or_else(|| "Память ещё не готова.".to_string())?;
+        let reminders = store.list_reminders().map_err(|err| format!("{err:#}"))?;
+        Ok(reminders
+            .into_iter()
+            .map(|reminder| {
+                let at = reminder.local_time();
+                ReminderView {
+                    id: reminder.id,
+                    label: reminder.label,
+                    display: human_reminder_time(&at),
+                    at,
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn delete_reminder(id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let store =
+            jarvis_rs::memory::global().ok_or_else(|| "Память ещё не готова.".to_string())?;
+        store
+            .cancel_reminder(id)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn list_memories() -> Result<Vec<MemoryView>, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<Vec<MemoryView>, String> {
+        let store =
+            jarvis_rs::memory::global().ok_or_else(|| "Память ещё не готова.".to_string())?;
+        let memories = store.list_memories(50).map_err(|err| format!("{err:#}"))?;
+        Ok(memories
+            .into_iter()
+            .map(|memory| MemoryView {
+                id: memory.id,
+                category: memory.category,
+                content: memory.content,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn delete_memory(id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let store =
+            jarvis_rs::memory::global().ok_or_else(|| "Память ещё не готова.".to_string())?;
+        store
+            .delete_memory(id)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn get_pc_summary() -> Result<PcSummary, String> {
+    tauri::async_runtime::spawn_blocking(jarvis_rs::pc_control::summary)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn rescan_pc_map() -> Result<PcSummary, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        jarvis_rs::pc_control::rescan_pc_map().map_err(|err| format!("{err:#}"))?;
+        Ok(jarvis_rs::pc_control::summary())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn mcp_path() -> PathBuf {
+    jarvis_rs::config::resolve_runtime_path("mcp.json")
+}
+
+fn mcp_services(root: &Value) -> BTreeMap<String, bool> {
+    let mut services = BTreeMap::new();
+    for section in ["servers", "mcpServers"] {
+        let Some(servers) = root.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, server) in servers {
+            let enabled = !server
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            services
+                .entry(name.clone())
+                .and_modify(|current| *current = *current && enabled)
+                .or_insert(enabled);
+        }
+    }
+    services
+}
+
+#[tauri::command]
+async fn list_connected_services() -> Result<Vec<ConnectedServiceView>, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<Vec<ConnectedServiceView>, String> {
+        let path = mcp_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| format!("{err:#}"))?;
+        let root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|_| "Не удалось прочитать список сервисов.".to_string())?;
+        Ok(mcp_services(&root)
+            .into_iter()
+            .map(|(name, enabled)| ConnectedServiceView { name, enabled })
+            .collect())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let path = mcp_path();
+        if !path.exists() {
+            return Err("Настройки сервисов ещё не созданы.".to_string());
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| format!("{err:#}"))?;
+        let mut root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|_| "Не удалось прочитать настройки сервисов.".to_string())?;
+        let Some(root) = root.as_object_mut() else {
+            return Err("Не удалось прочитать настройки сервисов.".to_string());
+        };
+        let mut changed = false;
+        for section in ["servers", "mcpServers"] {
+            let Some(servers) = root.get_mut(section).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let Some(server) = servers.get_mut(&name).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if enabled {
+                server.remove("disabled");
+            } else {
+                server.insert("disabled".to_string(), Value::Bool(true));
+            }
+            changed = true;
+        }
+        if !changed {
+            return Err("Сервис не найден.".to_string());
+        }
+        let serialized =
+            serde_json::to_string_pretty(&root).map_err(|err| format!("{err:#}"))? + "\n";
+        std::fs::write(&path, serialized).map_err(|err| format!("{err:#}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 #[tauri::command]
 fn show_main_window(app: AppHandle) {
     show_main(&app);
@@ -533,6 +819,7 @@ fn show_main_window(app: AppHandle) {
 fn window_minimize(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.minimize();
+        let _ = app.emit(MAIN_VISIBILITY_EVENT, false);
     }
 }
 
@@ -551,6 +838,7 @@ fn window_toggle_maximize(app: AppHandle) {
 fn window_hide(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        let _ = app.emit(MAIN_VISIBILITY_EVENT, false);
     }
 }
 
@@ -592,6 +880,14 @@ fn main() {
             set_tts_volume,
             set_island_visible,
             is_island_visible,
+            list_reminders,
+            delete_reminder,
+            list_memories,
+            delete_memory,
+            get_pc_summary,
+            rescan_pc_map,
+            list_connected_services,
+            set_service_enabled,
             list_audio_outputs,
             set_audio_output,
             show_main_window,
