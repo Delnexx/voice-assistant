@@ -155,7 +155,7 @@ export default function SettingsView({
       <div className="mx-auto max-w-[860px]">
         <PageHeader
           title="Настройки"
-          description="Горячая клавиша, подключённые сервисы и спокойные настройки JARVIS."
+          description="Горячая клавиша, API-ключи, подключённые сервисы и спокойные настройки JARVIS."
         />
 
         {notice && <div className="notice-banner mb-4">{notice}</div>}
