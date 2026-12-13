@@ -22,6 +22,8 @@ import {
   type BargeMode,
   type InitialState,
   type IslandMode,
+  type SourceLink,
+  type ToolActivity,
   type TranscriptEntry,
 } from "../lib/ipc";
 import {
@@ -65,6 +67,16 @@ function readSidebarState(): boolean {
   }
 }
 
+function sourceCountLabel(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} источник`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+    return `${count} источника`;
+  }
+  return `${count} источников`;
+}
+
 export default function MainWindow({ initial }: { initial: InitialState }) {
   const [state, setState] = useState<AssistantState>(initial.state);
   const [muted, setMutedState] = useState(initial.muted);
@@ -84,9 +96,11 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const [input, setInput] = useState("");
   const [notice, setNotice] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [activity, setActivity] = useState<ToolActivity | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
   const [reminderRefresh, setReminderRefresh] = useState(0);
   const levelRef = useRef<AudioLevel>(initial.audio_level);
+  const pendingSourcesRef = useRef<SourceLink[]>([]);
   const outputTimer = useRef<number | undefined>(undefined);
   const ttsTimer = useRef<number | undefined>(undefined);
   const ttsDraggingUntil = useRef(0);
@@ -189,7 +203,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         const next = event.data as AssistantState;
         setState(next);
         setMutedState(next === "muted");
-        if (next === "idle" || next === "muted") setStreaming(false);
+        if (next === "idle" || next === "muted") {
+          setStreaming(false);
+          setActivity(null);
+        }
         if (next === "thinking") setStreaming(true);
         void applyIslandMode(readIslandMode(), next);
       } else if (event.type === "audio_level") {
@@ -201,6 +218,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       } else if (event.type === "transcript") {
         const data = event.data as { text?: string };
         if (data.text?.trim()) {
+          pendingSourcesRef.current = [];
+          setActivity(null);
           setTranscript((current) => [
             ...current.slice(-99),
             { role: "user", text: data.text!, at: Date.now() },
@@ -209,12 +228,47 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         }
       } else if (event.type === "assistant_reply") {
         const data = event.data as { text?: string; interrupted?: boolean };
+        const sources = pendingSourcesRef.current;
+        pendingSourcesRef.current = [];
+        setActivity(null);
         setStreaming(false);
         if (data.text?.trim()) {
           setTranscript((current) => [
             ...current.slice(-99),
-            { role: "assistant", text: data.text!, at: Date.now() },
+            {
+              role: "assistant",
+              text: data.text!,
+              at: Date.now(),
+              sources: sources.length > 0 ? sources : undefined,
+            },
           ]);
+        }
+      } else if (event.type === "tool_started") {
+        const data = event.data as { name?: string; detail?: string };
+        const detail = data.detail?.trim() || undefined;
+        if (data.name === "web_search") {
+          setActivity({ label: "Ищу в интернете", detail });
+        } else if (data.name === "fetch_page") {
+          setActivity({ label: "Читаю страницу", detail });
+        } else if (data.name) {
+          setActivity(null);
+        }
+      } else if (event.type === "tool_finished") {
+        const data = event.data as { name?: string; sources?: SourceLink[] };
+        if (data.name === "web_search") {
+          const found = data.sources ?? [];
+          if (found.length > 0) {
+            const known = new Set(pendingSourcesRef.current.map((source) => source.url));
+            pendingSourcesRef.current = [
+              ...pendingSourcesRef.current,
+              ...found.filter((source) => !known.has(source.url)),
+            ];
+            setActivity({
+              label: `Нашёл ${sourceCountLabel(pendingSourcesRef.current.length)}`,
+            });
+          } else {
+            setActivity({ label: "Ничего не нашёл" });
+          }
         }
       } else if (event.type === "barge_mode_changed") {
         setModeState(event.data as BargeMode);
@@ -228,6 +282,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       } else if (event.type === "reminder_fired") {
         setReminderRefresh((value) => value + 1);
       } else if (event.type === "error") {
+        setActivity(null);
+        pendingSourcesRef.current = [];
         showNotice(humanizeError(String(event.data ?? "")));
       }
     }).then((stop) => {
@@ -334,6 +390,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     const text = input.trim();
     if (!text) return;
     setInput("");
+    pendingSourcesRef.current = [];
+    setActivity(null);
     setStreaming(true);
     try {
       await sendAsk(text);
@@ -344,6 +402,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   };
 
   const interrupt = async () => {
+    pendingSourcesRef.current = [];
+    setActivity(null);
     setStreaming(false);
     try {
       await interruptTurn();
@@ -400,6 +460,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 transcript={transcript}
                 levelRef={levelRef}
                 streaming={streaming}
+                activity={activity}
                 suspended={!windowVisible}
                 muted={muted}
                 input={input}

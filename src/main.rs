@@ -230,9 +230,18 @@ async fn ask_with_console_tools(
     question: &str,
 ) -> Result<String> {
     let ignore = |_: &str| {};
-    let on_tool_started = |name: &str| println!("  [tool] {name}");
-    let on_tool_finished = |name: &str, summary: &str| {
+    let on_tool_started = |name: &str, detail: &str| {
+        if detail.is_empty() {
+            println!("  [tool] {name}");
+        } else {
+            println!("  [tool] {name}: {detail}");
+        }
+    };
+    let on_tool_finished = |name: &str, summary: &str, sources: &[tools::SourceLink]| {
         println!("  [tool] {name} -> {summary}");
+        if !sources.is_empty() {
+            println!("  [tool] {name}: {} sources", sources.len());
+        }
     };
     let callbacks = llm::TurnCallbacks {
         on_sentence: &ignore,
@@ -331,9 +340,22 @@ fn render_event(event: EngineEvent) {
                 }
             );
         }
-        EngineEvent::ToolStarted { name } => println!("  [tool] {name}"),
-        EngineEvent::ToolFinished { name, summary } => {
+        EngineEvent::ToolStarted { name, detail } => {
+            if detail.is_empty() {
+                println!("  [tool] {name}");
+            } else {
+                println!("  [tool] {name}: {detail}");
+            }
+        }
+        EngineEvent::ToolFinished {
+            name,
+            summary,
+            sources,
+        } => {
             println!("  [tool] {name} -> {summary}");
+            if !sources.is_empty() {
+                println!("  [tool] {name}: {} sources", sources.len());
+            }
         }
         EngineEvent::ReminderFired { label, .. } => println!("Напоминание: {label}"),
         EngineEvent::BargeModeChanged(mode) => {

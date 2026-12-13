@@ -18,6 +18,7 @@ export type IconName =
   | "refresh"
   | "volume"
   | "service"
+  | "key"
   | "keyboard"
   | "check"
   | "close"
@@ -102,6 +103,12 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <path d="M12 3v5M12 16v5M4.9 7.2l3.5 3.5M15.6 13.3l3.5 3.5M3 12h5M16 12h5M4.9 16.8l3.5-3.5M15.6 10.7l3.5-3.5" />
       <circle cx="12" cy="12" r="3.2" />
+    </>
+  ),
+  key: (
+    <>
+      <circle cx="8" cy="15" r="3.5" />
+      <path d="m10.5 12.5 8.5-8.5M16 7l3 3M13.8 9.2l2.2 2.2" />
     </>
   ),
   keyboard: (

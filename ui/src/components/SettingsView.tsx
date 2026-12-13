@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import {
+  listApiKeys,
   listConnectedServices,
+  setApiKey,
   setServiceEnabled,
+  type ApiKeyStatus,
   type ConnectedService,
 } from "../lib/ipc";
 import { Icon } from "./Icon";
@@ -41,6 +44,12 @@ function Keycaps({ hotkey }: { hotkey: string }) {
   );
 }
 
+function apiKeySourceLabel(source: ApiKeyStatus["source"]): string {
+  if (source === "app") return "Сохранён в JARVIS";
+  if (source === "env") return "Из .env";
+  return "Не задан";
+}
+
 export default function SettingsView({
   hotkey,
   notice,
@@ -52,6 +61,10 @@ export default function SettingsView({
 }) {
   const [services, setServices] = useState<ConnectedService[]>([]);
   const [loading, setLoading] = useState(true);
+  const [apiKeys, setApiKeys] = useState<ApiKeyStatus[]>([]);
+  const [apiKeysLoading, setApiKeysLoading] = useState(true);
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [savingKey, setSavingKey] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -64,6 +77,23 @@ export default function SettingsView({
       })
       .finally(() => {
         if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onNotice]);
+
+  useEffect(() => {
+    let active = true;
+    listApiKeys()
+      .then((next) => {
+        if (active) setApiKeys(next);
+      })
+      .catch(() => {
+        if (active) onNotice("Не удалось загрузить API-ключи.");
+      })
+      .finally(() => {
+        if (active) setApiKeysLoading(false);
       });
     return () => {
       active = false;
@@ -87,12 +117,45 @@ export default function SettingsView({
     }
   };
 
+  const saveKey = async (key: ApiKeyStatus) => {
+    const value = (keyDrafts[key.id] ?? "").trim();
+    if (!value) {
+      onNotice("Введите API-ключ.");
+      return;
+    }
+    setSavingKey(key.id);
+    try {
+      await setApiKey(key.id, value);
+      setApiKeys(await listApiKeys());
+      setKeyDrafts((current) => ({ ...current, [key.id]: "" }));
+      onNotice(`${key.label}: ключ сохранён.`);
+    } catch {
+      onNotice(`Не удалось сохранить ключ ${key.label}.`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const removeKey = async (key: ApiKeyStatus) => {
+    if (!window.confirm(`Удалить сохранённый ключ ${key.label}?`)) return;
+    setSavingKey(key.id);
+    try {
+      await setApiKey(key.id, "");
+      setApiKeys(await listApiKeys());
+      onNotice(`${key.label}: ключ удалён.`);
+    } catch {
+      onNotice(`Не удалось удалить ключ ${key.label}.`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
   return (
     <div className="scrollbar-soft h-full overflow-y-auto px-7 py-6">
       <div className="mx-auto max-w-[860px]">
         <PageHeader
           title="Настройки"
-          description="Горячая клавиша, подключённые сервисы и спокойные настройки JARVIS."
+          description="Горячая клавиша, API-ключи, подключённые сервисы и спокойные настройки JARVIS."
         />
 
         {notice && <div className="notice-banner mb-4">{notice}</div>}
@@ -140,6 +203,103 @@ export default function SettingsView({
             </ul>
           </section>
         </div>
+
+        <section className="glass-card mt-4 p-5">
+          <div className="mb-4 flex items-center gap-2.5">
+            <span className="section-icon">
+              <Icon name="key" className="h-[17px] w-[17px]" />
+            </span>
+            <div>
+              <h2 className="text-[13px] font-medium text-slate-100">API-ключи</h2>
+              <p className="text-[10.5px] text-slate-500">
+                Ключи поиска хранятся локально и шифруются Windows DPAPI
+              </p>
+            </div>
+          </div>
+
+          {apiKeysLoading ? (
+            <p className="text-[11px] text-slate-500">Загрузка...</p>
+          ) : apiKeys.length === 0 ? (
+            <div className="empty-state">
+              <Icon name="key" className="h-6 w-6 text-slate-600" />
+              <p>Ключи недоступны. Проверьте, что JARVIS запущен.</p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {apiKeys.map((key) => {
+                const draft = keyDrafts[key.id] ?? "";
+                const saving = savingKey === key.id;
+                return (
+                  <div key={key.id} className="api-key-row">
+                    <div className="api-key-head">
+                      <span className="list-icon">
+                        <Icon name="key" className="h-[15px] w-[15px]" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[12px] text-slate-200">{key.label}</span>
+                          <span className={`api-key-badge is-${key.source}`}>
+                            {apiKeySourceLabel(key.source)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[10px] text-slate-500">
+                          {key.id === "tavily"
+                            ? "Основной поиск: Tavily Search API"
+                            : "Резервный SERP: Bright Data"}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="api-key-actions">
+                      <input
+                        type="password"
+                        className="api-key-input"
+                        value={draft}
+                        onChange={(event) =>
+                          setKeyDrafts((current) => ({
+                            ...current,
+                            [key.id]: event.target.value,
+                          }))
+                        }
+                        placeholder={
+                          key.configured
+                            ? "Ключ задан. Вставьте новый, чтобы заменить"
+                            : "Вставьте API-ключ"
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        aria-label={`${key.label} API-ключ`}
+                      />
+                      <button
+                        type="button"
+                        className="glass-button"
+                        disabled={!draft.trim() || saving}
+                        onClick={() => void saveKey(key)}
+                      >
+                        {saving ? "Сохраняю..." : "Сохранить"}
+                      </button>
+                      {key.source === "app" && (
+                        <button
+                          type="button"
+                          className="api-key-remove"
+                          disabled={saving}
+                          onClick={() => void removeKey(key)}
+                        >
+                          Удалить
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <p className="mt-4 text-[10px] leading-relaxed text-slate-600">
+            Ключ из настроек имеет приоритет над <code>.env</code>; изменения применяются сразу.
+            Файл <code>data/secrets.dat</code> зашифрован DPAPI и доступен только текущему
+            пользователю Windows.
+          </p>
+        </section>
 
         <section className="glass-card mt-4 p-5">
           <div className="mb-4 flex items-center gap-2.5">

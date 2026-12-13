@@ -17,6 +17,17 @@ export interface TranscriptEntry {
   role: string;
   text: string;
   at: number;
+  sources?: SourceLink[];
+}
+
+export interface SourceLink {
+  title: string;
+  url: string;
+}
+
+export interface ToolActivity {
+  label: string;
+  detail?: string;
 }
 
 export interface AudioLevel {
@@ -70,6 +81,13 @@ export interface ConnectedService {
   enabled: boolean;
 }
 
+export interface ApiKeyStatus {
+  id: string;
+  label: string;
+  configured: boolean;
+  source: "app" | "env" | "none";
+}
+
 export const fallbackState: InitialState = {
   state: "idle",
   muted: false,
@@ -120,6 +138,10 @@ export async function sendAsk(text: string): Promise<void> {
 
 export async function interruptTurn(): Promise<void> {
   await invoke("interrupt_turn");
+}
+
+export async function openSource(url: string): Promise<void> {
+  await invoke("open_source", { url });
 }
 
 export async function setMuted(muted: boolean): Promise<void> {
@@ -202,6 +224,14 @@ export async function listConnectedServices(): Promise<ConnectedService[]> {
 
 export async function setServiceEnabled(name: string, enabled: boolean): Promise<void> {
   await invoke("set_service_enabled", { name, enabled });
+}
+
+export async function listApiKeys(): Promise<ApiKeyStatus[]> {
+  return invoke<ApiKeyStatus[]>("list_api_keys");
+}
+
+export async function setApiKey(id: string, value: string): Promise<void> {
+  await invoke("set_api_key", { id, value });
 }
 
 export async function showMainWindow(): Promise<void> {

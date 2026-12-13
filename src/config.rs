@@ -94,6 +94,7 @@ pub struct Config {
     pub input_device: Option<String>,
     pub adb_bin: String,
     pub adb_serial: Option<String>,
+    pub tavily_api_key: Option<String>,
     pub brightdata_api_key: Option<String>,
     pub brightdata_zone: String,
     pub piper_length: String,
@@ -260,6 +261,9 @@ impl Config {
             adb_serial: std::env::var("ADB_SERIAL")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            tavily_api_key: std::env::var("TAVILY_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             brightdata_api_key: std::env::var("BRIGHTDATA_API_KEY")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -319,6 +323,14 @@ impl Config {
     /// Lines printed by `--config`. Secrets are always masked as
     /// `<set>`/`<unset>`; raw keys and tokens never reach stdout.
     pub fn config_report(&self) -> Vec<String> {
+        let stored_tavily = crate::secrets::get(&self.db_path, crate::secrets::TAVILY_API_KEY);
+        let stored_brightdata =
+            crate::secrets::get(&self.db_path, crate::secrets::BRIGHTDATA_API_KEY);
+        let tavily = self.tavily_api_key.as_deref().or(stored_tavily.as_deref());
+        let brightdata = self
+            .brightdata_api_key
+            .as_deref()
+            .or(stored_brightdata.as_deref());
         vec![
             format!("JARVIS_MODEL={}", self.model),
             format!("LLM_URL={}", self.base_url),
@@ -390,7 +402,8 @@ impl Config {
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
             secret_line("LLM_API_KEY", Some(self.api_key.as_str())),
             secret_line("VISION_API_KEY", Some(self.vision_api_key.as_str())),
-            secret_line("BRIGHTDATA_API_KEY", self.brightdata_api_key.as_deref()),
+            secret_line("TAVILY_API_KEY", tavily),
+            secret_line("BRIGHTDATA_API_KEY", brightdata),
         ]
     }
 }
@@ -790,6 +803,10 @@ mod tests {
             secret_line("BRIGHTDATA_API_KEY", None),
             "BRIGHTDATA_API_KEY=<unset>"
         );
+        assert_eq!(
+            secret_line("TAVILY_API_KEY", None),
+            "TAVILY_API_KEY=<unset>"
+        );
     }
 
     #[test]
@@ -811,6 +828,38 @@ mod tests {
             );
         }
         assert!(report.iter().all(|line| !line.contains("sk-live-secret")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_report_reflects_app_stored_search_key() {
+        let mut cfg = Config::from_env().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-config-secrets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.db_path = dir.join("jarvis.db");
+        cfg.tavily_api_key = None;
+
+        crate::secrets::set(
+            &cfg.db_path,
+            crate::secrets::TAVILY_API_KEY,
+            Some("tvly-test-key"),
+        )
+        .unwrap();
+        let report = cfg.config_report();
+        assert!(
+            report.iter().any(|line| line == "TAVILY_API_KEY=<set>"),
+            "stored key must be reported as set"
+        );
+
+        crate::secrets::set(&cfg.db_path, crate::secrets::TAVILY_API_KEY, None).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

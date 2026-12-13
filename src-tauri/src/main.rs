@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use jarvis_rs::pc_control::PcSummary;
+use jarvis_rs::tools::SourceLink;
 use jarvis_rs::{AssistantState, BargeMode, Config, EngineCommand, EngineEvent, JarvisEngine};
 use serde::Serialize;
 use serde_json::Value;
@@ -31,6 +32,8 @@ struct TranscriptEntry {
     role: String,
     text: String,
     at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<SourceLink>,
 }
 
 #[derive(Clone, Serialize)]
@@ -42,6 +45,8 @@ struct Snapshot {
     transcript: Vec<TranscriptEntry>,
     audio_outputs: Vec<AudioOutputView>,
     audio_level: AudioLevel,
+    #[serde(skip)]
+    pending_sources: Vec<SourceLink>,
 }
 
 impl Snapshot {
@@ -54,6 +59,7 @@ impl Snapshot {
             transcript: Vec::new(),
             audio_outputs: Vec::new(),
             audio_level: AudioLevel::default(),
+            pending_sources: Vec::new(),
         }
     }
 }
@@ -87,6 +93,27 @@ struct ConnectedServiceView {
     enabled: bool,
 }
 
+#[derive(Clone, Serialize)]
+struct ApiKeyView {
+    id: String,
+    label: String,
+    configured: bool,
+    source: String,
+}
+
+const API_KEY_DEFS: [(&str, &str, &str); 2] = [
+    (
+        "tavily",
+        "Tavily",
+        jarvis_rs::secrets::TAVILY_API_KEY,
+    ),
+    (
+        "brightdata",
+        "Bright Data",
+        jarvis_rs::secrets::BRIGHTDATA_API_KEY,
+    ),
+];
+
 struct DesktopState {
     commands: mpsc::UnboundedSender<EngineCommand>,
     snapshot: Mutex<Snapshot>,
@@ -103,7 +130,7 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str) {
+fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str, sources: Vec<SourceLink>) {
     if text.trim().is_empty() {
         return;
     }
@@ -111,6 +138,7 @@ fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str) {
         role: role.to_string(),
         text: text.to_string(),
         at: now_ms(),
+        sources,
     });
     if snapshot.transcript.len() > 80 {
         snapshot.transcript.remove(0);
@@ -129,13 +157,33 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
                 output: *output,
             };
         }
-        EngineEvent::Transcript { text, .. } => push_transcript(snapshot, "user", text),
-        EngineEvent::AssistantReply { text, .. } => push_transcript(snapshot, "assistant", text),
+        EngineEvent::Transcript { text, .. } => {
+            snapshot.pending_sources.clear();
+            push_transcript(snapshot, "user", text, Vec::new());
+        }
+        EngineEvent::AssistantReply { text, .. } => {
+            let sources = std::mem::take(&mut snapshot.pending_sources);
+            push_transcript(snapshot, "assistant", text, sources);
+        }
+        EngineEvent::ToolFinished {
+            name, sources, ..
+        } if name == "web_search" => {
+            for source in sources {
+                if !snapshot
+                    .pending_sources
+                    .iter()
+                    .any(|known| known.url == source.url)
+                {
+                    snapshot.pending_sources.push(source.clone());
+                }
+            }
+        }
+        EngineEvent::ToolFinished { .. } => {}
         EngineEvent::BargeModeChanged(mode) => snapshot.barge_mode = *mode,
         EngineEvent::TtsVolumeChanged(_) => {}
         // Technical diagnostics stay out of the human-facing transcript; the
         // UI maps live errors to friendly notices instead.
-        EngineEvent::Error(_) => {}
+        EngineEvent::Error(_) => snapshot.pending_sources.clear(),
         _ => {}
     }
 }
@@ -520,6 +568,13 @@ fn interrupt_turn(state: State<'_, DesktopState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_source(url: String) -> Result<(), String> {
+    jarvis_rs::tools::open_external_url(&url)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
 fn set_muted(state: State<'_, DesktopState>, muted: bool) -> Result<(), String> {
     if let Ok(mut snapshot) = state.snapshot.lock() {
         snapshot.muted = muted;
@@ -811,6 +866,68 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
+async fn list_api_keys(state: State<'_, DesktopState>) -> Result<Vec<ApiKeyView>, String> {
+    let db_path = state.config.db_path.clone();
+    let tavily_env = state.config.tavily_api_key.is_some();
+    let brightdata_env = state.config.brightdata_api_key.is_some();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ApiKeyView>, String> {
+        Ok(API_KEY_DEFS
+            .iter()
+            .map(|(id, label, env_name)| {
+                let stored = jarvis_rs::secrets::get(&db_path, env_name).is_some();
+                let env_set = match *id {
+                    "tavily" => tavily_env,
+                    _ => brightdata_env,
+                };
+                let source = if stored {
+                    "app"
+                } else if env_set {
+                    "env"
+                } else {
+                    "none"
+                };
+                ApiKeyView {
+                    id: (*id).to_string(),
+                    label: (*label).to_string(),
+                    configured: stored || env_set,
+                    source: source.to_string(),
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn set_api_key(
+    state: State<'_, DesktopState>,
+    id: String,
+    value: String,
+) -> Result<(), String> {
+    let env_name = API_KEY_DEFS
+        .iter()
+        .find(|(key, _, _)| *key == id.as_str())
+        .map(|(_, _, env_name)| *env_name)
+        .ok_or_else(|| "unknown API key".to_string())?;
+    let value = value.trim().to_string();
+    if value.len() > 4096 {
+        return Err("API key is too long".to_string());
+    }
+    let db_path = state.config.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = if value.is_empty() {
+            None
+        } else {
+            Some(value.as_str())
+        };
+        jarvis_rs::secrets::set(&db_path, env_name, value).map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 fn show_main_window(app: AppHandle) {
     show_main(&app);
 }
@@ -872,6 +989,7 @@ fn main() {
             get_initial_state,
             send_ask,
             interrupt_turn,
+            open_source,
             set_muted,
             set_barge_mode,
             get_output_volume,
@@ -888,6 +1006,8 @@ fn main() {
             rescan_pc_map,
             list_connected_services,
             set_service_enabled,
+            list_api_keys,
+            set_api_key,
             list_audio_outputs,
             set_audio_output,
             show_main_window,

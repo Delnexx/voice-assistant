@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
@@ -52,6 +53,14 @@ fn cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
 
 /// After an auth/plan error we do not call Bright Data again for 15 minutes.
 static BRIGHTDATA_DEAD_UNTIL: AtomicI64 = AtomicI64::new(0);
+/// Tavily rate limits and auth failures use the same cooldown policy.
+static TAVILY_DEAD_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLink {
+    pub title: String,
+    pub url: String,
+}
 
 pub fn schema() -> Value {
     static BUILTINS: OnceLock<Value> = OnceLock::new();
@@ -60,7 +69,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information: news, prices, patches, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. Distinguish hardware builds from unofficial ports when the user asks about them.",
+                "description": "Search the web for fresh information: news, prices, patches, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. For GitHub repositories, issues, releases and README pages include site:github.com or the repository name; prefer official docs and GitHub for technical questions. Distinguish hardware builds from unofficial ports when the user asks about them.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -515,6 +524,7 @@ pub fn schema() -> Value {
 #[derive(Debug, Clone, Default)]
 pub struct ToolExecOutcome {
     pub output: String,
+    pub sources: Vec<SourceLink>,
     pub duration_ms: u64,
     pub capture_ms: Option<u64>,
     pub vision_http_ms: Option<u64>,
@@ -540,6 +550,7 @@ pub async fn execute_timed(
         };
         return ToolExecOutcome {
             output,
+            sources: Vec::new(),
             duration_ms: started.elapsed().as_millis() as u64,
             capture_ms: None,
             vision_http_ms: None,
@@ -560,6 +571,7 @@ pub async fn execute_timed(
         };
         return ToolExecOutcome {
             output,
+            sources: Vec::new(),
             duration_ms: started.elapsed().as_millis() as u64,
             capture_ms,
             vision_http_ms,
@@ -707,12 +719,22 @@ pub async fn execute_timed(
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
     };
 
+    let sources = if name == "web_search" {
+        result
+            .as_ref()
+            .map(|text| extract_sources(text))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let output = match result {
         Ok(text) => text,
         Err(err) => format!("Ошибка инструмента {name}: {err}"),
     };
     ToolExecOutcome {
         output,
+        sources,
         duration_ms: started.elapsed().as_millis() as u64,
         capture_ms: None,
         vision_http_ms: None,
@@ -739,12 +761,138 @@ async fn run_audio_output(
     .context("audio_output task failed")?
 }
 
+async fn tavily_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Option<Vec<String>> {
+    let key = crate::secrets::get(&cfg.db_path, crate::secrets::TAVILY_API_KEY)
+        .or_else(|| cfg.tavily_api_key.clone())?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now < TAVILY_DEAD_UNTIL.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(5), tavily_request(client, &key, query)).await {
+        Ok(Ok(lines)) => Some(lines),
+        Ok(Err(err)) => {
+            eprintln!("Tavily: {err}");
+            None
+        }
+        Err(_) => {
+            eprintln!("Tavily: таймаут 5 с");
+            None
+        }
+    }
+}
+
+async fn tavily_request(client: &reqwest::Client, key: &str, query: &str) -> Result<Vec<String>> {
+    let response = client
+        .post("https://api.tavily.com/search")
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+        .json(&serde_json::json!({
+            "query": query,
+            "search_depth": "basic",
+            "max_results": 6,
+            "include_answer": false,
+            "include_raw_content": false
+        }))
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let cooldown = if status.is_server_error() || status.as_u16() == 408 {
+            180
+        } else {
+            900
+        };
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            + cooldown;
+        TAVILY_DEAD_UNTIL.store(until, Ordering::Relaxed);
+        let text = response.text().await.unwrap_or_default();
+        anyhow::bail!("HTTP {status}: {}", truncate(&text, 200));
+    }
+
+    let value: Value = response.json().await?;
+    Ok(tavily_lines(&value))
+}
+
+fn tavily_lines(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(items) = value["results"].as_array() {
+        for item in items.iter().take(6) {
+            let title = item["title"].as_str().unwrap_or("").trim();
+            let url = item["url"].as_str().unwrap_or("").trim();
+            if title.is_empty() || url.is_empty() {
+                continue;
+            }
+            let snippet = item["content"].as_str().unwrap_or("").trim();
+            let mut line = format!("{}. {} - {}", out.len() + 1, title, url);
+            if !snippet.is_empty() {
+                line.push_str(&format!("\n   {}", truncate(snippet, 220)));
+            }
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Search results from every provider use the same `N. Title - URL` line
+/// format, so the UI can show source links without a second API call.
+pub fn extract_sources(output: &str) -> Vec<SourceLink> {
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
+
+    for line in output.lines() {
+        let line = line.trim();
+        let Some(position) = line.rfind(" - http") else {
+            continue;
+        };
+        let url = line[position + 3..].trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let Some(url) = url.split_whitespace().next() else {
+            continue;
+        };
+        let url = url.to_string();
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+
+        let mut title = line[..position].trim();
+        if let Some(dot) = title.find(". ")
+            && title[..dot].chars().all(|c| c.is_ascii_digit())
+        {
+            title = title[dot + 2..].trim();
+        }
+        sources.push(SourceLink {
+            title: if title.is_empty() {
+                url.clone()
+            } else {
+                title.to_string()
+            },
+            url,
+        });
+        if sources.len() >= 8 {
+            break;
+        }
+    }
+
+    sources
+}
+
 async fn brightdata_search(
     client: &reqwest::Client,
     cfg: &Config,
     query: &str,
 ) -> Option<Vec<String>> {
-    let key = cfg.brightdata_api_key.as_deref()?;
+    let key = crate::secrets::get(&cfg.db_path, crate::secrets::BRIGHTDATA_API_KEY)
+        .or_else(|| cfg.brightdata_api_key.clone())?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -756,7 +904,7 @@ async fn brightdata_search(
 
     match tokio::time::timeout(
         Duration::from_secs(5),
-        brightdata_request(client, key, &cfg.brightdata_zone, query),
+        brightdata_request(client, &key, &cfg.brightdata_zone, query),
     )
     .await
     {
@@ -905,16 +1053,26 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
         }
     }
 
-    // Bright Data SERP (Google) was the provider in the old Python JARVIS.
-    // It returns parsed organic results, so there is no HTML to scrape.
-    if let Some(found) = brightdata_search(client, cfg, query).await {
-        if !found.is_empty() {
-            let result = found.join("\n");
-            if let Ok(mut cache) = cache().lock() {
-                cache.insert(query.to_string(), (Instant::now(), result.clone()));
-            }
-            return Ok(result);
+    // Tavily is the preferred provider when a key is configured; Bright Data
+    // SERP remains the fallback used by older installations.
+    if let Some(found) = tavily_search(client, cfg, query).await
+        && !found.is_empty()
+    {
+        let result = found.join("\n");
+        if let Ok(mut cache) = cache().lock() {
+            cache.insert(query.to_string(), (Instant::now(), result.clone()));
         }
+        return Ok(result);
+    }
+
+    if let Some(found) = brightdata_search(client, cfg, query).await
+        && !found.is_empty()
+    {
+        let result = found.join("\n");
+        if let Ok(mut cache) = cache().lock() {
+            cache.insert(query.to_string(), (Instant::now(), result.clone()));
+        }
+        return Ok(result);
     }
 
     let limit = Duration::from_secs(4);
@@ -2887,8 +3045,24 @@ async fn open_url(url: &str) -> Result<String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         anyhow::bail!("разрешены только http/https ссылки");
     }
-    shell_start(url).spawn().context("failed to open URL")?;
+    open_external_url(url).await?;
     Ok(format!("Открыл {url}"))
+}
+
+/// Open an HTTP(S) URL in the user's default browser. Shared by the model
+/// `open_url` tool and the desktop source chips. Uses `explorer.exe` instead
+/// of `cmd /C start` so search-result URLs are never parsed by a shell.
+pub async fn open_external_url(url: &str) -> Result<()> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        anyhow::bail!("URL must start with http:// or https://");
+    }
+    let mut command = tokio::process::Command::new("explorer.exe");
+    command.arg(url);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command.spawn().context("failed to open URL")?;
+    Ok(())
 }
 
 async fn get_weather(client: &reqwest::Client, city: &str) -> Result<String> {
@@ -3084,11 +3258,52 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_powershell_command, html_to_text, local_playlist_track_with,
-        playlist_hints_from_context, resolve_playlist_name_from, strip_clixml, validate_http_url,
+        encode_powershell_command, extract_sources, html_to_text, local_playlist_track_with,
+        playlist_hints_from_context, resolve_playlist_name_from, strip_clixml, tavily_lines,
+        validate_http_url,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
+    use serde_json::json;
+
+    #[test]
+    fn parses_tavily_results_into_search_lines() {
+        let value = json!({
+            "results": [
+                {"title": "Rust release", "url": "https://blog.rust-lang.org/2026/01/01", "content": "Notes"},
+                {"title": "", "url": "https://ignored.example"},
+                {"title": "Other", "url": "https://example.com/page", "content": ""}
+            ]
+        });
+
+        let lines = tavily_lines(&value);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "1. Rust release - https://blog.rust-lang.org/2026/01/01\n   Notes"
+        );
+        assert_eq!(lines[1], "2. Other - https://example.com/page");
+    }
+
+    #[test]
+    fn extracts_unique_source_links_from_search_output() {
+        let output = concat!(
+            "1. Rust release notes - https://blog.rust-lang.org/2026/01/01/rust-1.90\n",
+            "   Snippet text\n",
+            "2. Duplicate - https://blog.rust-lang.org/2026/01/01/rust-1.90\n",
+            "3. Other page - https://example.com/page?q=1"
+        );
+
+        let sources = extract_sources(output);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].title, "Rust release notes");
+        assert_eq!(
+            sources[0].url,
+            "https://blog.rust-lang.org/2026/01/01/rust-1.90"
+        );
+        assert_eq!(sources[1].title, "Other page");
+        assert_eq!(sources[1].url, "https://example.com/page?q=1");
+    }
 
     fn playlists() -> Vec<LocalPlaylist> {
         vec![LocalPlaylist {

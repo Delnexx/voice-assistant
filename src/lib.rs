@@ -11,6 +11,7 @@ pub mod llm;
 pub mod mcp;
 pub mod memory;
 pub mod pc_control;
+pub mod secrets;
 pub mod stt;
 pub mod tools;
 pub mod tts;
