@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { AudioOutput, JarvisSettings } from "../lib/ipc";
+import type { AudioOutput, DownloadProgress, JarvisSettings } from "../lib/ipc";
 import { Icon } from "./Icon";
 import PageHeader from "./PageHeader";
 import ApiKeysTab from "./settings/ApiKeysTab";
@@ -26,6 +26,9 @@ export default function SettingsView({
   selectedOutput,
   outputVolume,
   ttsVolume,
+  downloading,
+  downloadProgress,
+  onDownloadModel,
   onSave,
   onNotice,
   onSelectOutput,
@@ -39,6 +42,9 @@ export default function SettingsView({
   selectedOutput: string;
   outputVolume: number;
   ttsVolume: number;
+  downloading: string | null;
+  downloadProgress: Record<string, DownloadProgress>;
+  onDownloadModel: (id: string) => void;
   onSave: (settings: JarvisSettings) => Promise<void>;
   onNotice: (message: string) => void;
   onSelectOutput: (id: string) => void;
@@ -74,7 +80,14 @@ export default function SettingsView({
         </div>
 
         {tab === "models" && (
-          <ModelsTab settings={settings} onSave={onSave} onNotice={onNotice} />
+          <ModelsTab
+            settings={settings}
+            downloading={downloading}
+            downloadProgress={downloadProgress}
+            onDownloadModel={onDownloadModel}
+            onSave={onSave}
+            onNotice={onNotice}
+          />
         )}
         {tab === "sound" && (
           <SoundTab

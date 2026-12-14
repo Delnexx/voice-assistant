@@ -1,5 +1,7 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -107,18 +109,23 @@ impl LlmProvider {
         }
     }
 
-    pub fn from_id(value: &str) -> Self {
+    pub fn from_id_checked(value: &str) -> Option<Self> {
         match value.trim().to_lowercase().as_str() {
-            "openai" => LlmProvider::Openai,
-            "openrouter" => LlmProvider::Openrouter,
-            "groq" => LlmProvider::Groq,
-            "deepseek" => LlmProvider::Deepseek,
-            "gemini" | "google" => LlmProvider::Gemini,
-            "anthropic" | "claude" => LlmProvider::Anthropic,
-            "ollama" | "lmstudio" | "lm_studio" | "local" => LlmProvider::Ollama,
-            "custom" => LlmProvider::Custom,
-            _ => LlmProvider::Opencode,
+            "opencode" | "opencode_go" | "opencode-go" => Some(LlmProvider::Opencode),
+            "openai" => Some(LlmProvider::Openai),
+            "openrouter" => Some(LlmProvider::Openrouter),
+            "groq" => Some(LlmProvider::Groq),
+            "deepseek" => Some(LlmProvider::Deepseek),
+            "gemini" | "google" => Some(LlmProvider::Gemini),
+            "anthropic" | "claude" => Some(LlmProvider::Anthropic),
+            "ollama" | "lmstudio" | "lm_studio" | "local" => Some(LlmProvider::Ollama),
+            "custom" => Some(LlmProvider::Custom),
+            _ => None,
         }
+    }
+
+    pub fn from_id(value: &str) -> Self {
+        Self::from_id_checked(value).unwrap_or(LlmProvider::Opencode)
     }
 
     pub fn default_base_url(self) -> &'static str {
@@ -260,25 +267,49 @@ impl Settings {
         Ok(Some(settings.normalized()))
     }
 
-    /// Atomic temp-file + rename write. The destination is replaced only after
-    /// the full JSON payload has been flushed to disk.
+    /// Atomic temp-file + rename write. Saves are serialized per process and
+    /// every writer uses a unique temp file in the destination directory. The
+    /// destination is replaced only after the payload is fully flushed and
+    /// synced, so a failed write can never delete the previous settings.
     pub fn save(&self, path: &Path) -> Result<()> {
+        static SAVE_LOCK: Mutex<()> = Mutex::new(());
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+        let _guard = SAVE_LOCK
+            .lock()
+            .map_err(|_| anyhow::anyhow!("settings save lock poisoned"))?;
         let settings = self.clone().normalized();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let temp = path.with_extension("json.part");
+
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("settings.json");
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp =
+            path.with_file_name(format!("{file_name}.{}.{sequence}.tmp", std::process::id()));
         let payload = serde_json::to_vec_pretty(&settings).context("serialize settings")?;
-        std::fs::write(&temp, payload)
-            .with_context(|| format!("failed to write {}", temp.display()))?;
-        if path.exists() {
-            std::fs::remove_file(path)
-                .with_context(|| format!("failed to replace {}", path.display()))?;
+        let write_result = (|| -> Result<()> {
+            let mut file = std::fs::File::create(&temp)
+                .with_context(|| format!("failed to create {}", temp.display()))?;
+            file.write_all(&payload)
+                .with_context(|| format!("failed to write {}", temp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("failed to sync {}", temp.display()))?;
+            drop(file);
+            std::fs::rename(&temp, path)
+                .with_context(|| format!("failed to store {}", path.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
-        std::fs::rename(&temp, path)
-            .with_context(|| format!("failed to store {}", path.display()))?;
-        Ok(())
+        write_result
     }
 
     pub fn normalized(mut self) -> Self {
@@ -372,7 +403,7 @@ impl Settings {
                 mode: cfg.stt_mode,
                 local_model: if cfg.stt_engine == "parakeet" {
                     "parakeet".to_string()
-                } else if cfg.stt_engine == "gigaam" {
+                } else if is_gigaam_model(&cfg.stt_engine) {
                     "gigaam".to_string()
                 } else {
                     "qwen".to_string()
@@ -462,7 +493,46 @@ fn normalize_tts_api_base(raw: Option<&str>, default: &str) -> String {
     normalize_stt_api_base(raw, default)
 }
 
-fn infer_llm_provider(base_url: &str) -> LlmProvider {
+/// Resolve `LLM_PROVIDER` from an optional raw value. An explicit non-empty
+/// provider always wins; the base URL is only used when the variable is unset,
+/// empty, or not recognized.
+pub fn resolve_llm_provider(raw_provider: Option<&str>, base_url: &str) -> LlmProvider {
+    raw_provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(LlmProvider::from_id_checked)
+        .unwrap_or_else(|| infer_llm_provider(base_url))
+}
+
+fn is_gigaam_model(value: &str) -> bool {
+    matches!(
+        value.trim().to_lowercase().as_str(),
+        "gigaam" | "gigaam_v4" | "gigaam-v4" | "gigaam4"
+    )
+}
+
+fn resolve_vision_api_key(explicit: Option<&str>, llm_key: &str) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(llm_key)
+        .to_string()
+}
+
+fn resolve_parakeet_dir(
+    current: PathBuf,
+    packaged: PathBuf,
+    packaged_exists: bool,
+    env_explicit: bool,
+) -> PathBuf {
+    if packaged_exists || !env_explicit {
+        packaged
+    } else {
+        current
+    }
+}
+
+pub fn infer_llm_provider(base_url: &str) -> LlmProvider {
     let lower = base_url.to_lowercase();
     if lower.contains("anthropic") {
         LlmProvider::Anthropic
@@ -597,13 +667,8 @@ impl Config {
             opencode_url.as_deref(),
             LlmProvider::Opencode.default_base_url(),
         );
-        let llm_provider = match std::env::var("LLM_PROVIDER")
-            .ok()
-            .map(|value| LlmProvider::from_id(&value))
-        {
-            Some(provider) if !matches!(provider, LlmProvider::Opencode) => provider,
-            _ => infer_llm_provider(&env_base_url),
-        };
+        let llm_provider =
+            resolve_llm_provider(std::env::var("LLM_PROVIDER").ok().as_deref(), &env_base_url);
         let base_url = pick_string(
             llm_url.as_deref(),
             opencode_url.as_deref(),
@@ -853,7 +918,11 @@ impl Config {
             settings.llm.base_url.trim_end_matches('/').to_string()
         };
         self.base_url = base_url;
-        if !settings.llm.model.trim().is_empty() {
+        if settings.llm.provider == LlmProvider::Custom {
+            // An explicitly empty custom model must clear the previous model
+            // instead of silently keeping a provider that is no longer active.
+            self.model = settings.llm.model.trim().to_string();
+        } else if !settings.llm.model.trim().is_empty() {
             self.model = settings.llm.model.trim().to_string();
         }
 
@@ -917,7 +986,17 @@ impl Config {
         if gigaam.exists() {
             self.gigaam_model = gigaam;
         }
-        self.parakeet_dir = model_dir("stt").join("parakeet-tdt-0.6b-v3-int8");
+        let parakeet = model_dir("stt").join("parakeet-tdt-0.6b-v3-int8");
+        let parakeet_exists = crate::models::parakeet_ready(&parakeet);
+        let parakeet_explicit = std::env::var("PARAKEET_DIR")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        self.parakeet_dir = resolve_parakeet_dir(
+            self.parakeet_dir.clone(),
+            parakeet,
+            parakeet_exists,
+            parakeet_explicit,
+        );
         let piper_ru = model_dir("tts").join("piper/ru_RU-irina-medium.onnx");
         if piper_ru.exists() {
             self.piper_voice = piper_ru;
@@ -932,11 +1011,9 @@ impl Config {
         self.api_key = self.provider_key(self.llm_provider.as_str(), KeyUse::Llm);
         self.stt_api_key = self.provider_key(&self.stt_api_provider, KeyUse::Stt);
         self.tts_api_key = self.provider_key(&self.tts_api_provider, KeyUse::Tts);
-        self.vision_api_key = pick_string(
-            Some(self.api_key.as_str()),
-            Some(self.vision_api_key.as_str()),
-            "",
-        );
+        let explicit_vision = std::env::var("VISION_API_KEY").ok();
+        self.vision_api_key =
+            resolve_vision_api_key(explicit_vision.as_deref(), self.api_key.as_str());
     }
 
     fn provider_key(&self, provider: &str, usage: KeyUse) -> String {
@@ -1728,6 +1805,131 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         assert!(Settings::load(&path).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_save_supports_bare_filename_and_replaces_existing() {
+        let name = format!(
+            "jarvis-settings-bare-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        );
+        let path = PathBuf::from(&name);
+        let mut first = Settings::default();
+        first.llm.model = "first-model".to_string();
+        first.save(&path).unwrap();
+        let mut second = first.clone();
+        second.llm.model = "second-model".to_string();
+        second.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap().expect("settings");
+        assert_eq!(loaded.llm.model, "second-model");
+        assert!(!loaded.llm.model.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_settings_saves_leave_a_valid_complete_file() {
+        let dir = test_dir("settings-concurrent");
+        let path = dir.join("settings.json");
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut settings = Settings::default();
+                    settings.llm.model = format!("model-{index}");
+                    settings.tts.volume = index as u8;
+                    settings.save(&path).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let loaded = Settings::load(&path).unwrap().expect("settings");
+        assert!(loaded.llm.model.starts_with("model-"));
+        assert!(loaded.tts.volume <= 7);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_opencode_provider_wins_over_custom_llm_url() {
+        assert_eq!(
+            resolve_llm_provider(Some("opencode"), "https://custom.example/v1"),
+            LlmProvider::Opencode
+        );
+        assert_eq!(
+            resolve_llm_provider(Some(" openai "), "https://custom.example/v1"),
+            LlmProvider::Openai
+        );
+        assert_eq!(
+            resolve_llm_provider(None, "https://custom.example/v1"),
+            LlmProvider::Custom
+        );
+        assert_eq!(
+            resolve_llm_provider(Some("   "), "https://custom.example/v1"),
+            LlmProvider::Custom
+        );
+        assert_eq!(
+            resolve_llm_provider(Some("nonsense"), "https://api.deepseek.com/v1"),
+            LlmProvider::Deepseek
+        );
+    }
+
+    #[test]
+    fn vision_key_preserves_explicit_env_and_clears_for_keyless_provider() {
+        assert_eq!(
+            resolve_vision_api_key(Some("vision-explicit"), "llm-key"),
+            "vision-explicit"
+        );
+        assert_eq!(resolve_vision_api_key(None, "llm-key"), "llm-key");
+        assert_eq!(resolve_vision_api_key(None, ""), "");
+        assert_eq!(resolve_vision_api_key(Some("   "), "llm-key"), "llm-key");
+    }
+
+    #[test]
+    fn from_config_recognizes_all_gigaam_aliases() {
+        let mut cfg = Config::from_env().unwrap();
+        for alias in ["gigaam", "gigaam_v4", "gigaam-v4", "gigaam4"] {
+            cfg.stt_engine = alias.to_string();
+            let settings = Settings::from_config(&cfg);
+            assert_eq!(settings.stt.local_model, "gigaam", "alias {alias}");
+        }
+        cfg.stt_engine = "parakeet".to_string();
+        assert_eq!(Settings::from_config(&cfg).stt.local_model, "parakeet");
+        cfg.stt_engine = "qwen".to_string();
+        assert_eq!(Settings::from_config(&cfg).stt.local_model, "qwen");
+    }
+
+    #[test]
+    fn parakeet_path_only_moves_to_models_when_installed_or_unconfigured() {
+        let current = PathBuf::from("custom/parakeet");
+        let packaged = PathBuf::from("models/stt/parakeet");
+        assert_eq!(
+            resolve_parakeet_dir(current.clone(), packaged.clone(), true, true),
+            packaged
+        );
+        assert_eq!(
+            resolve_parakeet_dir(current.clone(), packaged.clone(), false, false),
+            packaged
+        );
+        assert_eq!(
+            resolve_parakeet_dir(current.clone(), packaged, false, true),
+            current
+        );
+    }
+
+    #[test]
+    fn custom_provider_empty_model_clears_previous_model() {
+        let mut cfg = Config::from_env().unwrap();
+        let mut settings = Settings::from_config(&cfg);
+        settings.llm.provider = LlmProvider::Custom;
+        settings.llm.base_url = "http://localhost:9999/v1".to_string();
+        settings.llm.model = String::new();
+        cfg.apply_settings(&settings);
+        assert_eq!(cfg.model, "");
     }
 
     #[test]

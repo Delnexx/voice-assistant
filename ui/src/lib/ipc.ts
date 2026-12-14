@@ -88,6 +88,7 @@ export interface InitialState {
   barge_mode: BargeMode;
   hotkey: string;
   settings: JarvisSettings;
+  tts_volume?: number;
   transcript: TranscriptEntry[];
   audio_outputs: AudioOutput[];
   audio_level: AudioLevel;
@@ -211,9 +212,35 @@ export async function listenEngine(
   handler: (event: EngineEvent) => void,
 ): Promise<UnlistenFn> {
   try {
-    return await listen<EngineEvent>("jarvis://event", (event) => handler(event.payload));
+    return await listen<unknown>("jarvis://event", (event) => {
+      const payload = event.payload;
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        typeof (payload as { type?: unknown }).type !== "string"
+      ) {
+        return;
+      }
+      handler(payload as EngineEvent);
+    });
   } catch (error) {
     console.warn("JARVIS event stream unavailable", error);
+    return () => {};
+  }
+}
+
+export async function listenSettingsChanged(
+  handler: (settings: JarvisSettings) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<unknown>("jarvis://settings-changed", (event) => {
+      const payload = event.payload;
+      if (!payload || typeof payload !== "object") return;
+      const settings = payload as Partial<JarvisSettings>;
+      if (!settings.llm || !settings.stt || !settings.tts) return;
+      handler(payload as JarvisSettings);
+    });
+  } catch {
     return () => {};
   }
 }

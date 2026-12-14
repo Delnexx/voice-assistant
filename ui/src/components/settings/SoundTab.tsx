@@ -64,10 +64,7 @@ export default function SoundTab({
                   key={output.id}
                   type="button"
                   className={`device-row ${selected ? "is-selected" : ""}`}
-                  onClick={() => {
-                    onSelectOutput(output.id);
-                    save({ preferred_output_device: output.id });
-                  }}
+                  onClick={() => onSelectOutput(output.id)}
                 >
                   <span className="min-w-0 flex-1 text-left">
                     <span className="block truncate text-[12px] text-slate-200">
