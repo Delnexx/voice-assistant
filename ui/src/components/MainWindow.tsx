@@ -68,6 +68,23 @@ function humanizeError(raw: string): string {
   ) {
     return raw.length > 180 ? `${raw.slice(0, 180)}…` : raw;
   }
+  if (
+    lower.includes("http") ||
+    lower.includes("timeout") ||
+    lower.includes("таймаут") ||
+    lower.includes("поиск") ||
+    lower.includes("search") ||
+    lower.includes("wigolo") ||
+    lower.includes("github") ||
+    lower.includes("ошибка инструмента") ||
+    lower.includes("llm") ||
+    lower.includes("turn ended")
+  ) {
+    const clean = raw.replace(/^Error:\s*/i, "").trim();
+    return `Не удалось получить ответ: ${
+      clean.length > 220 ? `${clean.slice(0, 220)}…` : clean
+    }`;
+  }
   return "Что-то пошло не так. Попробуйте ещё раз.";
 }
 
@@ -98,6 +115,37 @@ function traceForToolStarted(name?: string, detail?: string): string | null {
       return "Смотрю на экран";
     default:
       return null;
+  }
+}
+
+function summarizeToolResult(summary: string): string {
+  return summary.replace(/\s*\(\d+ms(?:[^)]*)\)\s*$/, "").trim();
+}
+
+function actionLabelForTool(name?: string): string {
+  switch (name) {
+    case "open_app":
+      return "Открываю приложение";
+    case "open_url":
+      return "Открываю сайт";
+    case "play_music":
+    case "play_playlist":
+    case "play_playlist_track":
+    case "play_set":
+      return "Включаю музыку";
+    case "spotify_control":
+    case "media_control":
+      return "Управляю воспроизведением";
+    case "audio_output":
+      return "Настраиваю звук";
+    case "window_control":
+      return "Управляю окнами";
+    case "clipboard":
+      return "Работаю с буфером обмена";
+    case "run_command":
+      return "Выполняю команду";
+    default:
+      return "Выполняю действие";
   }
 }
 
@@ -170,6 +218,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const pendingSourcesRef = useRef<SourceLink[]>([]);
   const pendingTraceRef = useRef<string[]>([]);
   const sawDeltasRef = useRef(false);
+  const busyRef = useRef(false);
   const outputTimer = useRef<number | undefined>(undefined);
   const ttsTimer = useRef<number | undefined>(undefined);
   const ttsDraggingUntil = useRef(0);
@@ -354,6 +403,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       pendingSourcesRef.current = [];
       pendingTraceRef.current = [];
       sawDeltasRef.current = false;
+      busyRef.current = false;
       setTranscript(next);
       setStreaming(false);
       setActivity(null);
@@ -387,6 +437,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         setState(next);
         setMutedState(next === "muted");
         if (next === "idle" || next === "muted") {
+          busyRef.current = false;
           setStreaming(false);
           setActivity(null);
           setDraftReply("");
@@ -395,7 +446,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           pendingTraceRef.current = [];
           sawDeltasRef.current = false;
         }
-        if (next === "thinking") setStreaming(true);
+        if (next === "thinking") {
+          busyRef.current = true;
+          setStreaming(true);
+        }
         void applyIslandMode(islandModeRef.current, next);
       } else if (event.type === "audio_level") {
         const data = event.data as { input?: number; output?: number };
@@ -412,7 +466,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           pendingSourcesRef.current = [];
           pendingTraceRef.current = [];
           sawDeltasRef.current = false;
-          setActivity(null);
+          busyRef.current = true;
+          setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
           setLiveSources([]);
           setLiveTrace([]);
           setDraftReply("");
@@ -427,9 +482,20 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           ]);
           setStreaming(true);
         }
+      } else if (event.type === "status") {
+        const data = event.data as { label?: string; detail?: string };
+        if (data.label?.trim()) {
+          busyRef.current = true;
+          setActivity({
+            label: data.label.trim(),
+            detail: data.detail?.trim() || undefined,
+          });
+          setStreaming(true);
+        }
       } else if (event.type === "assistant_delta") {
         const delta = String(event.data ?? "");
         if (delta) {
+          busyRef.current = true;
           sawDeltasRef.current = true;
           setDraftReply((current) => current + delta);
           setStreaming(true);
@@ -446,6 +512,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         pendingSourcesRef.current = [];
         pendingTraceRef.current = [];
         sawDeltasRef.current = false;
+        busyRef.current = false;
         setActivity(null);
         setLiveSources([]);
         setLiveTrace([]);
@@ -480,7 +547,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         } else if (data.name === "see_screen") {
           setActivity({ label: "Смотрю на экран", detail });
         } else if (data.name) {
-          setActivity(null);
+          setActivity({
+            label: actionLabelForTool(data.name),
+            detail: detail || "Выполняю действие…",
+          });
         }
       } else if (event.type === "tool_finished") {
         const data = event.data as {
@@ -506,17 +576,36 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
             });
             setActivity({
               label: `Нашёл ${sourceCountLabel(pendingSourcesRef.current.length)}`,
+              detail: "Изучаю источники и готовлю ответ…",
             });
           } else {
             const lower = summary.toLowerCase();
             if (lower.includes("не дал")) {
-              setActivity({ label: "Поиск не дал результатов" });
+              setActivity({
+                label: "Поиск не дал результатов",
+                detail: "Формирую ответ…",
+              });
             } else if (lower.includes("ошибка")) {
-              setActivity({ label: "Ошибка поиска" });
+              setActivity({
+                label: "Ошибка поиска",
+                detail: summarizeToolResult(summary) || "Формирую ответ…",
+              });
             } else {
-              setActivity({ label: "Проверяю результаты" });
+              setActivity({ label: "Проверяю результаты", detail: "Формирую ответ…" });
             }
           }
+        } else if (
+          data.name &&
+          !["fetch_page", "get_weather", "see_screen"].includes(data.name)
+        ) {
+          const resultSummary = summarizeToolResult(summary);
+          const failed = resultSummary.toLowerCase().includes("ошибка инструмента");
+          setActivity({
+            label: failed ? "Действие не удалось" : actionLabelForTool(data.name),
+            detail: resultSummary || "Готово",
+          });
+        } else if (data.name === "fetch_page") {
+          setActivity({ label: "Страница прочитана", detail: "Анализирую…" });
         }
       } else if (event.type === "barge_mode_changed") {
         const next = event.data as BargeMode;
@@ -529,6 +618,9 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           }
         }
       } else if (event.type === "error") {
+        const duringTurn = busyRef.current;
+        const message = humanizeError(String(event.data ?? ""));
+        busyRef.current = false;
         setActivity(null);
         setLiveSources([]);
         setLiveTrace([]);
@@ -537,7 +629,13 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         pendingSourcesRef.current = [];
         pendingTraceRef.current = [];
         sawDeltasRef.current = false;
-        showNotice(humanizeError(String(event.data ?? "")));
+        if (duringTurn) {
+          setTranscript((current) => [
+            ...current.slice(-499),
+            { role: "system", text: message, at: Date.now(), trace: undefined },
+          ]);
+        }
+        showNotice(message);
       }
     }).then((stop) => {
       if (active) unlisten = stop;
@@ -685,7 +783,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     pendingSourcesRef.current = [];
     pendingTraceRef.current = [];
     sawDeltasRef.current = false;
-    setActivity(null);
+    busyRef.current = true;
+    setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
     setLiveSources([]);
     setLiveTrace([]);
     setDraftReply("");
@@ -706,6 +805,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     pendingSourcesRef.current = [];
     pendingTraceRef.current = [];
     sawDeltasRef.current = false;
+    busyRef.current = false;
     setActivity(null);
     setLiveSources([]);
     setLiveTrace([]);

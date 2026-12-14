@@ -376,3 +376,29 @@ pub fn schemas() -> Vec<Value> {
 pub async fn call(name: &str, args: &Value) -> Option<Result<String>> {
     REGISTRY.get()?.call(name, args).await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    #[test]
+    fn spotify_mcp_script_passes_self_test() {
+        let script = Path::new("mcp_spotify.mjs");
+        assert!(
+            script.is_file(),
+            "mcp_spotify.mjs must exist in the working directory"
+        );
+        let output = Command::new("node")
+            .arg(script)
+            .arg("--self-test")
+            .output()
+            .expect("run node mcp_spotify.mjs --self-test");
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

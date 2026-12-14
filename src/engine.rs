@@ -126,6 +126,12 @@ pub enum EngineEvent {
         #[serde(default)]
         sources: Vec<SourceLink>,
     },
+    /// Current human-readable phase of the assistant (searching, analyzing,
+    /// generating an answer, running a scenario, etc.).
+    Status {
+        label: String,
+        detail: String,
+    },
     ReminderFired {
         id: i64,
         label: String,
@@ -995,6 +1001,10 @@ impl JarvisEngine {
         if !self.control.muted {
             self.set_state(AssistantState::Thinking);
         }
+        self.emit(EngineEvent::Status {
+            label: "Думаю".to_string(),
+            detail: "Понимаю запрос…".to_string(),
+        });
 
         let prompt_started = Instant::now();
         let system = system_message_for(&self.cfg);
@@ -1027,6 +1037,12 @@ impl JarvisEngine {
         let barge_signals = speak.then(|| signal_tx.clone());
 
         let scenario = self.match_scenario(&turn.text);
+        if let Some(active_scenario) = &scenario {
+            self.emit(EngineEvent::Status {
+                label: "Выполняю сценарий".to_string(),
+                detail: active_scenario.name.clone(),
+            });
+        }
         let client = self.client.clone();
         let cfg = self.cfg.clone();
         let sentence_tx = signal_tx.clone();
@@ -1076,6 +1092,7 @@ impl JarvisEngine {
             let tool_started_events = self.events.clone();
             let tool_finished_events = self.events.clone();
             let delta_events = self.events.clone();
+            let status_events = self.events.clone();
             let on_sentence = move |sentence: &str| {
                 let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
             };
@@ -1083,6 +1100,12 @@ impl JarvisEngine {
                 if !delta.is_empty() {
                     let _ = delta_events.send(EngineEvent::AssistantDelta(delta.to_string()));
                 }
+            };
+            let on_status = move |label: &str, detail: &str| {
+                let _ = status_events.send(EngineEvent::Status {
+                    label: label.to_string(),
+                    detail: detail.to_string(),
+                });
             };
             let on_tool_started = move |name: &str, detail: &str| {
                 let _ = tool_started_events.send(EngineEvent::ToolStarted {
@@ -1115,6 +1138,7 @@ impl JarvisEngine {
                 let callbacks = TurnCallbacks {
                     on_sentence: &on_sentence,
                     on_delta: &on_delta,
+                    on_status: &on_status,
                     on_tool_started: &on_tool_started,
                     on_tool_finished: &on_tool_finished,
                 };
@@ -1912,7 +1936,10 @@ async fn acquire_duck(cfg: &Config) -> Option<windows_media::AudioDuckGuard> {
 fn interrupted_text(partial: &str) -> String {
     let partial = partial.trim();
     if partial.is_empty() {
-        "Ответ прерван.".to_string()
+        // Nothing was streamed/spoken yet: suppress the "interrupted" bubble
+        // instead of polluting the dialogue when the user replaces a stalled
+        // request with a new one.
+        String::new()
     } else {
         partial.to_string()
     }

@@ -9,10 +9,6 @@
       "replacement": "GONE.Fludd"
     },
     {
-      "pattern": "(?i)\\bmatkit\\b",
-      "replacement": "madk1d"
-    },
-    {
       "pattern": "(?i)\\b21\\s+switch\\b",
       "replacement": "21 Savage"
     },

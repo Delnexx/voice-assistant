@@ -137,17 +137,36 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 - **Wigolo web search** (`KnockOutEZ/wigolo`, local-first, no API keys): in
   `auto` mode JARVIS calls a running loopback Wigolo daemon (`WIGOLO_URL`) or
   the local/npx-cached `wigolo` CLI (`WIGOLO_BIN` override, fallback
-  `npx -y wigolo@0.4.0`) before Tavily/Bright Data/DuckDuckGo. Search results
-  are normalized to `N. Title - URL` with snippets; source extraction accepts
-  ASCII/Unicode dashes so results from every provider are shown. Direct-engine
-  fallback races DuckDuckGo and Bing instead of waiting on both and never drops
-  every result through relevance filtering. Live search tests:
+  `npx -y wigolo@0.4.0`) before Tavily/Bright Data/DuckDuckGo. Loopback daemon
+  probes are capped at 200 ms so a dead port never stalls search. Search
+  results are normalized to `N. Title - URL` with snippets; source extraction
+  accepts ASCII/Unicode dashes so results from every provider are shown.
+  Direct-engine fallback races DuckDuckGo and Bing instead of waiting on both
+  and Wikipedia keeps strict relevance filtering. Only one successful
+  `web_search` result set is used per turn; a repeated search call is skipped
+  with a reminder to answer from the data already found. Live search tests:
   `cargo test --release wigolo_http_search_parses_daemon_response` and the
   ignored live checks `cargo test --release wigolo_cli_live_search_smoke -- --ignored`.
-- **Streaming UI:** raw model deltas (`AssistantDelta`) are streamed to the UI
-  immediately, so the answer appears token-by-token instead of waiting for TTS
-  playback; search queries, tool steps and source cards stay under the answer
-  and are persisted in chat history.
+- **GitHub-aware research:** for version/changelog/release/fork/GitHub queries
+  `web_search` also searches GitHub repositories (using the model's query plus
+  the original user request so project names like "водка"/vodka are preserved),
+  fetches the matching release notes (`GITHUB_TOKEN`/`GH_TOKEN` optional for
+  higher rate limits), and returns the official release body first. An
+  authoritative matching GitHub release short-circuits slower auxiliary
+  engines, so changelog requests resolve in ~1.4 s instead of timing out.
+  Search snippets include provider publication dates when available and the
+  prompt instructs the model to prefer the newest/authoritative source instead
+  of citing a stale version as the latest. Ignored live check:
+  `cargo test --release github_search_live_smoke -- --ignored`.
+- **Streaming UI:** raw model deltas (`AssistantDelta`) and explicit phase
+  events (`Status`: thinking, searching, reading a page, analyzing sources,
+  generating an answer, running a scenario) are streamed to the UI
+  immediately. The dialogue shows the active phase, tool summary and elapsed
+  seconds (with a slow-response hint after 12 s) instead of blank dots, renders
+  the answer token-by-token while TTS is still working, shows search/source
+  trace and source cards with snippets under the final answer, and appends
+  clear system error bubbles when a turn fails. Replacing a stalled turn no
+  longer adds an empty «Ответ прерван.» bubble.
 - Voice scenarios stored in settings run directly before the LLM: a trigger
   phrase executes an ordered chain of actions (open app/site, set volume,
   switch output device, close/minimize windows, run command).
@@ -162,10 +181,33 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   Controlled by `AUDIO_DUCK_ENABLED` and `AUDIO_DUCK_LEVEL`.
 - **SMTC media control** — read the current track and control play/pause,
   next/previous through the Windows Global System Media Transport Controls API.
-- **Spotify CLI** — `sp.cmd` drives search/play, playlists, playlist tracks,
-  curated sets, queue, devices, and playback control. The `play_set` tool
-  validates candidate tracks and supports artist sets, mood briefs, queue-only
-  planning, and era filters.
+- **Spotify CLI + universal resolver** — the local OAuth CLI
+  (`~/.spotify-cli/spotify.mjs`, tokens in `%APPDATA%\spotify-cli`) stores auth,
+  while the bundled MCP server calls the Spotify Web API directly for
+  search/playback. JARVIS runs the CLI with Node directly (works even when
+  `~/.spotify-cli` is not on `PATH`; `SPOTIFY_CLI_JS` overrides the script path)
+  so titles never pass through `cmd.exe` quoting.
+  - `play_music` / `mcp__spotify__play` is universal for any `Включи <X>`:
+    library/Liked Songs/recently-played priority first, then track search
+    (`type=track`, `market=from_token`, filtered matches sorted by Spotify
+    `popularity`), then artist/album (`type=artist,album`), then playlist only
+    when the user explicitly says «плейлист»/«playlist» or nothing else matched.
+  - Search queries always carry `market=from_token`; older tokens without the
+    `user-read-private` scope fall back to the user's market (`SPOTIFY_MARKET`
+    or locale/profile) instead of dropping the `market` parameter.
+  - Artist hints are parsed generically: «X — это Y», «трек X артиста Y»,
+    `X by Y`, `query` + `artist` args or the original user phrase produce
+    `track:X artist:Y` and a transliterated plain-query fallback; per-word
+    searches handle Cyrillic queries whose full phrase returns noise.
+  - Recent playback comes from the CLI `recent.json` even with an older token;
+    Liked Songs, recently-played history and user playlists are read when the
+    saved token has `user-library-read`, `user-read-recently-played` and
+    playlist scopes (re-run `sp login --client-id <ID>` once to grant them and
+    `user-read-private`, then search uses `market=from_token` directly).
+  - `play_playlist` is for explicit playlists/local context; if the model routes
+    a bare title there, the built-in tool delegates to the same universal
+    resolver. `play_set` validates candidate tracks and supports artist sets,
+    mood briefs, queue-only planning, and era filters.
 - **Spotify AI DJ over ADB** — `spotify_ai_dj_prompt` drives the real Spotify
   Android client in an emulator/device via `adb` + UIAutomator, because DJ text
   prompts are client-only. It falls back to the Spotify CLI for prompt requests
@@ -249,9 +291,19 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   `allowedTools`, and `disabled`.
 - Startup diagnostics go to stderr: `MCP <name>: N tools` on success,
   `MCP <name>: <error>` on failure.
-- `mcp.example.json` includes an optional Spotify MCP server driven by `uvx`
-  (`--from spotify-mcp spotify-mcp`). Set `SPOTIFY_CLIENT_ID` and
-  `SPOTIFY_CLIENT_SECRET` in `.env` or the shell before enabling it.
+- **Bundled Spotify CLI MCP server** — `mcp_spotify.mjs` is a zero-dependency
+  Node.js stdio server integrating the local Spotify CLI token store with the
+  Spotify Web API (no Developer app secrets needed beyond the existing
+  `sp login` token). It exposes `status`, `search`, `play`, `control`, `queue`,
+  `playlists`, `playlist`, `devices`, and `whoami` as `mcp__spotify__*` tools.
+  Point `mcp.json` at it (`"command": "node"`,
+  `"args": ["C:/path/to/jarvis-rs/mcp_spotify.mjs"]`); startup stderr then
+  prints `MCP spotify: 9 tools`. `SPOTIFY_CLI_JS` overrides the CLI script path
+  and `SPOTIFY_MARKET` optionally sets the fallback market code.
+  `node mcp_spotify.mjs --self-test` runs the offline parser/ranker tests
+  (Cyrillic, Latin, artist-hint, library-priority, step fallbacks, market and
+  popularity cases); `--test-pick "<track or artist>"` probes live selection
+  without changing playback.
 
 ### Personal overrides
 
@@ -284,8 +336,8 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `clipboard` | Read or write clipboard text. |
 | `system_info` | CPU, RAM, disks, and top processes. |
 | `see_screen` | Answer a question about the active window or screen. |
-| `play_music` | Play a track, artist, or album through Spotify. |
-| `play_playlist` | Play a named Spotify playlist. |
+| `play_music` | Universal Spotify playback: library/Liked/recent priority, track (`market=from_token`, highest popularity) -> artist/album -> playlist fallback; optional `artist`/user phrase parsing. |
+| `play_playlist` | Play an explicitly named/local Spotify playlist (bare titles delegate to the universal resolver). |
 | `play_playlist_track` | Play a specific track from a named playlist. |
 | `play_set` | Build and validate a curated Spotify set. |
 | `spotify_queue` | Add to or list the Spotify queue. |
@@ -304,6 +356,7 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `notes` | Add, list, complete, or delete voice notes. |
 | `timers` | Set timers/reminders, list them, or cancel by id. |
 | `mcp__*` | Dynamically exposed MCP server tools. |
+| `mcp__spotify__*` | Bundled Spotify CLI MCP: `status`, `search`, `play`, `control`, `queue`, `playlists`, `playlist`, `devices`, `whoami`. |
 
 ---
 
@@ -346,6 +399,7 @@ jarvis-rs/
 ├── tts_text.py             # shared Russian text normalization for TTS workers
 ├── system_prompt.txt       # live persona and tool rules
 ├── apps.json               # app alias map
+├── mcp_spotify.mjs         # zero-dependency MCP stdio wrapper for the local Spotify CLI
 ├── mcp.example.json        # MCP server configuration template
 ├── aliases.example.json    # ASR/playlist override template
 ├── pc_map.example.json     # personal PC map template
@@ -734,6 +788,9 @@ sentences when available.
 | `ADB_SERIAL` | empty | Device serial for ADB. |
 | `WIGOLO_URL` | `http://127.0.0.1:3333` | Optional running Wigolo REST daemon URL; tried before the CLI. |
 | `WIGOLO_BIN` | empty | Optional path to Wigolo CLI binary/script; otherwise local/npx-cached install or `npx -y wigolo@0.4.0` is used. |
+| `GITHUB_TOKEN` / `GH_TOKEN` | empty | Optional GitHub token for release/changelog lookups; raises GitHub API rate limits without being logged. |
+| `SPOTIFY_CLI_JS` | `%USERPROFILE%\.spotify-cli\spotify.mjs` | Optional override for the Spotify CLI script used by built-in tools and `mcp_spotify.mjs`. |
+| `SPOTIFY_MARKET` | empty | Optional two-letter market fallback for Spotify search when the saved token lacks `user-read-private`; results prefer `market=from_token` first. |
 | `TAVILY_API_KEY` | empty | Optional Tavily search key; when set, Tavily is tried before Bright Data. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_ZONE` | `serp_api1` | Bright Data zone. |
@@ -780,12 +837,10 @@ Example `mcp.json`:
       "disabled": false
     },
     "spotify": {
-      "command": "uvx",
-      "args": ["--from", "spotify-mcp", "spotify-mcp"],
-      "env": {
-        "SPOTIFY_CLIENT_ID": "${SPOTIFY_CLIENT_ID}",
-        "SPOTIFY_CLIENT_SECRET": "${SPOTIFY_CLIENT_SECRET}"
-      }
+      "command": "node",
+      "args": ["C:/path/to/jarvis-rs/mcp_spotify.mjs"],
+      "startupTimeoutSecs": 20,
+      "callTimeoutSecs": 60
     }
   }
 }
@@ -840,12 +895,14 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 132 tests). Four
-`#[ignore]` tests require live hardware and are not part of CI:
+`cargo test --release` runs the unit suite (currently 181 tests). Seven
+`#[ignore]` tests require live hardware/network and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
 - live desktop capture (`vision`);
-- live WASAPI ducking against active sessions (`windows_media`).
+- live WASAPI ducking against active sessions (`windows_media`);
+- live search smokes (`wigolo_cli_live_search_smoke`,
+  `web_search_live_smoke`, `github_search_live_smoke`).
 
 Run ignored tests explicitly with:
 
@@ -880,7 +937,9 @@ In the live loop, verify:
   cleanly only with healthy loopback and after `BARGE_WARMUP_MS`;
 - `переведи звук на колонки` matches on the first round, rebuilds TTS/loopback,
   and speaks from the new device;
-- Spotify playlist/track/set/queue behavior;
+- Spotify playlist/track/set/queue behavior, including Cyrillic/Latin titles,
+  artist hints, library priority, and the `MCP spotify: 9 tools` startup line;
+- MCP Spotify status/search/play/control calls and absence of `MCP spotify:` errors;
 - web search for fresh facts;
 - `open_app`, `window_control`, `clipboard`, and `system_info`;
 - `pc_map` overview/windows/monitors/apps/folders/macros;
