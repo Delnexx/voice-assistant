@@ -285,6 +285,7 @@ export default function SoundTab({
               </div>
             </div>
             <SegmentedControl
+              wide
               value={settings.input.activation_mode}
               options={activationOptions}
               ariaLabel="Способ активации"

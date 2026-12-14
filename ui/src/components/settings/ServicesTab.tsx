@@ -265,8 +265,9 @@ export default function ServicesTab({
               <div>
                 <h2 className="card-title">Поиск в интернете и погода</h2>
                 <p className="card-desc">
-                  Свежие факты, новости и погода. Встроенный DuckDuckGo работает без
-                  ключей, Tavily подключается при наличии API-ключа.
+                  Свежие факты, новости и погода. Локальный движок Wigolo и встроенный
+                  DuckDuckGo работают без ключей, Tavily подключается при наличии
+                  API-ключа.
                 </p>
               </div>
             </div>
@@ -288,7 +289,8 @@ export default function ServicesTab({
                   })
                 }
               >
-                <option value="auto">Авто: Tavily → Bright Data → DuckDuckGo</option>
+                <option value="auto">Авто: Wigolo → Tavily → DuckDuckGo</option>
+                <option value="wigolo">Wigolo — локальный движок без ключей</option>
                 <option value="duckduckgo">Встроенный DuckDuckGo (без ключей)</option>
                 <option value="tavily">Сначала Tavily</option>
               </select>

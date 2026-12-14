@@ -74,11 +74,15 @@ pub struct Call {
 /// invoked from the async turn loop but must stay cheap and non-blocking.
 pub struct TurnCallbacks<'a> {
     pub on_sentence: &'a (dyn Fn(&str) + Send + Sync),
+    /// Raw streaming text deltas for immediate UI display (before sentence
+    /// splitting/TTS).
+    pub on_delta: &'a (dyn Fn(&str) + Send + Sync),
     pub on_tool_started: &'a (dyn Fn(&str, &str) + Send + Sync),
     pub on_tool_finished: &'a (dyn Fn(&str, &str, &[tools::SourceLink]) + Send + Sync),
 }
 
 fn noop_sentence(_: &str) {}
+fn noop_delta(_: &str) {}
 fn noop_tool_started(_: &str, _: &str) {}
 fn noop_tool_finished(_: &str, _: &str, _: &[tools::SourceLink]) {}
 
@@ -105,6 +109,7 @@ impl TurnCallbacks<'static> {
     pub fn noop() -> Self {
         TurnCallbacks {
             on_sentence: &noop_sentence,
+            on_delta: &noop_delta,
             on_tool_started: &noop_tool_started,
             on_tool_finished: &noop_tool_finished,
         }
@@ -264,6 +269,7 @@ pub async fn run_turn(
 ) -> Result<String> {
     let callbacks = TurnCallbacks {
         on_sentence: say,
+        on_delta: &noop_delta,
         on_tool_started: &noop_tool_started,
         on_tool_finished: &noop_tool_finished,
     };
@@ -573,6 +579,7 @@ pub async fn run_turn_with_metrics(
             cfg,
             history,
             callbacks.on_sentence,
+            callbacks.on_delta,
             interrupted,
             StreamSettings {
                 mode,
@@ -1004,6 +1011,7 @@ async fn stream_anthropic_once(
     cfg: &Config,
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
+    on_delta: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
@@ -1087,6 +1095,7 @@ async fn stream_anthropic_once(
                         if ttft_ms.is_none() {
                             ttft_ms = Some(request_started.elapsed().as_millis() as u64);
                         }
+                        on_delta(text);
                         content.push_str(text);
                         splitter.push(text, &say_timed);
                     }
@@ -1102,6 +1111,7 @@ async fn stream_anthropic_once(
                                 if ttft_ms.is_none() {
                                     ttft_ms = Some(request_started.elapsed().as_millis() as u64);
                                 }
+                                on_delta(text);
                                 content.push_str(text);
                                 splitter.push(text, &say_timed);
                             }
@@ -1338,11 +1348,13 @@ async fn stream_once(
     cfg: &Config,
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
+    on_delta: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
     if cfg.llm_provider == LlmProvider::Anthropic {
-        return stream_anthropic_once(client, cfg, history, say, interrupted, settings).await;
+        return stream_anthropic_once(client, cfg, history, say, on_delta, interrupted, settings)
+            .await;
     }
     let round_started = Instant::now();
     let reasoning_effort = match cfg.llm_provider {
@@ -1442,6 +1454,9 @@ async fn stream_once(
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() && ttft_ms.is_none() {
                     ttft_ms = Some(request_started.elapsed().as_millis() as u64);
+                }
+                if !text.is_empty() {
+                    on_delta(text);
                 }
                 content.push_str(text);
                 splitter.push(text, &say_timed);

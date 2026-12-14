@@ -104,6 +104,9 @@ pub enum EngineEvent {
         attachments: Vec<String>,
     },
     AssistantSentence(String),
+    /// Raw answer text delta for immediate UI rendering while the model and
+    /// TTS are still working.
+    AssistantDelta(String),
     AssistantReply {
         text: String,
         llm_ttft_ms: u64,
@@ -486,6 +489,7 @@ impl JarvisEngine {
         audio::reset_audio_levels();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            .tcp_nodelay(true)
             .build()?;
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -1031,6 +1035,7 @@ impl JarvisEngine {
         let join = if let Some(scenario) = scenario {
             let history = task_history;
             let user_text = turn.text.clone();
+            let delta_events = self.events.clone();
             tokio::spawn(async move {
                 let mut outputs = Vec::new();
                 for action in &scenario.actions {
@@ -1056,6 +1061,7 @@ impl JarvisEngine {
                         scenario.actions.len()
                     )
                 };
+                let _ = delta_events.send(EngineEvent::AssistantDelta(reply.clone()));
                 let _ = sentence_tx.send(TurnSignal::Sentence(reply.clone()));
                 let mut history = history;
                 history.push(json!({"role": "user", "content": user_text}));
@@ -1069,8 +1075,14 @@ impl JarvisEngine {
         } else {
             let tool_started_events = self.events.clone();
             let tool_finished_events = self.events.clone();
+            let delta_events = self.events.clone();
             let on_sentence = move |sentence: &str| {
                 let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
+            };
+            let on_delta = move |delta: &str| {
+                if !delta.is_empty() {
+                    let _ = delta_events.send(EngineEvent::AssistantDelta(delta.to_string()));
+                }
             };
             let on_tool_started = move |name: &str, detail: &str| {
                 let _ = tool_started_events.send(EngineEvent::ToolStarted {
@@ -1102,6 +1114,7 @@ impl JarvisEngine {
                 history.push(json!({"role": "user", "content": content}));
                 let callbacks = TurnCallbacks {
                     on_sentence: &on_sentence,
+                    on_delta: &on_delta,
                     on_tool_started: &on_tool_started,
                     on_tool_finished: &on_tool_finished,
                 };

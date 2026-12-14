@@ -131,9 +131,23 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   JARVIS-style, friendly), a custom prompt block, and a voice-conciseness
   instruction that also tightens the spoken sentence/character budget.
 - Services toggles gate built-in tools at runtime: screen vision, long-term
-  memory (with view/clear UI), web search/weather (auto/Tavily/DuckDuckGo),
-  clipboard access, timers/reminders/media controls, and shell commands
-  (`safe` blocklist mode or `confirm` mode with an in-app confirmation dialog).
+  memory (with view/clear UI), web search/weather, clipboard access,
+  timers/reminders/media controls, and shell commands (`safe` blocklist mode or
+  `confirm` mode with an in-app confirmation dialog).
+- **Wigolo web search** (`KnockOutEZ/wigolo`, local-first, no API keys): in
+  `auto` mode JARVIS calls a running loopback Wigolo daemon (`WIGOLO_URL`) or
+  the local/npx-cached `wigolo` CLI (`WIGOLO_BIN` override, fallback
+  `npx -y wigolo@0.4.0`) before Tavily/Bright Data/DuckDuckGo. Search results
+  are normalized to `N. Title - URL` with snippets; source extraction accepts
+  ASCII/Unicode dashes so results from every provider are shown. Direct-engine
+  fallback races DuckDuckGo and Bing instead of waiting on both and never drops
+  every result through relevance filtering. Live search tests:
+  `cargo test --release wigolo_http_search_parses_daemon_response` and the
+  ignored live checks `cargo test --release wigolo_cli_live_search_smoke -- --ignored`.
+- **Streaming UI:** raw model deltas (`AssistantDelta`) are streamed to the UI
+  immediately, so the answer appears token-by-token instead of waiting for TTS
+  playback; search queries, tool steps and source cards stay under the answer
+  and are persisted in chat history.
 - Voice scenarios stored in settings run directly before the LLM: a trigger
   phrase executes an ordered chain of actions (open app/site, set volume,
   switch output device, close/minimize windows, run command).
@@ -718,6 +732,8 @@ sentences when available.
 | `JARVIS_TOOL_ROOT` | `%USERPROFILE%` | Root for file and shell tools. |
 | `ADB_BIN` | `adb` | ADB executable. |
 | `ADB_SERIAL` | empty | Device serial for ADB. |
+| `WIGOLO_URL` | `http://127.0.0.1:3333` | Optional running Wigolo REST daemon URL; tried before the CLI. |
+| `WIGOLO_BIN` | empty | Optional path to Wigolo CLI binary/script; otherwise local/npx-cached install or `npx -y wigolo@0.4.0` is used. |
 | `TAVILY_API_KEY` | empty | Optional Tavily search key; when set, Tavily is tried before Bright Data. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_ZONE` | `serp_api1` | Bright Data zone. |

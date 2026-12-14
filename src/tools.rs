@@ -903,6 +903,26 @@ fn tavily_lines(value: &Value) -> Vec<String> {
     out
 }
 
+/// Providers separate `Title` and `URL` with a dash. Older/other providers
+/// use an em/en dash (UTF-8) rather than the ASCII hyphen, so split on any of
+/// them; otherwise valid results were shown as "nothing found".
+fn split_result_line(line: &str) -> Option<(&str, &str)> {
+    for separator in [" - http", " — http", " – http"] {
+        if let Some(position) = line.rfind(separator) {
+            let url_start = position + separator.len() - 4;
+            let url = line[url_start..].trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                continue;
+            }
+            let Some(url) = url.split_whitespace().next() else {
+                continue;
+            };
+            return Some((line[..position].trim(), url));
+        }
+    }
+    None
+}
+
 /// Search results from every provider use the same `N. Title - URL` line
 /// format with an optional indented snippet line, so the UI can show live
 /// source previews while the model is still thinking.
@@ -916,14 +936,7 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
         let raw_line = lines[index];
         index += 1;
         let line = raw_line.trim();
-        let Some(position) = line.rfind(" - http") else {
-            continue;
-        };
-        let url = line[position + 3..].trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            continue;
-        }
-        let Some(url) = url.split_whitespace().next() else {
+        let Some((title_part, url)) = split_result_line(line) else {
             continue;
         };
         let url = url.to_string();
@@ -931,7 +944,7 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
             continue;
         }
 
-        let mut title = line[..position].trim();
+        let mut title = title_part;
         if let Some(dot) = title.find(". ")
             && title[..dot].chars().all(|c| c.is_ascii_digit())
         {
@@ -941,7 +954,7 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
         if let Some(next) = lines.get(index) {
             let trimmed = next.trim();
             if !trimmed.is_empty()
-                && !trimmed.contains(" - http")
+                && split_result_line(trimmed).is_none()
                 && (next.starts_with(' ') || next.starts_with('\t'))
             {
                 snippet = trimmed.chars().take(240).collect();
@@ -963,6 +976,247 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
     }
 
     sources
+}
+
+/// Wigolo (https://github.com/KnockOutEZ/wigolo) local-first search engine.
+/// Prefer a running REST daemon on loopback, then the local CLI/script or the
+/// cached/`npx` npm package. Output is normalized to the same `N. Title - URL`
+/// format used by all other providers.
+fn wigolo_lines(value: &Value) -> Vec<String> {
+    let Some(items) = value.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(8) {
+        let title = item["title"].as_str().unwrap_or("").trim();
+        let url = item["url"].as_str().unwrap_or("").trim();
+        if title.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let snippet = item["snippet"]
+            .as_str()
+            .or_else(|| item["excerpt"].as_str())
+            .unwrap_or("")
+            .trim();
+        let mut line = format!("{}. {} - {}", out.len() + 1, title, url);
+        if !snippet.is_empty() {
+            line.push_str(&format!("\n   {}", truncate(snippet, 260)));
+        }
+        out.push(line);
+    }
+    out
+}
+
+async fn wigolo_search_http(
+    client: &reqwest::Client,
+    base_url: &str,
+    query: &str,
+) -> Result<Vec<String>> {
+    let url = format!("{}/v1/search", base_url.trim_end_matches('/'));
+    let response = client
+        .post(&url)
+        .timeout(Duration::from_secs(12))
+        .json(&json!({
+            "query": query,
+            "max_results": 6,
+            "search_depth": "fast"
+        }))
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("wigolo HTTP {status}: {}", truncate(&text, 200));
+    }
+    let value: Value = serde_json::from_str(&text).context("wigolo: invalid JSON response")?;
+    Ok(wigolo_lines(&value))
+}
+
+fn wigolo_script_from_bin(raw: &str) -> Option<(String, Vec<String>)> {
+    let path = PathBuf::from(raw);
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+        return Some(("node".to_string(), vec![path.to_string_lossy().to_string()]));
+    }
+    if ext == "cmd" || ext == "bat" {
+        // npx/npm shims live in node_modules/.bin; resolve the real script so
+        // queries with spaces/quotes never pass through cmd.exe parsing.
+        if let Some(bin_dir) = path.parent()
+            && let Some(node_modules) = bin_dir.parent()
+        {
+            let script = node_modules.join("wigolo").join("dist").join("index.js");
+            if script.is_file() {
+                return Some((
+                    "node".to_string(),
+                    vec![script.to_string_lossy().to_string()],
+                ));
+            }
+        }
+        return None;
+    }
+    if path.is_file() {
+        return Some((path.to_string_lossy().to_string(), Vec::new()));
+    }
+    None
+}
+
+fn npx_cache_wigolo_scripts() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut roots = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("npm-cache").join("_npx"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(roaming).join("npm-cache").join("_npx"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        roots.push(PathBuf::from(profile).join(".npm").join("_npx"));
+    }
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let script = entry
+                .path()
+                .join("node_modules")
+                .join("wigolo")
+                .join("dist")
+                .join("index.js");
+            if script.is_file() {
+                found.push(script);
+            }
+        }
+    }
+    found.sort_by_key(|path| {
+        std::cmp::Reverse(path.metadata().and_then(|meta| meta.modified()).ok())
+    });
+    found
+}
+
+fn resolve_wigolo_cli(cfg: &Config) -> Option<(String, Vec<String>)> {
+    if let Some(raw) = cfg.wigolo_bin.as_deref()
+        && let Some(resolved) = wigolo_script_from_bin(raw)
+    {
+        return Some(resolved);
+    }
+    let mut scripts = Vec::new();
+    let mut roots = vec![
+        PathBuf::from("."),
+        crate::config::app_dir(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from(".")),
+    ];
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    for root in roots {
+        scripts.push(
+            root.join("node_modules")
+                .join("wigolo")
+                .join("dist")
+                .join("index.js"),
+        );
+        scripts.push(
+            root.join("tools")
+                .join("wigolo")
+                .join("node_modules")
+                .join("wigolo")
+                .join("dist")
+                .join("index.js"),
+        );
+    }
+    scripts.extend(npx_cache_wigolo_scripts());
+    for script in scripts {
+        if script.is_file() {
+            return Some((
+                "node".to_string(),
+                vec![script.to_string_lossy().to_string()],
+            ));
+        }
+    }
+    // Fallback: `npx -y wigolo@0.4.0` (requires Node >= 22 on PATH).
+    Some((
+        "npx.cmd".to_string(),
+        vec!["--yes".to_string(), "wigolo@0.4.0".to_string()],
+    ))
+}
+
+async fn wigolo_search_cli(cfg: &Config, query: &str) -> Result<Vec<String>> {
+    let (program, mut args) = resolve_wigolo_cli(cfg).ok_or_else(|| {
+        anyhow::anyhow!("wigolo CLI не найден; установите Node.js 22+ или задайте WIGOLO_BIN")
+    })?;
+    args.extend([
+        "search".to_string(),
+        query.to_string(),
+        "--max-results=6".to_string(),
+        "--json".to_string(),
+    ]);
+    let mut command = tokio::process::Command::new(&program);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("WIGOLO_TELEMETRY", "0");
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let child = command
+        .spawn()
+        .with_context(|| format!("не удалось запустить wigolo ({program})"))?;
+    let output = match tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await
+    {
+        Ok(result) => result.context("wigolo: ошибка процесса")?,
+        Err(_) => anyhow::bail!("wigolo: таймаут 20 с"),
+    };
+    let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        format!(
+            "wigolo: некорректный JSON (exit={}, stderr={})",
+            output.status,
+            truncate(stderr.trim(), 240)
+        )
+    })?;
+    let lines = wigolo_lines(&value);
+    if lines.is_empty() {
+        let status = value["status"].as_str().unwrap_or("");
+        let reason = value["reason"].as_str().unwrap_or("");
+        if !status.is_empty() || !reason.is_empty() {
+            anyhow::bail!("wigolo: status={status} {reason}");
+        }
+    }
+    Ok(lines)
+}
+
+async fn wigolo_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Result<Vec<String>> {
+    if !cfg.wigolo_url.trim().is_empty() {
+        match wigolo_search_http(client, &cfg.wigolo_url, query).await {
+            Ok(lines) if !lines.is_empty() => return Ok(lines),
+            Ok(_) => {}
+            Err(err) => {
+                if cfg.debug {
+                    eprintln!("wigolo daemon: {err}");
+                }
+            }
+        }
+    }
+    let started = Instant::now();
+    let lines = wigolo_search_cli(cfg, query).await?;
+    if cfg.debug {
+        eprintln!(
+            "wigolo cli: {} results in {}ms",
+            lines.len(),
+            started.elapsed().as_millis()
+        );
+    }
+    Ok(lines)
 }
 
 async fn brightdata_search(
@@ -1132,30 +1386,54 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
         }
     }
 
-    // Tavily is the preferred provider when a key is configured; Bright Data
-    // SERP remains the fallback used by older installations. Users can force
-    // the built-in DuckDuckGo path or restrict search to Tavily in Services.
     let search_mode = cfg.app_settings.services.search_mode.as_str();
-    if search_mode != "duckduckgo"
-        && let Some(found) = tavily_search(client, cfg, query).await
-        && !found.is_empty()
-    {
-        let result = found.join("\n");
+    let cache_and_return = |result: String| -> Result<String> {
         if let Ok(mut cache) = cache().lock() {
             cache.insert(query.to_string(), (Instant::now(), result.clone()));
         }
-        return Ok(result);
+        Ok(result)
+    };
+
+    // Wigolo runs on the user's machine, fans out to many engines in parallel
+    // and needs no API key. It is the preferred backend in auto/wigolo modes.
+    if matches!(search_mode, "auto" | "wigolo") {
+        match tokio::time::timeout(Duration::from_secs(18), wigolo_search(client, cfg, query)).await
+        {
+            Ok(Ok(found)) if !found.is_empty() => {
+                return cache_and_return(found.join("\n"));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                if cfg.debug {
+                    eprintln!("wigolo: {err}");
+                }
+            }
+            Err(_) => eprintln!("wigolo: таймаут 18 с, переключаюсь на резервный поиск"),
+        }
     }
 
-    if search_mode == "auto"
-        && let Some(found) = brightdata_search(client, cfg, query).await
-        && !found.is_empty()
-    {
-        let result = found.join("\n");
-        if let Ok(mut cache) = cache().lock() {
-            cache.insert(query.to_string(), (Instant::now(), result.clone()));
+    // Paid providers only when explicitly requested or in auto fallback.
+    // Tavily and Bright Data run concurrently so one slow/blocked provider
+    // cannot add a full timeout before the next fallback.
+    if search_mode != "duckduckgo" && search_mode != "wigolo" {
+        let (tavily, brightdata) = if search_mode == "auto" {
+            tokio::join!(
+                tavily_search(client, cfg, query),
+                brightdata_search(client, cfg, query)
+            )
+        } else {
+            (tavily_search(client, cfg, query).await, None)
+        };
+        if let Some(found) = tavily
+            && !found.is_empty()
+        {
+            return cache_and_return(found.join("\n"));
         }
-        return Ok(result);
+        if let Some(found) = brightdata
+            && !found.is_empty()
+        {
+            return cache_and_return(found.join("\n"));
+        }
     }
 
     let limit = Duration::from_secs(4);
@@ -1181,33 +1459,31 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
 
     let mut lines = Vec::new();
 
-    // News queries go to Google News first, everything else starts with the
-    // two general engines running in parallel. Google News returns Russian
-    // headlines even for English queries, so it is not relevance-filtered.
+    // News queries go to Google News first, everything else races the two
+    // general engines and takes whichever returns useful results first.
     if newsy {
-        if let Ok(Ok(found)) = tokio::time::timeout(limit, gnews_search(client, query)).await {
+        if let Ok(Ok(found)) =
+            tokio::time::timeout(Duration::from_secs(3), gnews_search(client, query)).await
+        {
             lines.extend(found);
         }
     }
 
     if lines.is_empty() {
-        let (ddg, bing) = tokio::join!(
-            tokio::time::timeout(limit, ddg_search(client, query)),
-            tokio::time::timeout(limit, bing_search(client, query)),
-        );
-
-        if let Ok(Ok(found)) = ddg {
-            lines.extend(filter_relevant(query, found));
-        }
-        if lines.is_empty() {
-            if let Ok(Ok(found)) = bing {
-                lines.extend(filter_relevant(query, found));
-            }
+        if let Ok(Some(found)) = tokio::time::timeout(
+            limit,
+            first_results(ddg_search(client, query), bing_search(client, query)),
+        )
+        .await
+        {
+            lines.extend(filter_or_keep(query, found));
         }
     }
 
     if lines.is_empty() && !newsy {
-        if let Ok(Ok(found)) = tokio::time::timeout(limit, gnews_search(client, query)).await {
+        if let Ok(Ok(found)) =
+            tokio::time::timeout(Duration::from_secs(3), gnews_search(client, query)).await
+        {
             lines.extend(found);
         }
     }
@@ -1215,8 +1491,10 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
     // Wikipedia only for encyclopedic questions: for game patches it happily
     // returns things like "Корсаков (город)".
     if lines.is_empty() && !skip_wiki && !newsy {
-        if let Ok(Ok(found)) = tokio::time::timeout(limit, wikipedia_search(client, query)).await {
-            lines.extend(filter_relevant(query, found));
+        if let Ok(Ok(found)) =
+            tokio::time::timeout(Duration::from_secs(3), wikipedia_search(client, query)).await
+        {
+            lines.extend(filter_or_keep(query, found));
         }
     }
 
@@ -1226,32 +1504,74 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
         return Ok("Поиск не дал релевантных результатов.".to_string());
     }
 
-    let result = lines.join("\n");
-    if let Ok(mut cache) = cache().lock() {
-        cache.insert(query.to_string(), (Instant::now(), result.clone()));
+    cache_and_return(lines.join("\n"))
+}
+
+/// Run two search requests concurrently and return the first non-empty result.
+async fn first_results<F1, F2>(first: F1, second: F2) -> Option<Vec<String>>
+where
+    F1: std::future::Future<Output = Result<Vec<String>>>,
+    F2: std::future::Future<Output = Result<Vec<String>>>,
+{
+    tokio::pin!(first);
+    tokio::pin!(second);
+    let mut first_done = false;
+    let mut second_done = false;
+    loop {
+        tokio::select! {
+            result = &mut first, if !first_done => {
+                first_done = true;
+                if let Ok(lines) = result
+                    && !lines.is_empty()
+                {
+                    return Some(lines);
+                }
+                if second_done {
+                    return None;
+                }
+            }
+            result = &mut second, if !second_done => {
+                second_done = true;
+                if let Ok(lines) = result
+                    && !lines.is_empty()
+                {
+                    return Some(lines);
+                }
+                if first_done {
+                    return None;
+                }
+            }
+        }
     }
-    Ok(result)
+}
+
+/// Relevance filtering should remove noise, never discard every valid result
+/// just because the wording differs from the query.
+fn filter_or_keep(query: &str, lines: Vec<String>) -> Vec<String> {
+    let filtered = filter_relevant(query, &lines);
+    if filtered.is_empty() { lines } else { filtered }
 }
 
 /// Keep only results that share a meaningful word with the query.
-fn filter_relevant(query: &str, lines: Vec<String>) -> Vec<String> {
+fn filter_relevant(query: &str, lines: &[String]) -> Vec<String> {
     // Version queries ("7.42a", "2026.11") legitimately return pages in other
     // languages; substring matching would drop them.
     if has_version(query) {
-        return lines;
+        return lines.to_vec();
     }
 
     let roots = keyword_roots(query);
     if roots.is_empty() {
-        return lines;
+        return lines.to_vec();
     }
 
     lines
-        .into_iter()
+        .iter()
         .filter(|line| {
             let lowered = line.to_lowercase();
             roots.iter().any(|root| lowered.contains(root))
         })
+        .cloned()
         .collect()
 }
 
@@ -3403,9 +3723,10 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_powershell_command, extract_sources, html_to_text, local_playlist_track_with,
-        playlist_hints_from_context, resolve_playlist_name_from, service_tool_allowed,
-        strip_clixml, tavily_lines, validate_http_url,
+        encode_powershell_command, extract_sources, filter_or_keep, html_to_text,
+        local_playlist_track_with, playlist_hints_from_context, resolve_playlist_name_from,
+        service_tool_allowed, strip_clixml, tavily_lines, validate_http_url, web_search,
+        wigolo_lines, wigolo_search_cli, wigolo_search_http,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -3450,6 +3771,109 @@ mod tests {
         assert_eq!(sources[1].title, "Other page");
         assert_eq!(sources[1].url, "https://example.com/page?q=1");
         assert!(sources[1].snippet.is_empty());
+    }
+
+    #[test]
+    fn extract_sources_supports_unicode_dashes() {
+        let output = concat!(
+            "1. DuckDuckGo result — https://example.com/ddg\n",
+            "   Snippet from DDG\n",
+            "2. Bright Data result – https://example.com/bd\n",
+            "3. Wikipedia — https://ru.wikipedia.org/wiki/Test"
+        );
+        let sources = extract_sources(output);
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].title, "DuckDuckGo result");
+        assert_eq!(sources[0].url, "https://example.com/ddg");
+        assert_eq!(sources[0].snippet, "Snippet from DDG");
+        assert_eq!(sources[1].url, "https://example.com/bd");
+        assert_eq!(sources[2].url, "https://ru.wikipedia.org/wiki/Test");
+    }
+
+    #[test]
+    fn wigolo_json_is_normalized_for_prompt_and_sources() {
+        let payload = json!({
+            "status": "ok",
+            "results": [
+                {
+                    "title": "Wigolo repo",
+                    "url": "https://github.com/KnockOutEZ/wigolo",
+                    "snippet": "Local-first search engine"
+                },
+                {
+                    "title": "No URL",
+                    "snippet": "ignored"
+                }
+            ]
+        });
+        let lines = wigolo_lines(&payload);
+        assert_eq!(lines.len(), 1);
+        let text = lines.join("\n");
+        assert!(text.starts_with("1. Wigolo repo - https://github.com/KnockOutEZ/wigolo"));
+        assert!(text.contains("Local-first search engine"));
+        let sources = extract_sources(&text);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "Wigolo repo");
+        assert_eq!(sources[0].snippet, "Local-first search engine");
+    }
+
+    #[test]
+    fn filter_or_keep_never_discards_every_result() {
+        let lines = vec!["1. Совсем другой заголовок — https://example.com".to_string()];
+        assert_eq!(filter_or_keep("редкий запрос", lines.clone()), lines);
+    }
+
+    #[tokio::test]
+    async fn wigolo_http_search_parses_daemon_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"status":"ok","results":[{"title":"Example","url":"https://example.com/a","snippet":"Snippet text"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let lines = wigolo_search_http(&client, &format!("http://{addr}"), "test query")
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Example - https://example.com/a"));
+        assert!(lines[0].contains("Snippet text"));
+    }
+
+    #[tokio::test]
+    #[ignore = "live: requires Node.js 22+ and wigolo (local install or npx cache/network)"]
+    async fn wigolo_cli_live_search_smoke() {
+        let cfg = crate::config::Config::from_env().unwrap();
+        let lines = wigolo_search_cli(&cfg, "KnockOutEZ wigolo github")
+            .await
+            .unwrap();
+        assert!(!lines.is_empty(), "wigolo returned no lines");
+        let sources = extract_sources(&lines.join("\n"));
+        assert!(!sources.is_empty(), "no sources extracted from {lines:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "live network: exercises the web_search pipeline through Wigolo"]
+    async fn web_search_live_smoke() {
+        let mut cfg = crate::config::Config::from_env().unwrap();
+        cfg.app_settings.services.search_mode = "wigolo".to_string();
+        let client = reqwest::Client::new();
+        let output = web_search(&client, &cfg, "KnockOutEZ wigolo github")
+            .await
+            .unwrap();
+        assert!(!output.contains("не дал"), "search failed: {output}");
+        let sources = extract_sources(&output);
+        assert!(!sources.is_empty(), "no sources extracted from: {output}");
     }
 
     #[test]
