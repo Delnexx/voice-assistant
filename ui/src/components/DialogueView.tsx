@@ -80,6 +80,7 @@ export default function DialogueView({
 }: DialogueViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const busy = state === "thinking" || state === "speaking";
+  const hasConversation = transcript.length > 0 || streaming;
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -93,107 +94,102 @@ export default function DialogueView({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <section className="relative flex shrink-0 flex-col items-center pt-2 pb-5">
-        <Orb
-          state={state}
-          levelRef={levelRef}
-          suspended={suspended}
-          className="h-[188px] w-[188px]"
-        />
-        <h1 className="mt-2 text-[19px] font-medium tracking-[0.01em] text-slate-100">
-          {statusLabel[state]}
-        </h1>
-        <p className="mt-1.5 text-[11.5px] text-slate-500">{statusHint[state]}</p>
+    <div className={`dialogue-view ${hasConversation ? "is-chat" : "is-empty"}`}>
+      <section className="dialogue-hero">
+        <div className="orb-parallax">
+          <Orb
+            state={state}
+            levelRef={levelRef}
+            suspended={suspended}
+            className={hasConversation ? "orb-compact" : "orb-hero"}
+          />
+        </div>
+        <div className="dialogue-hero-copy">
+          <h1 className="dialogue-title">{statusLabel[state]}</h1>
+          <p className="dialogue-hint">{statusHint[state]}</p>
+        </div>
+        {!hasConversation && (
+          <div className="suggestion-row">
+            {suggestions.map((suggestion) => (
+              <button
+                key={suggestion}
+                type="button"
+                className="suggestion-chip"
+                onClick={() => onInput(suggestion)}
+              >
+                {suggestion}
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
-      <div
-        ref={scrollRef}
-        className="scrollbar-soft min-h-0 flex-1 overflow-y-auto px-4 pb-5"
-      >
-        <div className="mx-auto flex w-full max-w-[660px] flex-col gap-4">
-          {transcript.length === 0 && !streaming && (
-            <div className="flex flex-col items-center gap-4 py-8 text-center">
-              <p className="max-w-[360px] text-[12px] leading-relaxed text-slate-500">
-                Здесь появится ваш разговор. Можно говорить голосом или писать — как удобнее.
-              </p>
-              <div className="flex flex-wrap justify-center gap-2">
-                {suggestions.map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    className="suggestion-chip"
-                    onClick={() => onInput(suggestion)}
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {transcript.map((entry, index) => {
-            const user = entry.role === "user";
-            const system = entry.role === "system";
-            return (
-              <div
-                key={`${entry.at}-${index}`}
-                className={`flex ${user ? "justify-end" : "justify-start"}`}
-              >
-                {!user && (
-                  <span className={`message-orb ${system ? "is-system" : ""}`}>
-                    {system ? "!" : <span className="mini-orb is-small" />}
-                  </span>
-                )}
-                <div className="flex max-w-[82%] flex-col items-start gap-2">
-                  <div
-                    className={`rounded-[20px] px-4 py-3 text-[12.5px] leading-relaxed ${
-                      user
-                        ? "message-user"
-                        : system
-                          ? "message-system"
-                          : "message-assistant"
-                    }`}
-                  >
-                    {entry.text}
+      {hasConversation && (
+        <div ref={scrollRef} className="dialogue-scroll scrollbar-soft">
+          <div className="dialogue-thread">
+            {transcript.map((entry, index) => {
+              const user = entry.role === "user";
+              const system = entry.role === "system";
+              return (
+                <div
+                  key={`${entry.at}-${index}`}
+                  className={`message-row ${user ? "is-user" : "is-assistant"}`}
+                >
+                  {!user && (
+                    <span className={`message-orb ${system ? "is-system" : ""}`}>
+                      {system ? "!" : <span className="mini-orb is-small" />}
+                    </span>
+                  )}
+                  <div className="message-stack">
+                    <div
+                      className={`message-bubble ${
+                        user
+                          ? "message-user"
+                          : system
+                            ? "message-system"
+                            : "message-assistant"
+                      }`}
+                    >
+                      {entry.text}
+                    </div>
+                    {!user && !system && (entry.sources?.length ?? 0) > 0 && (
+                      <SourceList sources={entry.sources!} />
+                    )}
                   </div>
-                  {!user && !system && (entry.sources?.length ?? 0) > 0 && (
-                    <SourceList sources={entry.sources!} />
+                </div>
+              );
+            })}
+
+            {streaming && (
+              <div className="message-row is-assistant">
+                <span className="message-orb">
+                  <span className="mini-orb is-small" />
+                </span>
+                <div className="message-bubble message-assistant message-activity">
+                  {activity ? (
+                    <>
+                      <span className="search-spinner" />
+                      <span className="activity-label">{activity.label}</span>
+                      {activity.detail && (
+                        <span className="activity-detail">{activity.detail}</span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span className="typing-dot" />
+                      <span className="typing-dot [animation-delay:120ms]" />
+                      <span className="typing-dot [animation-delay:240ms]" />
+                    </>
                   )}
                 </div>
               </div>
-            );
-          })}
-
-          {streaming && (
-            <div className="flex justify-start">
-              <span className="message-orb">
-                <span className="mini-orb is-small" />
-              </span>
-              <div className="message-assistant flex min-w-0 max-w-[82%] items-center gap-2 overflow-hidden rounded-[20px] px-4 py-3.5">
-                {activity ? (
-                  <>
-                    <span className="search-spinner" />
-                    <span className="activity-label">{activity.label}</span>
-                    {activity.detail && (
-                      <span className="activity-detail">{activity.detail}</span>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <span className="typing-dot" />
-                    <span className="typing-dot [animation-delay:120ms]" />
-                    <span className="typing-dot [animation-delay:240ms]" />
-                  </>
-                )}
-              </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
-      <div className="shrink-0 px-4 pb-4">
-        <form onSubmit={submit} className="dialogue-input mx-auto max-w-[680px]">
+      <div className="dialogue-composer">
+        <form onSubmit={submit} className="dialogue-input">
           <button
             type="button"
             className={`mic-button ${muted ? "is-muted" : "is-live"}`}
@@ -209,7 +205,7 @@ export default function DialogueView({
             value={input}
             onChange={(event) => onInput(event.target.value)}
             placeholder="Спросите или просто скажите..."
-            className="min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-slate-100 outline-none placeholder:text-slate-600"
+            className="dialogue-input-field"
             aria-label="Сообщение"
           />
 
@@ -235,7 +231,7 @@ export default function DialogueView({
             <Icon name="send" className="h-[17px] w-[17px]" />
           </button>
         </form>
-        <p className="mx-auto mt-2 max-w-[680px] text-center text-[9.5px] text-slate-600">
+        <p className="dialogue-footnote">
           Enter — отправить · голос работает без нажатий
         </p>
       </div>

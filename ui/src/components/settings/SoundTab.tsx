@@ -46,14 +46,14 @@ export default function SoundTab({
               <Icon name="speaker" className="h-[17px] w-[17px]" />
             </span>
             <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Колонки</h2>
-              <p className="text-[10.5px] text-slate-500">Куда выводить звук</p>
+              <h2 className="text-[15px] font-medium text-[#f3f4f6]">Колонки</h2>
+              <p className="text-[12px] text-[#9ca3af]">Куда выводить звук</p>
             </div>
           </div>
 
           <div className="scrollbar-soft max-h-[220px] space-y-1 overflow-y-auto pr-1">
             {outputs.length === 0 && (
-              <p className="rounded-xl border border-white/[0.05] bg-white/[0.02] px-3 py-3 text-[11px] text-slate-500">
+              <p className="rounded-xl border border-white/[0.05] bg-white/[0.02] px-3 py-3 text-[12px] text-[#9ca3af]">
                 Устройства вывода не найдены
               </p>
             )}
@@ -67,10 +67,10 @@ export default function SoundTab({
                   onClick={() => onSelectOutput(output.id)}
                 >
                   <span className="min-w-0 flex-1 text-left">
-                    <span className="block truncate text-[12px] text-slate-200">
+                    <span className="block truncate text-[13px] text-[#f3f4f6]">
                       {output.name}
                     </span>
-                    <span className="mt-0.5 block truncate text-[9.5px] text-slate-500">
+                    <span className="mt-0.5 block truncate text-[11px] text-[#9ca3af]">
                       {output.adapter || "Системное устройство"}
                     </span>
                   </span>
@@ -96,8 +96,8 @@ export default function SoundTab({
               <Icon name="volume" className="h-[17px] w-[17px]" />
             </span>
             <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Голос JARVIS</h2>
-              <p className="text-[10.5px] text-slate-500">Громкость ответов вслух</p>
+              <h2 className="text-[15px] font-medium text-[#f3f4f6]">Голос JARVIS</h2>
+              <p className="text-[12px] text-[#9ca3af]">Громкость ответов вслух</p>
             </div>
           </div>
           <VolumeSlider
@@ -106,7 +106,7 @@ export default function SoundTab({
             onChange={onTtsVolume}
           />
           <div className="mt-5 rounded-2xl border border-cyan-200/[0.08] bg-cyan-300/[0.035] px-4 py-3">
-            <p className="text-[10.5px] leading-relaxed text-slate-400">
+            <p className="text-[12px] leading-relaxed text-[#9ca3af]">
               Громкость можно менять в любой момент — даже во время ответа. Просто скажите
               «громкость Джарвиса пятьдесят».
             </p>
@@ -120,8 +120,8 @@ export default function SoundTab({
             <Icon name="spark" className="h-[17px] w-[17px]" />
           </span>
           <div>
-            <h2 className="text-[13px] font-medium text-slate-100">Как разговаривать</h2>
-            <p className="text-[10.5px] text-slate-500">Выберите удобный ритм</p>
+            <h2 className="text-[15px] font-medium text-[#f3f4f6]">Как разговаривать</h2>
+            <p className="text-[12px] text-[#9ca3af]">Выберите удобный ритм</p>
           </div>
         </div>
 
@@ -148,8 +148,8 @@ export default function SoundTab({
             >
               <span className="choice-dot" />
               <span className="min-w-0 flex-1 text-left">
-                <span className="block text-[12px] text-slate-100">{option.title}</span>
-                <span className="mt-1 block text-[10.5px] leading-relaxed text-slate-500">
+                <span className="block text-[13px] text-[#f3f4f6]">{option.title}</span>
+                <span className="mt-1 block text-[12px] leading-relaxed text-[#9ca3af]">
                   {option.hint}
                 </span>
               </span>
@@ -164,8 +164,8 @@ export default function SoundTab({
             <Icon name="spark" className="h-[17px] w-[17px]" />
           </span>
           <div>
-            <h2 className="text-[13px] font-medium text-slate-100">Островок</h2>
-            <p className="text-[10.5px] text-slate-500">Когда показывать компактную панель</p>
+            <h2 className="text-[15px] font-medium text-[#f3f4f6]">Островок</h2>
+            <p className="text-[12px] text-[#9ca3af]">Когда показывать компактную панель</p>
           </div>
         </div>
 
@@ -181,8 +181,8 @@ export default function SoundTab({
             >
               <span className="choice-dot" />
               <span className="min-w-0 flex-1 text-left">
-                <span className="block text-[11.5px] text-slate-100">{option.title}</span>
-                <span className="mt-1 block text-[10px] leading-relaxed text-slate-500">
+                <span className="block text-[13px] text-[#f3f4f6]">{option.title}</span>
+                <span className="mt-1 block text-[12px] leading-relaxed text-[#9ca3af]">
                   {option.hint}
                 </span>
               </span>

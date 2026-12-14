@@ -43,7 +43,7 @@ function Keycaps({ hotkey }: { hotkey: string }) {
     <span className="flex flex-wrap items-center gap-1.5">
       {parts.map((part, index) => (
         <span key={`${part}-${index}`} className="flex items-center gap-1.5">
-          {index > 0 && <span className="text-[10px] text-slate-600">+</span>}
+          {index > 0 && <span className="text-[11.5px] text-[#9ca3af]">+</span>}
           <kbd className="keycap">{part}</kbd>
         </span>
       ))}
@@ -105,12 +105,12 @@ export default function SystemTab({
               <Icon name="keyboard" className="h-[17px] w-[17px]" />
             </span>
             <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Горячая клавиша</h2>
-              <p className="text-[10.5px] text-slate-500">Показать окно или прервать ответ</p>
+              <h2 className="text-[15px] font-medium text-[#f3f4f6]">Горячая клавиша</h2>
+              <p className="text-[12px] text-[#9ca3af]">Показать окно или прервать ответ</p>
             </div>
           </div>
           <Keycaps hotkey={hotkey} />
-          <p className="mt-3 text-[10.5px] leading-relaxed text-slate-500">
+          <p className="mt-3 text-[12px] leading-relaxed text-[#9ca3af]">
             Нажмите, чтобы открыть JARVIS с любого экрана. Если JARVIS уже говорит,
             нажатие остановит ответ.
           </p>
@@ -122,8 +122,8 @@ export default function SystemTab({
               <Icon name="spark" className="h-[17px] w-[17px]" />
             </span>
             <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Внешний вид</h2>
-              <p className="text-[10.5px] text-slate-500">Спокойная тёмная тема</p>
+              <h2 className="text-[15px] font-medium text-[#f3f4f6]">Внешний вид</h2>
+              <p className="text-[12px] text-[#9ca3af]">Спокойная тёмная тема</p>
             </div>
           </div>
           <ul className="space-y-2.5">
@@ -134,8 +134,8 @@ export default function SystemTab({
               ["Работа", "Значок остаётся в трее"],
             ].map(([label, value]) => (
               <li key={label} className="preference-row">
-                <span className="text-[11px] text-slate-400">{label}</span>
-                <span className="text-[11px] text-slate-200">{value}</span>
+                <span className="text-[12.5px] text-[#9ca3af]">{label}</span>
+                <span className="text-[12.5px] text-[#f3f4f6]">{value}</span>
               </li>
             ))}
           </ul>
@@ -149,15 +149,15 @@ export default function SystemTab({
               <Icon name="computer" className="h-[17px] w-[17px]" />
             </span>
             <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Программы на компьютере</h2>
-              <p className="text-[10.5px] text-slate-500">
+              <h2 className="text-[15px] font-medium text-[#f3f4f6]">Программы на компьютере</h2>
+              <p className="text-[12px] text-[#9ca3af]">
                 JARVIS знает установленные программы, чтобы быстрее открывать нужное
               </p>
             </div>
           </div>
           <button
             type="button"
-            className="glass-button"
+            className="btn-secondary"
             onClick={() => void refresh()}
             disabled={busy}
           >
@@ -185,9 +185,9 @@ export default function SystemTab({
 
         <div className="mt-4">
           {loading ? (
-            <p className="text-[11px] text-slate-500">Загружаю...</p>
+            <p className="text-[12.5px] text-[#9ca3af]">Загружаю...</p>
           ) : visibleApps.length === 0 ? (
-            <p className="text-[11px] text-slate-500">
+            <p className="text-[12.5px] text-[#9ca3af]">
               Пока ничего не найдено. Нажмите «Обновить список».
             </p>
           ) : (

@@ -115,8 +115,40 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const ttsDraggingUntil = useRef(0);
   const selectedOutputRef = useRef(selectedOutput);
   selectedOutputRef.current = selectedOutput;
+  const shellRef = useRef<HTMLDivElement>(null);
 
   const hotkey = initial.hotkey || "Ctrl+Shift+Space";
+
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const target = { x: 0, y: 0 };
+    const current = { x: 0, y: 0 };
+    const onPointerMove = (event: PointerEvent) => {
+      target.x = (event.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+      target.y = (event.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+    };
+    const onPointerLeave = () => {
+      target.x = 0;
+      target.y = 0;
+    };
+    let frame = 0;
+    const tick = () => {
+      current.x += (target.x - current.x) * 0.075;
+      current.y += (target.y - current.y) * 0.075;
+      shell.style.setProperty("--parallax-x", current.x.toFixed(4));
+      shell.style.setProperty("--parallax-y", current.y.toFixed(4));
+      frame = requestAnimationFrame(tick);
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    document.addEventListener("pointerleave", onPointerLeave);
+    frame = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("pointerleave", onPointerLeave);
+    };
+  }, []);
 
   const showNotice = useCallback((message: string) => {
     setNotice(message);
@@ -241,10 +273,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     });
     void listenMainVisibility((visible) => {
       if (active) setWindowVisible(visible);
-    }).then((stop) => {
-      if (active) unlistenVisibility = stop;
-      else stop();
-    });
+    })
+      .then((stop) => {
+        if (active) unlistenVisibility = stop;
+        else stop();
+      })
+      .catch(() => {});
     return () => {
       active = false;
       unlistenVisibility();
@@ -519,7 +553,17 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   };
 
   return (
-    <div className="app-shell" data-window-visible={windowVisible ? "true" : "false"}>
+    <div
+      ref={shellRef}
+      className="app-shell"
+      data-window-visible={windowVisible ? "true" : "false"}
+    >
+      <div className="ambient-backdrop" aria-hidden="true">
+        <div className="ambient-mesh ambient-mesh-a" />
+        <div className="ambient-mesh ambient-mesh-b" />
+        <div className="ambient-mesh ambient-mesh-c" />
+        <div className="ambient-noise" />
+      </div>
       <div className="app-frame">
         <TitleBar
           outputs={outputs}

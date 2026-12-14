@@ -432,14 +432,20 @@ toggles it. The tray menu also opens the window, toggles microphone pause and
 barge mode, and quits cleanly. `JARVIS_HOTKEY` (default `Ctrl+Shift+Space`)
 toggles the main window or interrupts the current answer.
 
-The main window has a self-contained dark glass theme, a collapsible sidebar
-with only `Диалог` and `Настройки`, a canvas orb that sleeps when idle, and a
-titlebar output-device popover with debounced output/assistant volume sliders.
-`Настройки` uses five horizontal tabs: `Модели` (LLM/STT/TTS), `Звук и речь`,
-`API-ключи`, `Сервисы`, and `Система и ПК` (hotkey, appearance, indexed apps
-and `Обновить список программ`). The dialogue view shows a live search
-activity row ("Searching the web…", "N sources found") while `web_search` runs
-and renders clickable source links under the final answer.
+The main window uses an obsidian glass theme (`#07090E`) with a soft mesh
+background, subtle noise, and cursor parallax. A compact collapsible sidebar
+holds only `Диалог` and `Настройки`, while the titlebar keeps the output-device
+popover on the right so the floating status island stays centered. The dialogue
+view has a WebGL 3D orb (calm idle breathing, cyan listening ripples, organic
+speech waves) centered with quick prompts on an empty chat and compacted at
+the top once the conversation starts, plus a floating glass input capsule.
+`Настройки` uses five horizontal tabs: `Модели` (bento layout with a compact
+`Мозг` card and side-by-side `Слух`/`Голос` cards with sliding local/API
+segmented controls, active-model badges, and separate status/download actions),
+`Звук и речь`, `API-ключи`, `Сервисы`, and `Система и ПК` (hotkey, appearance,
+indexed apps and `Обновить список программ`). The dialogue view shows a live
+search activity row ("Searching the web…", "N sources found") while
+`web_search` runs and renders clickable source links under the final answer.
 
 All user choices are stored in `data/settings.json` (gitignored) and overlay
 the `.env` defaults on every start. This includes the LLM provider/URL/model,

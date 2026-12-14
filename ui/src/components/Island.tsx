@@ -96,7 +96,7 @@ export default function Island({ initial }: { initial: InitialState }) {
           <span className="island-halo" />
           <span className="island-pulse" />
         </span>
-        <span className="min-w-0 flex-1 truncate text-left text-[12.5px] font-medium tracking-[0.01em] text-slate-100">
+        <span className="min-w-0 flex-1 truncate text-left text-[12.5px] font-medium tracking-[0.01em] text-[#f3f4f6]">
           {labels[state]}
         </span>
         <span className={`island-level ${active ? "is-active" : ""}`}>

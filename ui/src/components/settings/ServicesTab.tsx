@@ -73,15 +73,15 @@ export default function ServicesTab({
           <Icon name="service" className="h-[17px] w-[17px]" />
         </span>
         <div>
-          <h2 className="text-[13px] font-medium text-slate-100">Подключённые сервисы</h2>
-          <p className="text-[10.5px] text-slate-500">
+          <h2 className="text-[15px] font-medium text-[#f3f4f6]">Подключённые сервисы</h2>
+          <p className="text-[12px] text-[#9ca3af]">
             Дополнительные возможности, которые можно включать и выключать
           </p>
         </div>
       </div>
 
       {loading ? (
-        <p className="text-[11px] text-slate-500">Загружаю...</p>
+        <p className="text-[12.5px] text-[#9ca3af]">Загружаю...</p>
       ) : services.length === 0 ? (
         <div className="empty-state">
           <Icon name="service" className="h-6 w-6 text-slate-600" />
@@ -95,10 +95,10 @@ export default function ServicesTab({
                 <Icon name="service" className="h-[15px] w-[15px]" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] text-slate-200">
+                <span className="block truncate text-[13.5px] text-[#f3f4f6]">
                   {humanServiceName(service.name)}
                 </span>
-                <span className="mt-0.5 block text-[10px] text-slate-500">
+                <span className="mt-0.5 block text-[12px] text-[#9ca3af]">
                   {service.enabled ? "Подключён" : "Отключён"}
                 </span>
               </span>
@@ -117,7 +117,7 @@ export default function ServicesTab({
         </ul>
       )}
 
-      <p className="mt-4 text-[10px] leading-relaxed text-slate-600">
+      <p className="mt-4 text-[12px] leading-relaxed text-[#9ca3af]">
         Изменения вступают в силу после перезапуска JARVIS.
       </p>
     </section>

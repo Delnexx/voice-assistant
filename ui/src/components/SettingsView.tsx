@@ -54,14 +54,14 @@ export default function SettingsView({
   const [tab, setTab] = useState<TabId>("models");
 
   return (
-    <div className="scrollbar-soft h-full overflow-y-auto px-7 py-6">
-      <div className="mx-auto max-w-[920px]">
+    <div className="scrollbar-soft h-full overflow-y-auto px-6 py-6 lg:px-8 lg:py-7">
+      <div className="settings-container">
         <PageHeader
           title="Настройки"
           description="Модели, звук, ключи доступа и подключённые сервисы — всё в одном месте."
         />
 
-        {notice && <div className="notice-banner mb-4">{notice}</div>}
+        {notice && <div className="notice-banner mb-5">{notice}</div>}
 
         <div className="settings-tabs" role="tablist" aria-label="Разделы настроек">
           {tabs.map((item) => (

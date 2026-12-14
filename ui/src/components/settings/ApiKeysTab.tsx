@@ -68,15 +68,15 @@ export default function ApiKeysTab({
           <Icon name="key" className="h-[17px] w-[17px]" />
         </span>
         <div>
-          <h2 className="text-[13px] font-medium text-slate-100">API-ключи</h2>
-          <p className="text-[10.5px] text-slate-500">
+          <h2 className="text-[15px] font-medium text-[#f3f4f6]">API-ключи</h2>
+          <p className="text-[12px] text-[#9ca3af]">
             Ключи хранятся локально и шифруются Windows DPAPI
           </p>
         </div>
       </div>
 
       {loading ? (
-        <p className="text-[11px] text-slate-500">Загрузка...</p>
+        <p className="text-[12.5px] text-[#9ca3af]">Загрузка...</p>
       ) : keys.length === 0 ? (
         <div className="empty-state">
           <Icon name="key" className="h-6 w-6 text-slate-600" />
@@ -95,12 +95,12 @@ export default function ApiKeysTab({
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[12px] text-slate-200">{key.label}</span>
+                      <span className="text-[13.5px] text-[#f3f4f6]">{key.label}</span>
                       <span className={`api-key-badge is-${key.source}`}>
                         {sourceLabel(key.source)}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-[10px] text-slate-500">{key.description}</p>
+                    <p className="mt-0.5 text-[12px] text-[#9ca3af]">{key.description}</p>
                   </div>
                 </div>
                 <div className="api-key-actions">
@@ -125,7 +125,7 @@ export default function ApiKeysTab({
                   />
                   <button
                     type="button"
-                    className="glass-button"
+                    className="btn-primary"
                     disabled={!draft.trim() || busy}
                     onClick={() => void save(key)}
                   >
@@ -148,7 +148,7 @@ export default function ApiKeysTab({
         </div>
       )}
 
-      <p className="mt-4 text-[10px] leading-relaxed text-slate-600">
+      <p className="mt-4 text-[12px] leading-relaxed text-[#9ca3af]">
         Ключ из настроек имеет приоритет над <code>.env</code>; изменения применяются
         сразу. Файл <code>data/secrets.dat</code> зашифрован DPAPI и доступен только
         текущему пользователю Windows. В интерфейсе показывается только факт наличия
