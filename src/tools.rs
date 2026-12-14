@@ -39,7 +39,34 @@ fn cmd_helper(args: &[&str]) -> tokio::process::Command {
     command
 }
 
+/// Local Spotify CLI lives in `~/.spotify-cli`; prefer running its script with
+/// Node directly (works even when that folder is not on PATH and never needs
+/// cmd.exe quoting for track titles).
 fn sp_command() -> tokio::process::Command {
+    let node_script = std::env::var("SPOTIFY_CLI_JS")
+        .or_else(|_| std::env::var("SPOTIFY_CLI_PATH"))
+        .ok()
+        .map(|raw| PathBuf::from(raw.trim().trim_matches('"')))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+            let path = PathBuf::from(home).join(".spotify-cli").join("spotify.mjs");
+            path.is_file().then_some(path)
+        });
+    if let Some(script) = node_script {
+        let mut command = tokio::process::Command::new("node");
+        command.arg(script);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        return command;
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let shim = PathBuf::from(home).join(".spotify-cli").join("sp.cmd");
+        if shim.is_file() {
+            let shim = shim.to_string_lossy().to_string();
+            return cmd_helper(&["/C", &shim]);
+        }
+    }
     cmd_helper(&["/C", "sp.cmd"])
 }
 
@@ -163,11 +190,12 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "play_music",
-                "description": "Play a track, artist or album from Spotify streaming. Do NOT use for a track from the user's local playlist — use play_playlist_track for those. For albums set album=true. Do NOT use for queue requests ('в очередь', 'после этого') — use spotify_queue. Do NOT search 'AI DJ', 'Automix' or 'Crossfade' as music — use spotify_control. Use only names from the current user message; never invent a track title.",
+                "description": "Universal Spotify playback for any title: searches tracks first (market=from_token, highest popularity, user's library/Liked/recent priority), then artist/album, and a playlist only when the user explicitly says 'плейлист'/'playlist' or nothing else matched. Handles Russian/Latin transliteration and phrases like 'X — это Y' or 'трек X артиста Y'. Do NOT use for a track from the user's local playlist — use play_playlist_track for those. For albums set album=true. Do NOT use for queue requests ('в очередь', 'после этого') — use spotify_queue. Do NOT search 'AI DJ', 'Automix' or 'Crossfade' as music — use spotify_control. Use only names from the current user message; never invent a track title.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Artist and/or track from the CURRENT user message only"},
+                        "query": {"type": "string", "description": "Track, artist or album name from the CURRENT user message (or the full music phrase)"},
+                        "artist": {"type": "string", "description": "Artist name when the user names it separately (e.g. 'X — это Y', 'трек X артиста Y')"},
                         "album": {"type": "boolean", "description": "true when the user asks for an album (альбом), false for a track or artist"}
                     },
                     "required": ["query"]
@@ -178,7 +206,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "play_playlist",
-                "description": "Play a Spotify playlist by name, including the user's own playlists with local music. Use when the user says 'плейлист' or 'playlist'. Do not use play_music for playlists.",
+                "description": "Play a Spotify playlist by name, including the user's own playlists with local music. Use when the user explicitly says 'плейлист'/'playlist' or names a configured local playlist. For a bare title without the word playlist, use play_music (its universal resolver searches tracks/artists before playlists).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -682,7 +710,9 @@ pub async fn execute_timed(
         "play_music" => {
             play_music(
                 args["query"].as_str().unwrap_or(""),
+                args["artist"].as_str().unwrap_or(""),
                 args["album"].as_bool().unwrap_or(false),
+                args["user_query"].as_str().unwrap_or(""),
             )
             .await
         }
@@ -692,6 +722,7 @@ pub async fn execute_timed(
                     .as_str()
                     .or_else(|| args["playlist"].as_str())
                     .unwrap_or(""),
+                args["user_query"].as_str().unwrap_or(""),
             )
             .await
         }
@@ -707,6 +738,7 @@ pub async fn execute_timed(
             spotify_queue(
                 args["action"].as_str().unwrap_or("add"),
                 args["query"].as_str().unwrap_or(""),
+                args["user_query"].as_str().unwrap_or(""),
             )
             .await
         }
@@ -892,6 +924,38 @@ async fn tavily_request(client: &reqwest::Client, key: &str, query: &str) -> Res
     Ok(tavily_lines(&value))
 }
 
+fn result_date(value: &Value) -> Option<String> {
+    [
+        "published_date",
+        "publishedDate",
+        "published_at",
+        "publishedAt",
+        "date",
+    ]
+    .iter()
+    .find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|date| !date.is_empty())
+    })
+    .map(|date| truncate(date, 40))
+}
+
+/// Prefix a snippet with the provider's publication date (when available)
+/// so the model can prefer fresh sources and avoid citing stale pages as the
+/// latest version.
+fn dated_snippet(item: &Value, snippet: &str, max_chars: usize) -> String {
+    let snippet = snippet.trim();
+    match (result_date(item), snippet.is_empty()) {
+        (Some(date), true) => format!("[{date}]"),
+        (Some(date), false) => format!("[{date}] {}", truncate(snippet, max_chars)),
+        (None, false) => truncate(snippet, max_chars),
+        (None, true) => String::new(),
+    }
+}
+
 fn tavily_lines(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(items) = value["results"].as_array() {
@@ -903,8 +967,9 @@ fn tavily_lines(value: &Value) -> Vec<String> {
             }
             let snippet = item["content"].as_str().unwrap_or("").trim();
             let mut line = format!("{}. {} - {}", out.len() + 1, title, url);
+            let snippet = dated_snippet(item, snippet, 220);
             if !snippet.is_empty() {
-                line.push_str(&format!("\n   {}", truncate(snippet, 220)));
+                line.push_str(&format!("\n   {snippet}"));
             }
             out.push(line);
         }
@@ -1005,11 +1070,13 @@ fn wigolo_lines(value: &Value) -> Vec<String> {
         let snippet = item["snippet"]
             .as_str()
             .or_else(|| item["excerpt"].as_str())
+            .or_else(|| item["description"].as_str())
             .unwrap_or("")
             .trim();
         let mut line = format!("{}. {} - {}", out.len() + 1, title, url);
+        let snippet = dated_snippet(item, snippet, 260);
         if !snippet.is_empty() {
-            line.push_str(&format!("\n   {}", truncate(snippet, 260)));
+            line.push_str(&format!("\n   {snippet}"));
         }
         out.push(line);
     }
@@ -2790,6 +2857,15 @@ fn playlist_pairs() -> Vec<(String, String)> {
     out
 }
 
+/// Whether the user message names one of the configured local playlists.
+pub fn mentions_known_playlist(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('ё', "е");
+    playlist_pairs().iter().any(|(hint, _)| {
+        let hint = hint.trim().to_lowercase().replace('ё', "е");
+        hint.chars().count() >= 3 && lower.contains(&hint)
+    })
+}
+
 fn known_playlists() -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -2933,13 +3009,14 @@ fn local_playlist_track_with(
     None
 }
 
-async fn play_music(query: &str, album: bool) -> Result<String> {
+async fn play_music(query: &str, artist: &str, album: bool, user_query: &str) -> Result<String> {
     let query = query.trim();
-    if query.is_empty() {
+    let artist = artist.trim();
+    if query.is_empty() && artist.is_empty() {
         anyhow::bail!("empty query");
     }
 
-    if !album {
+    if !album && !query.is_empty() {
         if let Some((playlist, track)) = local_playlist_track(query) {
             match play_playlist_track(&playlist, &track).await {
                 Ok(result) => return Ok(result),
@@ -2951,10 +3028,35 @@ async fn play_music(query: &str, album: bool) -> Result<String> {
         }
     }
 
-    // Wait for the CLI: it prints the track that actually started, which lets
-    // the model tell the user the truth instead of a guessed title.
+    // Prefer the bundled Spotify MCP server: universal track -> artist/album
+    // -> playlist resolution, market-localized search, popularity ranking and
+    // user library priority. It also parses the original user phrase for
+    // artist hints.
+    if let Some(result) = crate::mcp::call(
+        "mcp__spotify__play",
+        &json!({
+            "query": if query.is_empty() { artist } else { query },
+            "artist": artist,
+            "album": album,
+            "user_query": user_query,
+        }),
+    )
+    .await
+    {
+        return result;
+    }
+
+    // Fallback when the MCP server is not configured.
+    let fallback_query =
+        if artist.is_empty() || query.to_lowercase().contains(&artist.to_lowercase()) {
+            query.to_string()
+        } else if query.is_empty() {
+            artist.to_string()
+        } else {
+            format!("{query} {artist}")
+        };
     let mut command = sp_command();
-    command.args(["play", query]);
+    command.args(["play", fallback_query.as_str()]);
     if album {
         command.arg("--album");
     }
@@ -2971,18 +3073,51 @@ async fn play_music(query: &str, album: bool) -> Result<String> {
     }
 
     if stdout.is_empty() {
-        Ok(format!("Запущено в Spotify по запросу: {query}"))
+        Ok(format!("Запущено в Spotify по запросу: {fallback_query}"))
     } else {
         Ok(format!("Фактически включено: {}", truncate(&stdout, 180)))
     }
 }
 
-async fn play_playlist(query: &str) -> Result<String> {
+async fn play_playlist(query: &str, user_query: &str) -> Result<String> {
     let query = query.trim();
     if query.is_empty() {
         anyhow::bail!("empty playlist query");
     }
+    let lower_query = query.to_lowercase().replace('ё', "е");
+    let lower_user = user_query.to_lowercase().replace('ё', "е");
+    let explicit_playlist = lower_query.contains("плейлист")
+        || lower_query.contains("playlist")
+        || lower_user.contains("плейлист")
+        || lower_user.contains("playlist")
+        || mentions_known_playlist(query)
+        || mentions_known_playlist(user_query);
+
+    if !explicit_playlist {
+        // "Включи <X>" routed here by the model: run the same universal
+        // resolver as play_music (track -> artist/album -> playlist).
+        if let Some(result) = crate::mcp::call(
+            "mcp__spotify__play",
+            &json!({ "query": query, "user_query": user_query }),
+        )
+        .await
+        {
+            return result;
+        }
+    }
+
     let resolved = resolve_playlist_name(query);
+    if let Some(result) = crate::mcp::call(
+        "mcp__spotify__playlist",
+        &json!({ "name": resolved, "user_query": user_query }),
+    )
+    .await
+    {
+        match result {
+            Ok(text) => return Ok(text),
+            Err(err) => eprintln!("MCP spotify playlist: {err}"),
+        }
+    }
     match run_sp(&["playlist", &resolved]).await {
         Ok(result) => Ok(result),
         Err(err) => anyhow::bail!("{err}{}", playlist_hints_suffix()),
@@ -2996,6 +3131,21 @@ async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
         anyhow::bail!("нужны название плейлиста и трека");
     }
     let resolved = resolve_playlist_name(playlist);
+    if let Some(result) = crate::mcp::call(
+        "mcp__spotify__playlist",
+        &json!({
+            "name": resolved,
+            "track": track,
+            "user_query": format!("трек {track} из плейлиста {resolved}"),
+        }),
+    )
+    .await
+    {
+        match result {
+            Ok(text) => return Ok(text),
+            Err(err) => eprintln!("MCP spotify playlist-track: {err}"),
+        }
+    }
     match run_sp(&["playlist-track", track, "--playlist", &resolved]).await {
         Ok(result) => Ok(result),
         Err(err) => anyhow::bail!("{err}{}", playlist_hints_suffix()),
@@ -3125,7 +3275,15 @@ async fn run_sp_stdin(args: &[&str], input: &str) -> Result<String> {
     Ok(stdout)
 }
 
-async fn spotify_queue(action: &str, query: &str) -> Result<String> {
+async fn spotify_queue(action: &str, query: &str, user_query: &str) -> Result<String> {
+    if let Some(result) = crate::mcp::call(
+        "mcp__spotify__queue",
+        &json!({ "action": action, "query": query, "user_query": user_query }),
+    )
+    .await
+    {
+        return result;
+    }
     match action {
         "list" => run_sp(&["queue-list"]).await,
         _ => {
@@ -3708,6 +3866,18 @@ async fn spotify_dj(prompt: &str) -> Result<String> {
         None => prompt.to_string(),
     };
 
+    if let Some(result) = crate::mcp::call(
+        "mcp__spotify__play",
+        &json!({ "query": query.as_str(), "user_query": prompt }),
+    )
+    .await
+    {
+        match result {
+            Ok(text) => return Ok(format!("DJ принял запрос «{prompt}». {text}")),
+            Err(err) => eprintln!("MCP spotify dj: {err}"),
+        }
+    }
+
     let result = run_sp(&["play", query.as_str()]).await?;
     Ok(format!("DJ принял запрос «{prompt}». {result}"))
 }
@@ -4279,12 +4449,12 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_powershell_command, extract_sources, filter_or_keep, format_github_release,
-        github_explicit, github_search, github_terms, github_version_tokens, html_to_text,
-        local_playlist_track_with, looks_like_github_query, playlist_hints_from_context,
-        release_matches_version, resolve_playlist_name_from, service_tool_allowed, strip_clixml,
-        tavily_lines, validate_http_url, version_digits, web_search, wigolo_lines,
-        wigolo_search_cli, wigolo_search_http,
+        dated_snippet, encode_powershell_command, extract_sources, filter_or_keep,
+        format_github_release, github_explicit, github_search, github_terms, github_version_tokens,
+        html_to_text, local_playlist_track_with, looks_like_github_query,
+        playlist_hints_from_context, release_matches_version, resolve_playlist_name_from,
+        service_tool_allowed, strip_clixml, tavily_lines, validate_http_url, version_digits,
+        web_search, wigolo_lines, wigolo_search_cli, wigolo_search_http,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -4307,6 +4477,24 @@ mod tests {
             "1. Rust release - https://blog.rust-lang.org/2026/01/01\n   Notes"
         );
         assert_eq!(lines[1], "2. Other - https://example.com/page");
+    }
+
+    #[test]
+    fn dated_snippet_prepends_publication_date() {
+        let item = json!({"published_date": "2026-12-14T10:00:00Z"});
+        assert_eq!(
+            dated_snippet(&item, "Fresh release notes", 220),
+            "[2026-12-14T10:00:00Z] Fresh release notes"
+        );
+        assert_eq!(
+            dated_snippet(&json!({}), "Plain snippet", 220),
+            "Plain snippet"
+        );
+        assert_eq!(
+            dated_snippet(&json!({"date": "2026-12-14"}), "", 220),
+            "[2026-12-14]"
+        );
+        assert_eq!(dated_snippet(&json!({}), "", 220), "");
     }
 
     #[test]

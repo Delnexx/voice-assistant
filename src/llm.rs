@@ -545,6 +545,32 @@ struct StreamOutcome {
     held: Option<Vec<String>>,
 }
 
+fn is_music_play_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "play_music"
+            | "play_playlist"
+            | "spotify_queue"
+            | "mcp__spotify__play"
+            | "mcp__spotify__playlist"
+            | "mcp__spotify__queue"
+    )
+}
+
+/// Pass the original user phrase to music tools so their universal resolver
+/// can extract artist/title hints ("X — это Y", "трек X артиста Y") even when
+/// the model simplified the call arguments.
+fn with_user_query_arg(raw_args: &str, user_request: &str) -> String {
+    let mut value: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut()
+        && !map.contains_key("user_query")
+        && !user_request.trim().is_empty()
+    {
+        map.insert("user_query".to_string(), json!(user_request));
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| raw_args.to_string())
+}
+
 pub async fn run_turn_with_metrics(
     client: &reqwest::Client,
     cfg: &Config,
@@ -702,15 +728,8 @@ pub async fn run_turn_with_metrics(
                     &call.name,
                     &tool_started_detail(&call.name, &call.args),
                 );
-                let call_args = if call.name == "web_search" {
-                    let mut value: Value =
-                        serde_json::from_str(&call.args).unwrap_or_else(|_| json!({}));
-                    if let Some(map) = value.as_object_mut()
-                        && !map.contains_key("user_query")
-                    {
-                        map.insert("user_query".to_string(), json!(user_request));
-                    }
-                    serde_json::to_string(&value).unwrap_or_else(|_| call.args.clone())
+                let call_args = if call.name == "web_search" || is_music_play_tool(&call.name) {
+                    with_user_query_arg(&call.args, &user_request)
                 } else {
                     call.args.clone()
                 };
@@ -2104,5 +2123,28 @@ mod tests {
         .await;
         setter.await.unwrap();
         assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn music_tool_args_receive_original_user_phrase() {
+        assert!(super::is_music_play_tool("play_music"));
+        assert!(super::is_music_play_tool("mcp__spotify__play"));
+        assert!(super::is_music_play_tool("spotify_queue"));
+        assert!(!super::is_music_play_tool("web_search"));
+
+        let args = super::with_user_query_arg(
+            r#"{"query":"Sample Track"}"#,
+            "Включи Sample Track — это Demo Artist",
+        );
+        let value: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(value["query"], "Sample Track");
+        assert_eq!(value["user_query"], "Включи Sample Track — это Demo Artist");
+
+        let existing = super::with_user_query_arg(
+            r#"{"query":"Sample Track","user_query":"already set"}"#,
+            "new phrase",
+        );
+        let value: serde_json::Value = serde_json::from_str(&existing).unwrap();
+        assert_eq!(value["user_query"], "already set");
     }
 }

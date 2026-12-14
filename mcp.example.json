@@ -9,16 +9,12 @@
       ]
     },
     "spotify": {
-      "command": "uvx",
+      "command": "node",
       "args": [
-        "--from",
-        "spotify-mcp",
-        "spotify-mcp"
+        "C:/path/to/jarvis-rs/mcp_spotify.mjs"
       ],
-      "env": {
-        "SPOTIFY_CLIENT_ID": "${SPOTIFY_CLIENT_ID}",
-        "SPOTIFY_CLIENT_SECRET": "${SPOTIFY_CLIENT_SECRET}"
-      }
+      "startupTimeoutSecs": 20,
+      "callTimeoutSecs": 60
     }
   }
 }
