@@ -188,6 +188,27 @@ export default function DialogueView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    if (!streaming) {
+      setElapsed(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsed(0);
+    const timer = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming, transcript.length]);
+
+  const liveLabel =
+    activity?.label ?? (streamingReply.trim() ? "Формирую ответ" : "Думаю");
+  const liveDetail =
+    activity?.detail ??
+    (streamingReply.trim() ? undefined : "Ожидаю ответ модели…");
+  const slowResponse = streaming && elapsed >= 12 && !streamingReply.trim();
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -433,6 +454,14 @@ export default function DialogueView({
                   <span className="mini-orb is-small" />
                 </span>
                 <div className="message-stack message-stack-wide">
+                  <div className="live-status">
+                    <span className="search-spinner" />
+                    <span className="activity-label">{liveLabel}</span>
+                    {liveDetail && (
+                      <span className="activity-detail">{liveDetail}</span>
+                    )}
+                    <span className="activity-elapsed">{elapsed} с</span>
+                  </div>
                   <div className="message-bubble message-assistant message-draft">
                     {streamingReply}
                     <span className="draft-caret" aria-hidden="true" />
@@ -442,17 +471,6 @@ export default function DialogueView({
                     trace={liveTrace}
                     live
                   />
-                  {activity &&
-                    liveSources.length === 0 &&
-                    liveTrace.length === 0 && (
-                      <div className="search-live draft-activity">
-                        <span className="search-spinner" />
-                        <span className="activity-label">{activity.label}</span>
-                        {activity.detail && (
-                          <span className="activity-detail">{activity.detail}</span>
-                        )}
-                      </div>
-                    )}
                 </div>
               </div>
             )}
@@ -464,22 +482,19 @@ export default function DialogueView({
                 </span>
                 <div className="message-stack message-stack-wide">
                   <div className="message-bubble message-assistant message-activity">
-                    {activity ? (
-                      <>
-                        <span className="search-spinner" />
-                        <span className="activity-label">{activity.label}</span>
-                        {activity.detail && (
-                          <span className="activity-detail">{activity.detail}</span>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        <span className="typing-dot" />
-                        <span className="typing-dot [animation-delay:120ms]" />
-                        <span className="typing-dot [animation-delay:240ms]" />
-                      </>
+                    <span className="search-spinner" />
+                    <span className="activity-label">{liveLabel}</span>
+                    {liveDetail && (
+                      <span className="activity-detail">{liveDetail}</span>
                     )}
+                    <span className="activity-elapsed">{elapsed} с</span>
                   </div>
+                  {slowResponse && (
+                    <p className="activity-slow">
+                      Модель отвечает дольше обычного — запрос ещё выполняется, ошибок
+                      пока нет.
+                    </p>
+                  )}
                   <SearchTracePanel
                     sources={liveSources}
                     trace={liveTrace}

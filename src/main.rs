@@ -232,6 +232,7 @@ async fn ask_with_console_tools(
 ) -> Result<String> {
     let ignore = |_: &str| {};
     let ignore_delta = |_: &str| {};
+    let ignore_status = |_: &str, _: &str| {};
     let on_tool_started = |name: &str, detail: &str| {
         if detail.is_empty() {
             println!("  [tool] {name}");
@@ -248,6 +249,7 @@ async fn ask_with_console_tools(
     let callbacks = llm::TurnCallbacks {
         on_sentence: &ignore,
         on_delta: &ignore_delta,
+        on_status: &ignore_status,
         on_tool_started: &on_tool_started,
         on_tool_finished: &on_tool_finished,
     };
@@ -324,6 +326,7 @@ fn render_event(event: EngineEvent) {
         EngineEvent::Transcript { text, .. } => println!("Ты: {text}"),
         EngineEvent::AssistantSentence(_)
         | EngineEvent::AssistantDelta(_)
+        | EngineEvent::Status { .. }
         | EngineEvent::NowPlaying(_) => {}
         EngineEvent::TurnPerf(metrics) => println!("{}", perf_line(&metrics)),
         EngineEvent::AssistantReply {
