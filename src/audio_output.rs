@@ -22,6 +22,22 @@ fn svv_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn run_svv(cfg: &Config, args: &[&str]) -> Result<()> {
+    let _guard = svv_lock();
+    let mut command = Command::new(&cfg.soundvolumeview_bin);
+    command.args(args);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = command
+        .output()
+        .with_context(|| format!("failed to run {}", cfg.soundvolumeview_bin.display()))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        bail!("SoundVolumeView: {}", error.trim());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct AudioDevice {
     pub name: String,
@@ -370,6 +386,85 @@ pub fn set_volume(cfg: &Config, target: &str, device: Option<&str>, percent: u8)
     Ok(format!("Громкость «{}»: {actual}%.", device.name))
 }
 
+fn is_system_target(target: &str) -> bool {
+    target.trim().is_empty()
+        || matches!(
+            target.to_lowercase().as_str(),
+            "system" | "all" | "система" | "везде" | "всё" | "все"
+        )
+}
+
+/// Resolve the SoundVolumeView item id for a device or application target.
+/// Returns `(item_id, human_label, is_system)`.
+fn volume_target(
+    cfg: &Config,
+    target: &str,
+    device: Option<&str>,
+) -> Result<(String, String, bool)> {
+    if is_system_target(target) {
+        let device = match device.map(str::trim).filter(|query| !query.is_empty()) {
+            Some(query) if !is_default_query(query) => resolve(cfg, query)?,
+            _ => default_device(cfg)?,
+        };
+        return Ok((device.friendly_id, device.name, true));
+    }
+
+    let process = process_name(target);
+    Ok((process.clone(), process, false))
+}
+
+fn clamp_delta(value: i64) -> i64 {
+    value.clamp(-100, 100)
+}
+
+pub fn set_mute(cfg: &Config, action: &str, target: &str, device: Option<&str>) -> Result<String> {
+    if is_assistant_target(target) {
+        bail!(
+            "для голоса JARVIS используйте audio_output(action=volume, target=jarvis, value=0..100)"
+        );
+    }
+
+    let (item, label, _) = volume_target(cfg, target, device)?;
+    let flag = match action {
+        "mute" => "/Mute",
+        "unmute" => "/Unmute",
+        "toggle_mute" => "/Switch",
+        other => bail!("неизвестное действие mute: {other}"),
+    };
+    run_svv(cfg, &[flag, &item])?;
+
+    let verb = match action {
+        "mute" => "Выключил звук",
+        "unmute" => "Включил звук",
+        _ => "Переключил звук",
+    };
+    Ok(format!("{verb}: {label}."))
+}
+
+pub fn adjust_volume(
+    cfg: &Config,
+    target: &str,
+    device: Option<&str>,
+    delta: i64,
+) -> Result<String> {
+    let delta = clamp_delta(delta);
+    if is_assistant_target(target) {
+        let current = (crate::tts::volume() * 100.0).round() as i64;
+        let value = (current + delta).clamp(0, 100);
+        crate::tts::set_volume(value as f32 / 100.0);
+        return Ok(format!("Громкость JARVIS: {value}%."));
+    }
+
+    let (item, label, system) = volume_target(cfg, target, device)?;
+    run_svv(cfg, &["/ChangeVolume", &item, &delta.to_string()])?;
+    if system {
+        let actual = get_volume(cfg, Some(&item)).unwrap_or(0);
+        Ok(format!("Громкость «{label}»: {actual}% ({delta:+})."))
+    } else {
+        Ok(format!("Громкость {label} изменена на {delta:+}%."))
+    }
+}
+
 fn process_name(target: &str) -> String {
     let target = target
         .trim()
@@ -461,6 +556,11 @@ pub fn run(
             )),
             None => Ok(format!("Громкость вывода: {}%.", get_volume(cfg, device)?)),
         },
+        "mute" | "unmute" | "toggle_mute" => set_mute(cfg, action, target, device),
+        "adjust" => {
+            let delta = value.context("adjust требует value: например -10 или 10")?;
+            adjust_volume(cfg, target, device, delta)
+        }
         other => bail!("неизвестное действие audio_output: {other}"),
     }
 }
@@ -468,9 +568,9 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioDevice, DeviceClass, clamp_volume_percent, classify_device_query, device_matches,
-        device_needles, is_assistant_target, is_default_query, parse_volume_percent,
-        preferred_match, process_name, split_device_hints,
+        AudioDevice, DeviceClass, clamp_delta, clamp_volume_percent, classify_device_query,
+        device_matches, device_needles, is_assistant_target, is_default_query,
+        parse_volume_percent, preferred_match, process_name, split_device_hints,
     };
 
     fn device(name: &str, adapter: &str) -> AudioDevice {
@@ -481,6 +581,15 @@ mod tests {
             is_default: false,
             volume_percent: 0,
         }
+    }
+
+    #[test]
+    fn clamps_relative_volume_delta() {
+        assert_eq!(clamp_delta(-500), -100);
+        assert_eq!(clamp_delta(-10), -10);
+        assert_eq!(clamp_delta(0), 0);
+        assert_eq!(clamp_delta(10), 10);
+        assert_eq!(clamp_delta(500), 100);
     }
 
     #[test]

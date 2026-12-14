@@ -39,6 +39,38 @@ pub async fn capture(target: CaptureTarget) -> Result<ScreenCapture> {
         .map_err(|err| anyhow!("vision capture task: {err}"))?
 }
 
+/// Capture the screen or active window at full resolution and save it as PNG.
+/// Returns `(width, height, window_title)`.
+pub async fn save_png(
+    target: CaptureTarget,
+    path: std::path::PathBuf,
+) -> Result<(u32, u32, String)> {
+    tokio::task::spawn_blocking(move || {
+        let (image, window_title) = match target {
+            CaptureTarget::ActiveWindow => capture_active_window().or_else(|err| {
+                eprintln!("vision: active window capture failed ({err}); using primary screen");
+                capture_primary_screen()
+            })?,
+            CaptureTarget::Screen => capture_primary_screen()?,
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "не удалось создать папку для скриншота: {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let (width, height) = image.dimensions();
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .with_context(|| format!("не удалось сохранить скриншот: {}", path.display()))?;
+        Ok((width, height, window_title))
+    })
+    .await
+    .map_err(|err| anyhow!("screenshot task: {err}"))?
+}
+
 fn capture_blocking(target: CaptureTarget) -> Result<ScreenCapture> {
     let started = std::time::Instant::now();
     let (image, window_title) = match target {

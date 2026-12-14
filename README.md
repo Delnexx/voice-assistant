@@ -162,11 +162,24 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   returns available apps.
 - **`window_control`** - `active`, `list`, `list_monitors`,
   `focus`, `minimize`, `minimize_all`, `maximize`, `restore`, `close`,
-  `move_to_monitor`, and `tile`/`snap` by title or process substring.
-  Windows carry a monitor index and measured bounds; DPI/DWM-aware tiling
-  supports `full`, halves, and quarters on any monitor. Visible secondary
-  windows of the same process are minimized/closed together when appropriate.
-  `close` posts `WM_CLOSE` and is only used on an explicit user request.
+  `switch`/`switch_reverse` (Alt+Tab), `move_to_monitor`, and `tile`/`snap`
+  by title or process substring. Windows carry a monitor index and measured
+  bounds; DPI/DWM-aware tiling supports `full`, halves, and quarters on any
+  monitor. Visible secondary windows of the same process are minimized/closed
+  together when appropriate. `close` posts `WM_CLOSE` and is only used on an
+  explicit user request.
+- **`input_control`** - `SendInput` keyboard and mouse control: hotkeys
+  (`ctrl+c`, `alt+tab`, `win+d`, `f5`, ...), Unicode text, single key presses,
+  left/right clicks, wheel scrolling, plus semantic browser and YouTube
+  shortcuts. Focus is not changed automatically; call `window_control` first
+  when the target window is not already active. Typing and arbitrary hotkeys
+  are meant for explicit user requests.
+- **`system_control`** - display brightness through WMI (`get`/`set`/`adjust`;
+  external monitors often do not support it), lock/sleep/monitor off/show
+  desktop, standard Windows panels (Task Manager, Settings pages, Device
+  Manager, Services, folders), and screenshots. Full-screen/window screenshots
+  are saved as PNG under `Pictures\JARVIS Screenshots` and the path is copied
+  to the clipboard; `snip` opens the Snipping Tool.
 - **`pc_map`** - fast local map: environment passport, live windows with
   monitor index, monitors, installed apps, configured folders, and personal
   macros. `action=rescan` regenerates `pc_map.json`; the file is also
@@ -250,7 +263,9 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `get_weather` | Current weather for a city via Open-Meteo. |
 | `get_time` | Current local date and time. |
 | `open_app` | Launch an app/URI/URL with registry and Start Menu discovery. |
-| `window_control` | Inspect, focus, minimize, minimize all, maximize, restore, close, list monitors, or move windows to a monitor. |
+| `window_control` | Inspect, focus, minimize, minimize all, maximize, restore, close, switch, list monitors, or move/tile windows. |
+| `input_control` | Keyboard/mouse input, browser tab and YouTube shortcuts. |
+| `system_control` | Brightness, lock/sleep/monitor off, system panels, and screenshots. |
 | `pc_map` | Inspect the environment passport, windows with monitor index, monitors, apps, folders, and macros. |
 | `clipboard` | Read or write clipboard text. |
 | `system_info` | CPU, RAM, disks, and top processes. |
@@ -265,7 +280,7 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `spotify_ai_dj_prompt` | Real Spotify AI DJ prompt through ADB. |
 | `spotify_devices` | List or transfer Spotify Connect playback. |
 | `media_control` | SMTC now-playing and verified transport control for any player. |
-| `audio_output` | List/switch render devices and get/set output or JARVIS volume. |
+| `audio_output` | List/switch render devices, get/set/adjust output or JARVIS volume, mute/unmute. |
 | `read_file` | Read a text file under `JARVIS_TOOL_ROOT`. |
 | `write_file` | Create or replace a text file under `JARVIS_TOOL_ROOT`. |
 | `list_dir` | List a directory under `JARVIS_TOOL_ROOT`. |

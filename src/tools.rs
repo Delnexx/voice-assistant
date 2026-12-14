@@ -97,15 +97,74 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "window_control",
-                "description": "Inspect or control desktop windows: active, list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, move_to_monitor, tile/snap. close only when explicitly asked. query matches title or process; monitor is 1-based; layout selects a work-area region.",
+                "description": "Inspect or control desktop windows: active, list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, switch/switch_reverse (Alt+Tab), move_to_monitor, tile/snap. close only when explicitly asked. query matches title or process; monitor is 1-based; layout selects a work-area region.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["active", "list", "list_monitors", "focus", "minimize", "minimize_all", "maximize", "restore", "close", "move_to_monitor", "tile", "snap"]},
-                        "query": {"type": "string", "description": "Window title or process substring; required except active/list/list_monitors/minimize_all"},
+                        "action": {"type": "string", "enum": ["active", "list", "list_monitors", "focus", "minimize", "minimize_all", "maximize", "restore", "close", "switch", "switch_reverse", "move_to_monitor", "tile", "snap"]},
+                        "query": {"type": "string", "description": "Window title or process substring; required except active/list/list_monitors/minimize_all/switch/switch_reverse"},
                         "monitor": {"type": "integer", "description": "1-based monitor index; optional for tile/snap, required for move_to_monitor"},
                         "layout": {"type": "string", "enum": ["full", "left_half", "right_half", "top_left", "top_right", "bottom_left", "bottom_right"], "description": "Work-area layout; default full"},
                         "maximize": {"type": "boolean", "description": "Maximize after placing the window"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "input_control",
+                "description": "Send keyboard/mouse input to the foreground window and run standard browser/YouTube actions. Focus the target window first with window_control(action=focus,...). Use type_text only when the user explicitly asks to type; never type passwords, API keys or other secrets. hotkey accepts ctrl+c, ctrl+shift+t, alt+tab, alt+left, win+d, f5 and similar combos.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["hotkey", "type_text", "press", "click", "double_click", "right_click", "scroll", "browser", "youtube"]},
+                        "keys": {"type": "string", "description": "Key combination for action=hotkey, e.g. ctrl+shift+t or alt+left"},
+                        "text": {"type": "string", "description": "Text for action=type_text; max 4000 characters"},
+                        "key": {"type": "string", "description": "Key for action=press: enter, tab, esc, delete, space, f5, left, ..."},
+                        "count": {"type": "integer", "description": "Repeat count for action=press/click; 1..50 for press, 1..3 for click"},
+                        "amount": {"type": "integer", "description": "Scroll amount: positive up, negative down; one unit is 120"},
+                        "name": {
+                            "type": "string",
+                            "enum": [
+                                "new_tab", "close_tab", "reopen_tab", "next_tab", "prev_tab",
+                                "refresh", "back", "forward", "find", "address_bar",
+                                "zoom_in", "zoom_out", "zoom_reset",
+                                "play_pause", "seek_forward", "seek_backward", "seek_start",
+                                "seek_middle", "seek_end", "next_video", "prev_video",
+                                "fullscreen", "subtitles", "miniplayer", "mute",
+                                "volume_up", "volume_down"
+                            ],
+                            "description": "Browser or YouTube action for action=browser/action=youtube"
+                        }
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "system_control",
+                "description": "Windows system actions: get/set/adjust display brightness, lock/sleep, turn off the monitor, show the desktop, open system panels, or take a screenshot. Brightness only works on internal displays with WMI support. Lock/sleep/monitor_off only when the user explicitly asks.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["brightness_get", "brightness_set", "brightness_adjust", "lock", "sleep", "monitor_off", "show_desktop", "open_panel", "screenshot"]},
+                        "value": {"type": "integer", "description": "Brightness 0..100 for brightness_set, or a delta such as -10 for brightness_adjust"},
+                        "panel": {
+                            "type": "string",
+                            "enum": [
+                                "task_manager", "explorer", "settings", "display", "sound",
+                                "network", "bluetooth", "apps", "startup", "windows_update",
+                                "power", "about", "storage", "control_panel", "device_manager",
+                                "services", "recycle_bin", "downloads", "pictures", "documents",
+                                "screen_snip"
+                            ],
+                            "description": "Panel for action=open_panel"
+                        },
+                        "target": {"type": "string", "enum": ["full", "window", "snip"], "description": "Screenshot target: full screen (default), active window, or Snipping Tool"}
                     },
                     "required": ["action"]
                 }
@@ -377,14 +436,14 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "audio_output",
-                "description": "List Windows audio output devices, switch the output device, or get/set output volume. Use for 'переключи звук на наушники', 'выведи Spotify на колонки', 'громкость колонок 40', 'какая громкость системы'. For assistant voice volume use target='jarvis'.",
+                "description": "List Windows audio output devices, switch the output device, get/set/adjust output volume, or mute/unmute. Use for 'переключи звук на наушники', 'выведи Spotify на колонки', 'громкость колонок 40', 'тише на 10', 'выключи звук'. For assistant voice volume use target='jarvis'.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["list", "set", "volume", "get_volume"]},
+                        "action": {"type": "string", "enum": ["list", "set", "volume", "get_volume", "adjust", "mute", "unmute", "toggle_mute"]},
                         "target": {"type": "string", "description": "'system' for all apps, an app/process name, or 'jarvis' for assistant TTS volume"},
                         "device": {"type": "string", "description": "Device keyword or exact name: headphones, speakers, наушники, колонки, EDIFIER...; omit for default"},
-                        "value": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Volume percent 0..100 for action=volume"}
+                        "value": {"type": "integer", "description": "Volume 0..100 for action=volume, or a delta such as -10 for action=adjust"}
                     },
                     "required": ["action"]
                 }
@@ -588,6 +647,27 @@ pub async fn execute_timed(
                 args["monitor"].as_u64().map(|value| value as u32),
                 args["layout"].as_str().unwrap_or("full"),
                 args["maximize"].as_bool().unwrap_or(false),
+            )
+            .await
+        }
+        "input_control" => {
+            input_control_tool(
+                args["action"].as_str().unwrap_or(""),
+                args["keys"].as_str().unwrap_or(""),
+                args["text"].as_str().unwrap_or(""),
+                args["key"].as_str().unwrap_or(""),
+                args["count"].as_u64().unwrap_or(1) as u32,
+                args["amount"].as_i64().unwrap_or(0) as i32,
+                args["name"].as_str().unwrap_or(""),
+            )
+            .await
+        }
+        "system_control" => {
+            system_control_tool(
+                args["action"].as_str().unwrap_or(""),
+                args["value"].as_i64(),
+                args["panel"].as_str().unwrap_or(""),
+                args["target"].as_str().unwrap_or("full"),
             )
             .await
         }
@@ -849,10 +929,16 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
 
     for line in output.lines() {
         let line = line.trim();
-        let Some(position) = line.rfind(" - http") else {
+        // Tavily uses " - URL"; Bright Data, DuckDuckGo, Bing, Google News and
+        // Wikipedia use an em dash. Both formats must produce source chips.
+        let (position, url_offset) = if let Some(position) = line.rfind(" - http") {
+            (position, 3)
+        } else if let Some(position) = line.rfind(" — http") {
+            (position, 5)
+        } else {
             continue;
         };
-        let url = line[position + 3..].trim();
+        let url = line[position + url_offset..].trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             continue;
         }
@@ -1577,6 +1663,19 @@ async fn window_control(
                 ))
             }
         }
+        "switch" | "switch_reverse" => {
+            let spec = if action == "switch" {
+                "alt+tab"
+            } else {
+                "alt+shift+tab"
+            };
+            crate::input_control::hotkey(spec).await?;
+            Ok(if action == "switch" {
+                "Переключил на следующее окно.".to_string()
+            } else {
+                "Переключил на предыдущее окно.".to_string()
+            })
+        }
         "move_to_monitor" => {
             let monitor = monitor.ok_or_else(|| anyhow::anyhow!("нужен monitor: 1..N"))?;
             let outcome =
@@ -1592,6 +1691,48 @@ async fn window_control(
             Ok(format_window_outcome(action, query, outcome))
         }
         other => anyhow::bail!("неизвестное действие window_control: {other}"),
+    }
+}
+
+async fn input_control_tool(
+    action: &str,
+    keys: &str,
+    text: &str,
+    key: &str,
+    count: u32,
+    amount: i32,
+    name: &str,
+) -> Result<String> {
+    match action {
+        "hotkey" => crate::input_control::hotkey(keys).await,
+        "type_text" => crate::input_control::type_text(text).await,
+        "press" => crate::input_control::press(key, count).await,
+        "click" => crate::input_control::click("left", count).await,
+        "double_click" => crate::input_control::click("left", 2).await,
+        "right_click" => crate::input_control::click("right", count).await,
+        "scroll" => crate::input_control::scroll(amount).await,
+        "browser" => crate::input_control::browser(name).await,
+        "youtube" => crate::input_control::youtube(name).await,
+        other => anyhow::bail!("неизвестное действие input_control: {other}"),
+    }
+}
+
+async fn system_control_tool(
+    action: &str,
+    value: Option<i64>,
+    panel: &str,
+    target: &str,
+) -> Result<String> {
+    match action {
+        "brightness_get" => crate::system_control::brightness("get", value).await,
+        "brightness_set" => crate::system_control::brightness("set", value).await,
+        "brightness_adjust" => crate::system_control::brightness("adjust", value).await,
+        "lock" | "sleep" | "monitor_off" | "show_desktop" => {
+            crate::system_control::power(action).await
+        }
+        "open_panel" => crate::system_control::open_panel(panel).await,
+        "screenshot" => crate::system_control::screenshot(target).await,
+        other => anyhow::bail!("неизвестное действие system_control: {other}"),
     }
 }
 
@@ -3305,6 +3446,17 @@ mod tests {
         assert_eq!(sources[1].url, "https://example.com/page?q=1");
     }
 
+    #[test]
+    fn extracts_sources_from_em_dash_results() {
+        let output = "1. Новость — https://example.com/news\n2. Ещё — https://example.com/other";
+        let sources = extract_sources(output);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].title, "Новость");
+        assert_eq!(sources[0].url, "https://example.com/news");
+        assert_eq!(sources[1].title, "Ещё");
+        assert_eq!(sources[1].url, "https://example.com/other");
+    }
+
     fn playlists() -> Vec<LocalPlaylist> {
         vec![LocalPlaylist {
             playlist: "Local Mix".to_string(),
@@ -3535,7 +3687,14 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        for name in ["open_app", "window_control", "clipboard", "system_info"] {
+        for name in [
+            "open_app",
+            "window_control",
+            "input_control",
+            "system_control",
+            "clipboard",
+            "system_info",
+        ] {
             assert!(names.contains(&name), "missing tool schema: {name}");
         }
     }
