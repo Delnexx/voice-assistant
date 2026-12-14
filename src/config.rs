@@ -258,7 +258,7 @@ pub struct ServicesSettings {
     pub shell: bool,
     /// `confirm` (ask before every command) or `safe` (allow only safe commands).
     pub shell_mode: String,
-    /// `auto`, `duckduckgo`, or `tavily`.
+    /// `auto`, `wigolo`, `duckduckgo`, or `tavily`.
     pub search_mode: String,
 }
 
@@ -551,6 +551,7 @@ impl Settings {
         self.services.search_mode = match self.services.search_mode.trim().to_lowercase().as_str() {
             "duckduckgo" | "ddg" => "duckduckgo".to_string(),
             "tavily" => "tavily".to_string(),
+            "wigolo" => "wigolo".to_string(),
             _ => "auto".to_string(),
         };
 
@@ -875,6 +876,8 @@ pub struct Config {
     pub tavily_api_key: Option<String>,
     pub brightdata_api_key: Option<String>,
     pub brightdata_zone: String,
+    pub wigolo_url: String,
+    pub wigolo_bin: Option<String>,
     pub piper_length: String,
     pub piper_silence: String,
     pub tts_engine: String,
@@ -1104,6 +1107,15 @@ impl Config {
                 .filter(|s| !s.trim().is_empty()),
             brightdata_zone: std::env::var("BRIGHTDATA_ZONE")
                 .unwrap_or_else(|_| "serp_api1".to_string()),
+            wigolo_url: std::env::var("WIGOLO_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:3333".to_string()),
+            wigolo_bin: std::env::var("WIGOLO_BIN")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
             piper_length: std::env::var("PIPER_LENGTH_SCALE")
                 .unwrap_or_else(|_| "0.85".to_string()),
             piper_silence: std::env::var("PIPER_SENTENCE_SILENCE")
@@ -1438,6 +1450,8 @@ impl Config {
             ),
             format!("VISION_URL={}", self.vision_url),
             format!("VISION_MODEL={}", self.vision_model),
+            format!("WIGOLO_URL={}", self.wigolo_url),
+            format!("WIGOLO_BIN={}", option_or_unset(self.wigolo_bin.as_deref())),
             format!("LLM_TEMPERATURE={}", self.temperature),
             format!(
                 "LLM_REASONING_EFFORT={}",

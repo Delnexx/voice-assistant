@@ -62,7 +62,7 @@ export interface ServicesSettings {
   media: boolean;
   shell: boolean;
   shell_mode: "confirm" | "safe";
-  search_mode: "auto" | "duckduckgo" | "tavily";
+  search_mode: "auto" | "wigolo" | "duckduckgo" | "tavily";
 }
 
 export interface PersonalitySettings {
@@ -140,6 +140,7 @@ export interface TranscriptEntry {
   at: number;
   sources?: SourceLink[];
   attachments?: string[];
+  trace?: string[];
 }
 
 export interface SourceLink {

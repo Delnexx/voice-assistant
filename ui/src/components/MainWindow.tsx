@@ -85,6 +85,46 @@ function sourceCountLabel(count: number): string {
   return `${count} источников`;
 }
 
+function traceForToolStarted(name?: string, detail?: string): string | null {
+  const clean = (detail ?? "").trim();
+  switch (name) {
+    case "web_search":
+      return clean ? `Ищу в интернете: «${clean}»` : "Поиск в интернете";
+    case "fetch_page":
+      return clean ? `Читаю страницу: ${clean}` : "Читаю страницу";
+    case "get_weather":
+      return clean ? `Уточняю погоду: ${clean}` : "Уточняю погоду";
+    case "see_screen":
+      return "Смотрю на экран";
+    default:
+      return null;
+  }
+}
+
+function traceForToolFinished(
+  name?: string,
+  summary?: string,
+  sources?: SourceLink[],
+): string | null {
+  const lower = (summary ?? "").toLowerCase();
+  switch (name) {
+    case "web_search": {
+      if ((sources?.length ?? 0) > 0) return `Найдено источников: ${sources!.length}`;
+      if (lower.includes("не дал")) return "Поиск не дал результатов";
+      if (lower.includes("ошибка")) return "Ошибка поиска";
+      return null;
+    }
+    case "fetch_page":
+      return lower.includes("ошибка") ? null : "Страница прочитана";
+    case "see_screen":
+      return lower.includes("ошибка") ? null : "Снимок экрана проанализирован";
+    case "get_weather":
+      return lower.includes("ошибка") ? null : "Погода получена";
+    default:
+      return null;
+  }
+}
+
 export default function MainWindow({ initial }: { initial: InitialState }) {
   const [state, setState] = useState<AssistantState>(initial.state);
   const [muted, setMutedState] = useState(initial.muted);
@@ -122,10 +162,14 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const [streaming, setStreaming] = useState(false);
   const [activity, setActivity] = useState<ToolActivity | null>(null);
   const [liveSources, setLiveSources] = useState<SourceLink[]>([]);
+  const [liveTrace, setLiveTrace] = useState<string[]>([]);
+  const [draftReply, setDraftReply] = useState("");
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
   const levelRef = useRef<AudioLevel>(initial.audio_level);
   const pendingSourcesRef = useRef<SourceLink[]>([]);
+  const pendingTraceRef = useRef<string[]>([]);
+  const sawDeltasRef = useRef(false);
   const outputTimer = useRef<number | undefined>(undefined);
   const ttsTimer = useRef<number | undefined>(undefined);
   const ttsDraggingUntil = useRef(0);
@@ -308,10 +352,14 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     void listenTranscript((next) => {
       if (!active) return;
       pendingSourcesRef.current = [];
+      pendingTraceRef.current = [];
+      sawDeltasRef.current = false;
       setTranscript(next);
       setStreaming(false);
       setActivity(null);
       setLiveSources([]);
+      setLiveTrace([]);
+      setDraftReply("");
     }).then((stop) => {
       if (active) unlistenTranscript = stop;
       else stop();
@@ -341,6 +389,11 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         if (next === "idle" || next === "muted") {
           setStreaming(false);
           setActivity(null);
+          setDraftReply("");
+          setLiveSources([]);
+          setLiveTrace([]);
+          pendingTraceRef.current = [];
+          sawDeltasRef.current = false;
         }
         if (next === "thinking") setStreaming(true);
         void applyIslandMode(islandModeRef.current, next);
@@ -357,8 +410,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         };
         if (data.text?.trim() || (data.attachments?.length ?? 0) > 0) {
           pendingSourcesRef.current = [];
+          pendingTraceRef.current = [];
+          sawDeltasRef.current = false;
           setActivity(null);
           setLiveSources([]);
+          setLiveTrace([]);
+          setDraftReply("");
           setTranscript((current) => [
             ...current.slice(-499),
             {
@@ -370,12 +427,29 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           ]);
           setStreaming(true);
         }
+      } else if (event.type === "assistant_delta") {
+        const delta = String(event.data ?? "");
+        if (delta) {
+          sawDeltasRef.current = true;
+          setDraftReply((current) => current + delta);
+          setStreaming(true);
+        }
+      } else if (event.type === "assistant_sentence") {
+        const sentence = String(event.data ?? "").trim();
+        if (sentence && !sawDeltasRef.current) {
+          setDraftReply((current) => (current ? `${current} ${sentence}` : sentence));
+        }
       } else if (event.type === "assistant_reply") {
         const data = event.data as { text?: string; interrupted?: boolean };
         const sources = pendingSourcesRef.current;
+        const trace = pendingTraceRef.current;
         pendingSourcesRef.current = [];
+        pendingTraceRef.current = [];
+        sawDeltasRef.current = false;
         setActivity(null);
         setLiveSources([]);
+        setLiveTrace([]);
+        setDraftReply("");
         setStreaming(false);
         if (data.text?.trim()) {
           setTranscript((current) => [
@@ -385,21 +459,41 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
               text: data.text!,
               at: Date.now(),
               sources: sources.length > 0 ? sources : undefined,
+              trace: trace.length > 0 ? trace : undefined,
             },
           ]);
         }
       } else if (event.type === "tool_started") {
         const data = event.data as { name?: string; detail?: string };
         const detail = data.detail?.trim() || undefined;
+        const step = traceForToolStarted(data.name, detail);
+        if (step) {
+          pendingTraceRef.current = [...pendingTraceRef.current, step];
+          setLiveTrace(pendingTraceRef.current);
+        }
         if (data.name === "web_search") {
           setActivity({ label: "Ищу в интернете", detail });
         } else if (data.name === "fetch_page") {
           setActivity({ label: "Читаю страницу", detail });
+        } else if (data.name === "get_weather") {
+          setActivity({ label: "Уточняю погоду", detail });
+        } else if (data.name === "see_screen") {
+          setActivity({ label: "Смотрю на экран", detail });
         } else if (data.name) {
           setActivity(null);
         }
       } else if (event.type === "tool_finished") {
-        const data = event.data as { name?: string; sources?: SourceLink[] };
+        const data = event.data as {
+          name?: string;
+          summary?: string;
+          sources?: SourceLink[];
+        };
+        const summary = data.summary ?? "";
+        const step = traceForToolFinished(data.name, summary, data.sources);
+        if (step) {
+          pendingTraceRef.current = [...pendingTraceRef.current, step];
+          setLiveTrace(pendingTraceRef.current);
+        }
         if (data.name === "web_search") {
           const found = data.sources ?? [];
           if (found.length > 0) {
@@ -414,7 +508,14 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
               label: `Нашёл ${sourceCountLabel(pendingSourcesRef.current.length)}`,
             });
           } else {
-            setActivity({ label: "Ничего не нашёл" });
+            const lower = summary.toLowerCase();
+            if (lower.includes("не дал")) {
+              setActivity({ label: "Поиск не дал результатов" });
+            } else if (lower.includes("ошибка")) {
+              setActivity({ label: "Ошибка поиска" });
+            } else {
+              setActivity({ label: "Проверяю результаты" });
+            }
           }
         }
       } else if (event.type === "barge_mode_changed") {
@@ -430,8 +531,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       } else if (event.type === "error") {
         setActivity(null);
         setLiveSources([]);
+        setLiveTrace([]);
+        setDraftReply("");
         setStreaming(false);
         pendingSourcesRef.current = [];
+        pendingTraceRef.current = [];
+        sawDeltasRef.current = false;
         showNotice(humanizeError(String(event.data ?? "")));
       }
     }).then((stop) => {
@@ -578,8 +683,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     if (!text && attachments.length === 0) return;
     setInput("");
     pendingSourcesRef.current = [];
+    pendingTraceRef.current = [];
+    sawDeltasRef.current = false;
     setActivity(null);
     setLiveSources([]);
+    setLiveTrace([]);
+    setDraftReply("");
     setStreaming(true);
     try {
       await sendAsk(text, attachments);
@@ -595,8 +704,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
 
   const interrupt = async () => {
     pendingSourcesRef.current = [];
+    pendingTraceRef.current = [];
+    sawDeltasRef.current = false;
     setActivity(null);
     setLiveSources([]);
+    setLiveTrace([]);
+    setDraftReply("");
     setStreaming(false);
     try {
       await interruptTurn();
@@ -673,6 +786,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 streaming={streaming}
                 activity={activity}
                 liveSources={liveSources}
+                liveTrace={liveTrace}
+                streamingReply={draftReply}
                 suspended={!windowVisible}
                 muted={muted}
                 input={input}

@@ -32,6 +32,8 @@ interface DialogueViewProps {
   streaming: boolean;
   activity: ToolActivity | null;
   liveSources: SourceLink[];
+  liveTrace: string[];
+  streamingReply: string;
   suspended: boolean;
   muted: boolean;
   input: string;
@@ -111,48 +113,51 @@ function readAttachmentFile(file: File): Promise<ChatAttachmentInput | null> {
   });
 }
 
-function SourceList({ sources }: { sources: SourceLink[] }) {
+function SearchTracePanel({
+  sources = [],
+  trace = [],
+  live = false,
+}: {
+  sources?: SourceLink[];
+  trace?: string[];
+  live?: boolean;
+}) {
+  const steps = trace ?? [];
+  if (sources.length === 0 && steps.length === 0) return null;
   return (
-    <div className="source-list">
-      <span className="source-list-label">Источники</span>
-      {sources.map((source) => (
-        <button
-          key={source.url}
-          type="button"
-          className="source-link"
-          title={source.url}
-          onClick={() => void openSource(source.url).catch(() => {})}
-        >
-          <span className="source-link-title">{source.title}</span>
-          <span className="source-link-domain">{sourceDomain(source.url)}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function LiveSearchResults({ sources }: { sources: SourceLink[] }) {
-  if (sources.length === 0) return null;
-  return (
-    <details className="search-live" open>
-      <summary>Результаты поиска · {sources.length}</summary>
-      <div className="search-live-list">
-        {sources.map((source) => (
-          <button
-            key={source.url}
-            type="button"
-            className="search-live-item"
-            title={source.url}
-            onClick={() => void openSource(source.url).catch(() => {})}
-          >
-            <span className="search-live-head">
-              <span className="search-live-title">{source.title}</span>
-              <span className="search-live-domain">{sourceDomain(source.url)}</span>
-            </span>
-            {source.snippet && <span className="search-live-snippet">{source.snippet}</span>}
-          </button>
-        ))}
-      </div>
+    <details className={live ? "search-live" : "answer-search"} open>
+      <summary>
+        {live ? "Ход поиска" : "Поиск и источники"}
+        {sources.length > 0 ? ` · ${sources.length}` : ""}
+      </summary>
+      {steps.length > 0 && (
+        <ol className="search-trace-steps">
+          {steps.map((step, index) => (
+            <li key={`${step}-${index}`}>{step}</li>
+          ))}
+        </ol>
+      )}
+      {sources.length > 0 && (
+        <div className="search-live-list">
+          {sources.map((source) => (
+            <button
+              key={source.url}
+              type="button"
+              className="search-source-card"
+              title={source.url}
+              onClick={() => void openSource(source.url).catch(() => {})}
+            >
+              <span className="search-live-head">
+                <span className="search-live-title">{source.title}</span>
+                <span className="search-live-domain">{sourceDomain(source.url)}</span>
+              </span>
+              {source.snippet && (
+                <span className="search-live-snippet">{source.snippet}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
     </details>
   );
 }
@@ -164,6 +169,8 @@ export default function DialogueView({
   streaming,
   activity,
   liveSources,
+  liveTrace,
+  streamingReply,
   suspended,
   muted,
   input,
@@ -185,7 +192,7 @@ export default function DialogueView({
   useEffect(() => {
     const node = scrollRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [activity, streaming, transcript, liveSources]);
+  }, [activity, streaming, transcript, liveSources, liveTrace, streamingReply]);
 
   const refreshSessions = useCallback(async () => {
     setHistoryLoading(true);
@@ -406,15 +413,51 @@ export default function DialogueView({
                         </div>
                       )}
                     </div>
-                    {!user && !system && (entry.sources?.length ?? 0) > 0 && (
-                      <SourceList sources={entry.sources!} />
-                    )}
+                    {!user &&
+                      !system &&
+                      ((entry.sources?.length ?? 0) > 0 ||
+                        (entry.trace?.length ?? 0) > 0) && (
+                        <SearchTracePanel
+                          sources={entry.sources}
+                          trace={entry.trace}
+                        />
+                      )}
                   </div>
                 </div>
               );
             })}
 
-            {streaming && (
+            {streaming && streamingReply.trim() && (
+              <div className="message-row is-assistant">
+                <span className="message-orb">
+                  <span className="mini-orb is-small" />
+                </span>
+                <div className="message-stack message-stack-wide">
+                  <div className="message-bubble message-assistant message-draft">
+                    {streamingReply}
+                    <span className="draft-caret" aria-hidden="true" />
+                  </div>
+                  <SearchTracePanel
+                    sources={liveSources}
+                    trace={liveTrace}
+                    live
+                  />
+                  {activity &&
+                    liveSources.length === 0 &&
+                    liveTrace.length === 0 && (
+                      <div className="search-live draft-activity">
+                        <span className="search-spinner" />
+                        <span className="activity-label">{activity.label}</span>
+                        {activity.detail && (
+                          <span className="activity-detail">{activity.detail}</span>
+                        )}
+                      </div>
+                    )}
+                </div>
+              </div>
+            )}
+
+            {streaming && !streamingReply.trim() && (
               <div className="message-row is-assistant">
                 <span className="message-orb">
                   <span className="mini-orb is-small" />
@@ -437,7 +480,11 @@ export default function DialogueView({
                       </>
                     )}
                   </div>
-                  <LiveSearchResults sources={liveSources} />
+                  <SearchTracePanel
+                    sources={liveSources}
+                    trace={liveTrace}
+                    live
+                  />
                 </div>
               </div>
             )}

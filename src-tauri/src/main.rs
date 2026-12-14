@@ -47,6 +47,9 @@ struct TranscriptEntry {
     sources: Vec<SourceLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<String>,
+    /// Human-readable search/tool trace shown under the assistant answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trace: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -161,6 +164,8 @@ struct Snapshot {
     audio_level: AudioLevel,
     #[serde(skip)]
     pending_sources: Vec<SourceLink>,
+    #[serde(skip)]
+    pending_trace: Vec<String>,
 }
 
 impl Snapshot {
@@ -175,6 +180,7 @@ impl Snapshot {
             audio_outputs: Vec::new(),
             audio_level: AudioLevel::default(),
             pending_sources: Vec::new(),
+            pending_trace: Vec::new(),
         }
     }
 }
@@ -358,6 +364,7 @@ fn push_transcript(
     text: &str,
     sources: Vec<SourceLink>,
     attachments: Vec<String>,
+    trace: Vec<String>,
 ) {
     if text.trim().is_empty() && attachments.is_empty() {
         return;
@@ -368,9 +375,56 @@ fn push_transcript(
         at: now_ms(),
         sources,
         attachments,
+        trace,
     });
     if snapshot.transcript.len() > 500 {
         snapshot.transcript.remove(0);
+    }
+}
+
+fn tool_started_trace(name: &str, detail: &str) -> Option<String> {
+    let detail = detail.trim();
+    match name {
+        "web_search" => Some(if detail.is_empty() {
+            "Поиск в интернете".to_string()
+        } else {
+            format!("Ищу в интернете: «{detail}»")
+        }),
+        "fetch_page" => Some(if detail.is_empty() {
+            "Читаю страницу".to_string()
+        } else {
+            format!("Читаю страницу: {detail}")
+        }),
+        "get_weather" => Some(if detail.is_empty() {
+            "Уточняю погоду".to_string()
+        } else {
+            format!("Уточняю погоду: {detail}")
+        }),
+        "see_screen" => Some("Смотрю на экран".to_string()),
+        _ => None,
+    }
+}
+
+fn tool_finished_trace(name: &str, summary: &str, sources: &[SourceLink]) -> Option<String> {
+    let lower = summary.to_lowercase();
+    match name {
+        "web_search" => {
+            if !sources.is_empty() {
+                Some(format!("Найдено источников: {}", sources.len()))
+            } else if lower.contains("не дал") {
+                Some("Поиск не дал результатов".to_string())
+            } else if lower.contains("ошибка") {
+                Some("Ошибка поиска".to_string())
+            } else {
+                None
+            }
+        }
+        "fetch_page" if !lower.contains("ошибка") => Some("Страница прочитана".to_string()),
+        "see_screen" if !lower.contains("ошибка") => {
+            Some("Снимок экрана проанализирован".to_string())
+        }
+        "get_weather" if !lower.contains("ошибка") => Some("Погода получена".to_string()),
+        _ => None,
     }
 }
 
@@ -390,31 +444,54 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
             text, attachments, ..
         } => {
             snapshot.pending_sources.clear();
-            push_transcript(snapshot, "user", text, Vec::new(), attachments.clone());
+            snapshot.pending_trace.clear();
+            push_transcript(
+                snapshot,
+                "user",
+                text,
+                Vec::new(),
+                attachments.clone(),
+                Vec::new(),
+            );
         }
         EngineEvent::AssistantReply { text, .. } => {
             let sources = std::mem::take(&mut snapshot.pending_sources);
-            push_transcript(snapshot, "assistant", text, sources, Vec::new());
+            let trace = std::mem::take(&mut snapshot.pending_trace);
+            push_transcript(snapshot, "assistant", text, sources, Vec::new(), trace);
         }
-        EngineEvent::ToolFinished {
-            name, sources, ..
-        } if name == "web_search" => {
-            for source in sources {
-                if !snapshot
-                    .pending_sources
-                    .iter()
-                    .any(|known| known.url == source.url)
-                {
-                    snapshot.pending_sources.push(source.clone());
-                }
+        EngineEvent::ToolStarted { name, detail } => {
+            if let Some(step) = tool_started_trace(name, detail) {
+                snapshot.pending_trace.push(step);
             }
         }
-        EngineEvent::ToolFinished { .. } => {}
+        EngineEvent::ToolFinished {
+            name,
+            summary,
+            sources,
+        } => {
+            if name == "web_search" {
+                for source in sources {
+                    if !snapshot
+                        .pending_sources
+                        .iter()
+                        .any(|known| known.url == source.url)
+                    {
+                        snapshot.pending_sources.push(source.clone());
+                    }
+                }
+            }
+            if let Some(step) = tool_finished_trace(name, summary, sources) {
+                snapshot.pending_trace.push(step);
+            }
+        }
         EngineEvent::BargeModeChanged(mode) => snapshot.barge_mode = *mode,
         EngineEvent::TtsVolumeChanged(_) => {}
         // Technical diagnostics stay out of the human-facing transcript; the
         // UI maps live errors to friendly notices instead.
-        EngineEvent::Error(_) => snapshot.pending_sources.clear(),
+        EngineEvent::Error(_) => {
+            snapshot.pending_sources.clear();
+            snapshot.pending_trace.clear();
+        }
         _ => {}
     }
 }
@@ -1541,6 +1618,7 @@ fn load_chat_session(
             .map_err(|_| "snapshot lock poisoned".to_string())?;
         snapshot.transcript = transcript.clone();
         snapshot.pending_sources.clear();
+        snapshot.pending_trace.clear();
     }
     *state
         .active_session
@@ -1560,6 +1638,7 @@ fn new_chat(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String
             .map_err(|_| "snapshot lock poisoned".to_string())?;
         snapshot.transcript.clear();
         snapshot.pending_sources.clear();
+        snapshot.pending_trace.clear();
     }
     *state
         .active_session
@@ -1601,6 +1680,7 @@ fn delete_chat_session(
         if let Ok(mut snapshot) = state.snapshot.lock() {
             snapshot.transcript.clear();
             snapshot.pending_sources.clear();
+            snapshot.pending_trace.clear();
         }
         let _ = app.emit(TRANSCRIPT_EVENT, Vec::<TranscriptEntry>::new());
         let _ = state.commands.send(EngineCommand::ResetConversation);

@@ -10,11 +10,13 @@ export function SegmentedControl<T extends string>({
   options,
   onChange,
   ariaLabel,
+  wide = false,
 }: {
   value: T;
   options: SegmentedOption<T>[];
   onChange: (value: T) => void;
   ariaLabel?: string;
+  wide?: boolean;
 }) {
   const index = Math.max(
     0,
@@ -22,7 +24,7 @@ export function SegmentedControl<T extends string>({
   );
   return (
     <div
-      className="segmented"
+      className={`segmented ${wide ? "is-wide" : ""}`}
       role="tablist"
       aria-label={ariaLabel}
       style={

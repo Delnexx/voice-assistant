@@ -654,8 +654,8 @@ button:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  transform: translate3d(calc(var(--parallax-x, 0) * 7px), calc(var(--parallax-y, 0) * 5px), 0);
-  will-change: transform;
+  /* The orb stays fixed; only the ambient background reacts to the pointer. */
+  transform: none;
 }
 
 .orb-stage {
@@ -1603,6 +1603,7 @@ select.field-input option {
   display: grid;
   width: 188px;
   flex-shrink: 0;
+  max-width: 100%;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   border-radius: 12px;
@@ -1628,10 +1629,17 @@ select.field-input option {
   transition: transform 480ms var(--ease-out);
 }
 
+.segmented.is-wide {
+  width: 252px;
+}
+
 .segmented-item {
   position: relative;
   z-index: 1;
   height: 30px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border: 0;
   border-radius: 9px;
   background: transparent;
@@ -2466,25 +2474,107 @@ select.field-input option {
   transform: none;
 }
 
-.search-live {
+.search-live,
+.answer-search {
   width: 100%;
   margin-top: 4px;
   border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   background: rgba(255, 255, 255, 0.02);
   padding: 10px 12px;
-  opacity: 0.78;
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
 }
 
-.search-live summary {
+.search-live {
+  opacity: 0.78;
+}
+
+.answer-search {
+  border-top-color: rgba(255, 255, 255, 0.1);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+}
+
+.draft-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0.8;
+}
+
+.search-trace-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding: 0 0 0 18px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.search-trace-steps li::marker {
+  color: rgba(125, 232, 255, 0.65);
+}
+
+.search-source-card {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 3px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  background: rgba(255, 255, 255, 0.018);
+  padding: 7px 9px;
+  text-align: left;
+  transition:
+    border-color 280ms var(--ease-out),
+    background-color 280ms var(--ease-out);
+}
+
+.search-source-card:hover {
+  border-color: rgba(125, 232, 255, 0.24);
+  background: rgba(125, 232, 255, 0.06);
+}
+
+.message-draft {
+  white-space: pre-wrap;
+}
+
+.draft-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.12em;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: draft-blink 900ms var(--ease-out) infinite;
+}
+
+@keyframes draft-blink {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.search-live summary,
+.answer-search summary {
   cursor: pointer;
   font-size: 11.5px;
   font-weight: 500;
   letter-spacing: 0.02em;
   color: var(--text-secondary);
   user-select: none;
+}
+
+.search-live summary:hover,
+.answer-search summary:hover {
+  color: #d1d5db;
 }
 
 .search-live-list {
