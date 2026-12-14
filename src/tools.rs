@@ -657,7 +657,7 @@ pub async fn execute_timed(
                 args["text"].as_str().unwrap_or(""),
                 args["key"].as_str().unwrap_or(""),
                 args["count"].as_u64().unwrap_or(1) as u32,
-                args["amount"].as_i64().unwrap_or(0) as i32,
+                args["amount"].as_i64().unwrap_or(0).clamp(-20, 20) as i32,
                 args["name"].as_str().unwrap_or(""),
             )
             .await
