@@ -24,6 +24,12 @@ export type IconName =
   | "close"
   | "minimize"
   | "maximize"
+  | "download"
+  | "plus"
+  | "history"
+  | "paperclip"
+  | "file"
+  | "image"
   | "spark";
 
 const paths: Record<IconName, ReactNode> = {
@@ -121,6 +127,35 @@ const paths: Record<IconName, ReactNode> = {
   close: <path d="m6 6 12 12M18 6 6 18" />,
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />,
+  download: (
+    <>
+      <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5" />
+      <path d="M5 19.5h14" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  history: (
+    <>
+      <path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.5" />
+      <path d="M4 4.5v4h4M12 8v4.5l3 1.8" />
+    </>
+  ),
+  paperclip: (
+    <path d="m7 12.5 5.7-5.7a3 3 0 0 1 4.3 4.3l-6.8 6.8a4.5 4.5 0 0 1-6.4-6.4l6.6-6.6" />
+  ),
+  file: (
+    <>
+      <path d="M7 3.5h6.5L18 8v12.5H7V3.5Z" />
+      <path d="M13.5 3.5V8H18" />
+    </>
+  ),
+  image: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+      <circle cx="9" cy="10" r="1.4" />
+      <path d="m5 17 4.5-4.5 3 3 2.5-2.5L19 17" />
+    </>
+  ),
   spark: (
     <>
       <path d="M12 3.5c.7 4.8 3.3 7.4 8.1 8.1-4.8.7-7.4 3.3-8.1 8.1-.7-4.8-3.3-7.4-8.1-8.1 4.8-.7 7.4-3.3 8.1-8.1Z" />

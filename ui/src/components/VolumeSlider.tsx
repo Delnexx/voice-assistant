@@ -19,8 +19,8 @@ export function VolumeSlider({
   return (
     <label className={`block ${disabled ? "opacity-45" : ""}`}>
       <span className="mb-2 flex items-center justify-between gap-3">
-        <span className="text-[12px] text-slate-300">{label}</span>
-        <span className="tabular-nums text-[11px] text-cyan-100/70">{safeValue}%</span>
+        <span className="text-[13px] text-[#e5e7eb]">{label}</span>
+        <span className="tabular-nums text-[12px] text-[#8be9ff]">{safeValue}%</span>
       </span>
       <input
         type="range"
@@ -33,7 +33,7 @@ export function VolumeSlider({
         className="volume-slider"
         style={{ "--value": `${safeValue}%` } as CSSProperties}
       />
-      {hint && <span className="mt-1.5 block text-[10px] text-slate-500">{hint}</span>}
+      {hint && <span className="mt-1.5 block text-[11.5px] text-[#9ca3af]">{hint}</span>}
     </label>
   );
 }

@@ -40,7 +40,7 @@ export default function App() {
     return (
       <div
         className={`h-screen w-screen ${
-          view === "island" ? "bg-transparent" : "bg-[#060a14]"
+          view === "island" ? "bg-transparent" : "bg-[#07090e]"
         }`}
       />
     );

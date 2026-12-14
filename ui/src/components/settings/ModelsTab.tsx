@@ -9,6 +9,7 @@ import {
   type SpeechMode,
 } from "../../lib/ipc";
 import { Icon } from "../Icon";
+import { SegmentedControl } from "../SegmentedControl";
 
 const providers: { id: LlmProvider; label: string; base: string; model: string }[] = [
   {
@@ -117,28 +118,48 @@ const ttsApiModels: Record<string, { id: string; label: string }[]> = {
   custom: [],
 };
 
+const modeOptions: { value: SpeechMode; label: string }[] = [
+  { value: "local", label: "Локально" },
+  { value: "api", label: "Через API" },
+];
+
+const personalityPresets: {
+  id: JarvisSettings["personality"]["preset"];
+  title: string;
+  hint: string;
+}[] = [
+  {
+    id: "default",
+    title: "По умолчанию",
+    hint: "Базовый характер JARVIS из системного промпта",
+  },
+  {
+    id: "concise",
+    title: "Краткий ассистент",
+    hint: "Коротко и по делу, без вступлений и повторов",
+  },
+  {
+    id: "jarvis",
+    title: "Как Джарвис из фильма",
+    hint: "Собранный, вежливый, с лёгкой сдержанной иронией",
+  },
+  {
+    id: "friendly",
+    title: "Дружелюбный",
+    hint: "Тёплый и простой стиль общения",
+  },
+  {
+    id: "custom",
+    title: "Свой текст",
+    hint: "Собственный блок стиля и характера",
+  },
+];
+
 function formatSize(bytes: number): string {
   if (bytes <= 0) return "размер уточняется";
   const mb = bytes / (1024 * 1024);
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} ГБ`;
   return `${Math.max(1, Math.round(mb))} МБ`;
-}
-
-function modeButton(
-  value: SpeechMode,
-  current: SpeechMode,
-  label: string,
-  onSelect: (mode: SpeechMode) => void,
-) {
-  return (
-    <button
-      type="button"
-      className={`mode-pill ${current === value ? "is-selected" : ""}`}
-      onClick={() => onSelect(value)}
-    >
-      {label}
-    </button>
-  );
 }
 
 export default function ModelsTab({
@@ -177,6 +198,7 @@ export default function ModelsTab({
       llm: current.llm,
       stt: current.stt,
       tts: { ...current.tts, volume: settings.tts.volume },
+      personality: current.personality,
     };
     draftRef.current = merged;
     setDraft(merged);
@@ -275,6 +297,15 @@ export default function ModelsTab({
     }
   };
 
+  const savePersonality = (
+    partial: Partial<JarvisSettings["personality"]>,
+  ) => {
+    enqueueSave({
+      ...draftRef.current,
+      personality: { ...draftRef.current.personality, ...partial },
+    });
+  };
+
   const downloadState = (id: string) => {
     const progress = downloadProgress[id];
     if (!progress?.done) return null;
@@ -286,21 +317,42 @@ export default function ModelsTab({
   };
 
   return (
-    <div className="settings-stack">
-      <section className="glass-card p-5">
-        <div className="mb-4 flex items-center gap-2.5">
-          <span className="section-icon">
-            <Icon name="spark" className="h-[17px] w-[17px]" />
-          </span>
-          <div>
-            <h2 className="text-[13px] font-medium text-slate-100">Мозг</h2>
-            <p className="text-[10.5px] text-slate-500">
-              Языковая модель, которая думает и вызывает инструменты
-            </p>
+    <div className="models-bento">
+      <section className="glass-card brain-card">
+        <div className="card-head">
+          <div className="card-head-title">
+            <span className="section-icon">
+              <Icon name="spark" className="h-[18px] w-[18px]" />
+            </span>
+            <div>
+              <h2 className="card-title">Мозг</h2>
+              <p className="card-desc">
+                Языковая модель, которая думает и вызывает инструменты
+              </p>
+            </div>
+          </div>
+          <div className="card-head-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => void testBrain()}
+              disabled={testing || !draft.llm.base_url.trim() || !draft.llm.model.trim()}
+            >
+              <Icon name="refresh" className={`h-4 w-4 ${testing ? "animate-spin" : ""}`} />
+              {testing ? "Проверяю..." : "Проверить"}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => enqueueSave(draftRef.current)}
+            >
+              <Icon name="check" className="h-4 w-4" />
+              Сохранить
+            </button>
           </div>
         </div>
 
-        <div className="settings-grid">
+        <div className="brain-grid">
           <label className="field">
             <span className="field-label">Провайдер</span>
             <select
@@ -330,7 +382,7 @@ export default function ModelsTab({
               onBlur={scheduleBlurSave}
             />
           </label>
-          <label className="field settings-grid-wide">
+          <label className="field field-url">
             <span className="field-label">Адрес подключения</span>
             <input
               className="field-input"
@@ -344,476 +396,547 @@ export default function ModelsTab({
               }
               onBlur={scheduleBlurSave}
             />
-            <span className="field-hint">
-              {draft.llm.provider === "ollama"
-                ? "Локальному серверу ключ не нужен. Убедитесь, что Ollama или LM Studio запущены."
-                : "Можно оставить адрес провайдера по умолчанию или указать свой совместимый."}
-            </span>
           </label>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="glass-button"
-            onClick={() => enqueueSave(draftRef.current)}
-          >
-            Сохранить
-          </button>
-          <button
-            type="button"
-            className="glass-button"
-            onClick={() => void testBrain()}
-            disabled={testing || !draft.llm.base_url.trim() || !draft.llm.model.trim()}
-          >
-            <Icon name="refresh" className={`h-4 w-4 ${testing ? "animate-spin" : ""}`} />
-            {testing ? "Проверяю..." : "Проверить"}
-          </button>
-          <span className="text-[10px] text-slate-600">
-            Проверка не сохраняет ключ и не меняет текущий диалог.
-          </span>
-        </div>
+        <p className="card-footnote">
+          {draft.llm.provider === "ollama"
+            ? "Локальному серверу ключ не нужен. Убедитесь, что Ollama или LM Studio запущены."
+            : "Можно оставить адрес провайдера по умолчанию или указать свой совместимый. Проверка не сохраняет ключ и не меняет текущий диалог."}
+        </p>
       </section>
 
-      <section className="glass-card p-5">
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="section-icon">
-              <Icon name="mic" className="h-[17px] w-[17px]" />
-            </span>
-            <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Слух</h2>
-              <p className="text-[10.5px] text-slate-500">
-                Локальное распознавание или быстрый облачный сервис
+      <div className="models-columns">
+        <section className="glass-card models-card">
+          <div className="card-head">
+            <div className="card-head-title">
+              <span className="section-icon">
+                <Icon name="mic" className="h-[18px] w-[18px]" />
+              </span>
+              <div>
+                <h2 className="card-title">Слух</h2>
+                <p className="card-desc">
+                  Локальное распознавание или быстрый облачный сервис
+                </p>
+              </div>
+            </div>
+            <SegmentedControl
+              value={draft.stt.mode}
+              options={modeOptions}
+              ariaLabel="Режим распознавания речи"
+              onChange={(mode) =>
+                enqueueSave({
+                  ...draftRef.current,
+                  stt: { ...draftRef.current.stt, mode },
+                })
+              }
+            />
+          </div>
+
+          {draft.stt.mode === "local" ? (
+            <div className="model-list">
+              {sttModels.map((model) => {
+                const status = sttModelById(model.id);
+                const selected = draft.stt.local_model === model.id;
+                const progressValue = downloadProgress[model.id];
+                const busy = downloading === model.id;
+                return (
+                  <div
+                    key={model.id}
+                    className={`model-card ${selected ? "is-selected" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="model-pick"
+                      aria-pressed={selected}
+                      onClick={() =>
+                        enqueueSave({
+                          ...draftRef.current,
+                          stt: { ...draftRef.current.stt, local_model: model.id },
+                        })
+                      }
+                    >
+                      <span className="choice-dot" aria-hidden="true" />
+                      <span className="model-copy">
+                        <span className="model-title-row">
+                          <span className="model-title">{model.title}</span>
+                          {selected && <span className="active-badge">Активна</span>}
+                        </span>
+                        <span className="model-hint">{model.hint}</span>
+                      </span>
+                    </button>
+                    <div className="model-footer">
+                      <span
+                        className={`model-status ${status?.installed ? "is-ready" : ""}`}
+                      >
+                        <span className="status-dot" aria-hidden="true" />
+                        {status?.installed
+                          ? `Установлена · ${formatSize(status.size_bytes)}`
+                          : `Не скачана · ${formatSize(status?.total_bytes ?? 0)}`}
+                      </span>
+                      {model.id !== "qwen" && !status?.installed && (
+                        <button
+                          type="button"
+                          className="btn-download"
+                          disabled={downloading !== null}
+                          onClick={() => onDownloadModel(model.id)}
+                        >
+                          <Icon name="download" className="h-[14px] w-[14px]" />
+                          {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
+                        </button>
+                      )}
+                    </div>
+                    {busy && progressValue && !progressValue.done && (
+                      <div className="download-track">
+                        <span style={{ width: `${progressValue.percent}%` }} />
+                      </div>
+                    )}
+                    {downloadState(model.id)}
+                  </div>
+                );
+              })}
+              <p className="card-footnote">
+                Модели сохраняются в папку <code>models/stt</code> рядом с JARVIS.
+                Скачивание можно безопасно прервать — недокачанный файл не попадёт в работу.
               </p>
             </div>
-          </div>
-          <div className="mode-switch">
-            {modeButton("local", draft.stt.mode, "Локально", (mode) =>
-              enqueueSave({
-                ...draftRef.current,
-                stt: { ...draftRef.current.stt, mode },
-              }),
-            )}
-            {modeButton("api", draft.stt.mode, "Через API", (mode) =>
-              enqueueSave({
-                ...draftRef.current,
-                stt: { ...draftRef.current.stt, mode },
-              }),
-            )}
-          </div>
-        </div>
-
-        {draft.stt.mode === "local" ? (
-          <div className="space-y-2.5">
-            {sttModels.map((model) => {
-              const status = sttModelById(model.id);
-              const selected = draft.stt.local_model === model.id;
-              const progressValue = downloadProgress[model.id];
-              const busy = downloading === model.id;
-              return (
-                <div
-                  key={model.id}
-                  className={`model-row ${selected ? "is-selected" : ""}`}
+          ) : (
+            <div className="settings-grid">
+              <label className="field">
+                <span className="field-label">Сервис распознавания</span>
+                <select
+                  className="field-input"
+                  value={draft.stt.api_provider}
+                  onChange={(event) => {
+                    const value = event.target.value as "openai" | "groq" | "custom";
+                    const current = draftRef.current;
+                    const next = {
+                      ...current,
+                      stt: {
+                        ...current.stt,
+                        api_provider: value,
+                        api_base_url:
+                          value === "openai"
+                            ? "https://api.openai.com/v1"
+                            : value === "groq"
+                              ? "https://api.groq.com/openai/v1"
+                              : current.stt.api_base_url,
+                        api_model:
+                          value === "custom"
+                            ? current.stt.api_model
+                            : (sttApiModels[value]?.[0]?.id ?? current.stt.api_model),
+                      },
+                    };
+                    enqueueSave(next);
+                  }}
                 >
-                  <button
-                    type="button"
-                    className="model-pick"
-                    onClick={() =>
+                  <option value="openai">OpenAI</option>
+                  <option value="groq">Groq</option>
+                  <option value="custom">Свой адрес</option>
+                </select>
+              </label>
+              <label className="field">
+                <span className="field-label">Модель</span>
+                {sttApiModels[draft.stt.api_provider]?.length ? (
+                  <select
+                    className="field-input"
+                    value={draft.stt.api_model}
+                    onChange={(event) =>
                       enqueueSave({
                         ...draftRef.current,
-                        stt: { ...draftRef.current.stt, local_model: model.id },
+                        stt: { ...draftRef.current.stt, api_model: event.target.value },
                       })
                     }
                   >
-                    <span className="choice-dot" />
-                    <span className="min-w-0 flex-1 text-left">
-                      <span className="block text-[12px] text-slate-100">{model.title}</span>
-                      <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500">
-                        {model.hint}
-                      </span>
-                    </span>
-                  </button>
-                  <div className="model-actions">
-                    <span className={`install-badge ${status?.installed ? "is-ready" : ""}`}>
-                      {status?.installed
-                        ? `Установлена · ${formatSize(status.size_bytes)}`
-                        : `Не скачана · ${formatSize(status?.total_bytes ?? 0)}`}
-                    </span>
-                    {model.id !== "qwen" && !status?.installed && (
-                      <button
-                        type="button"
-                        className="glass-button"
-                        disabled={downloading !== null}
-                        onClick={() => onDownloadModel(model.id)}
-                      >
-                        {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
-                      </button>
-                    )}
-                  </div>
-                  {busy && progressValue && !progressValue.done && (
-                    <div className="download-track">
-                      <span style={{ width: `${progressValue.percent}%` }} />
-                    </div>
-                  )}
-                  {downloadState(model.id)}
-                </div>
-              );
-            })}
-            <p className="text-[10px] leading-relaxed text-slate-600">
-              Модели сохраняются в папку <code>models/stt</code> рядом с JARVIS.
-              Скачивание можно безопасно прервать — недокачанный файл не попадёт в работу.
-            </p>
-          </div>
-        ) : (
-          <div className="settings-grid">
-            <label className="field">
-              <span className="field-label">Сервис распознавания</span>
-              <select
-                className="field-input"
-                value={draft.stt.api_provider}
-                onChange={(event) => {
-                  const value = event.target.value as "openai" | "groq" | "custom";
-                  const current = draftRef.current;
-                  const next = {
-                    ...current,
-                    stt: {
-                      ...current.stt,
-                      api_provider: value,
-                      api_base_url:
-                        value === "openai"
-                          ? "https://api.openai.com/v1"
-                          : value === "groq"
-                            ? "https://api.groq.com/openai/v1"
-                            : current.stt.api_base_url,
-                      api_model:
-                        value === "custom"
-                          ? current.stt.api_model
-                          : (sttApiModels[value]?.[0]?.id ?? current.stt.api_model),
-                    },
-                  };
-                  enqueueSave(next);
-                }}
-              >
-                <option value="openai">OpenAI</option>
-                <option value="groq">Groq</option>
-                <option value="custom">Свой адрес</option>
-              </select>
-            </label>
-            <label className="field">
-              <span className="field-label">Модель</span>
-              {sttApiModels[draft.stt.api_provider]?.length ? (
-                <select
-                  className="field-input"
-                  value={draft.stt.api_model}
-                  onChange={(event) =>
-                    enqueueSave({
-                      ...draftRef.current,
-                      stt: { ...draftRef.current.stt, api_model: event.target.value },
-                    })
-                  }
-                >
-                  {sttApiModels[draft.stt.api_provider].map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.label}
-                    </option>
-                  ))}
-                </select>
-              ) : (
+                    {sttApiModels[draft.stt.api_provider].map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="field-input"
+                    value={draft.stt.api_model}
+                    onChange={(event) =>
+                      updateDraft({
+                        ...draftRef.current,
+                        stt: { ...draftRef.current.stt, api_model: event.target.value },
+                      })
+                    }
+                    onBlur={scheduleBlurSave}
+                    placeholder="Название модели"
+                  />
+                )}
+              </label>
+              <label className="field settings-grid-wide">
+                <span className="field-label">Адрес сервиса</span>
                 <input
                   className="field-input"
-                  value={draft.stt.api_model}
+                  value={draft.stt.api_base_url}
                   onChange={(event) =>
                     updateDraft({
                       ...draftRef.current,
-                      stt: { ...draftRef.current.stt, api_model: event.target.value },
+                      stt: { ...draftRef.current.stt, api_base_url: event.target.value },
                     })
                   }
                   onBlur={scheduleBlurSave}
-                  placeholder="Название модели"
+                  placeholder="https://api.openai.com/v1"
                 />
-              )}
-            </label>
-            <label className="field settings-grid-wide">
-              <span className="field-label">Адрес сервиса</span>
-              <input
-                className="field-input"
-                value={draft.stt.api_base_url}
-                onChange={(event) =>
-                  updateDraft({
-                    ...draftRef.current,
-                    stt: { ...draftRef.current.stt, api_base_url: event.target.value },
-                  })
-                }
-                onBlur={scheduleBlurSave}
-                placeholder="https://api.openai.com/v1"
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Язык</span>
-              <select
-                className="field-input"
-                value={draft.stt.language}
-                onChange={(event) =>
-                  enqueueSave({
-                    ...draftRef.current,
-                    stt: { ...draftRef.current.stt, language: event.target.value },
-                  })
-                }
-              >
-                <option value="auto">Определять сам</option>
-                <option value="ru">Русский</option>
-                <option value="en">Английский</option>
-              </select>
-            </label>
-            <p className="field-hint settings-grid-wide">
-              Ключ выбранного сервиса задаётся во вкладке «API-ключи». Аудио отправляется
-              напрямую из JARVIS, без временных программ.
-            </p>
-          </div>
-        )}
-      </section>
-
-      <section className="glass-card p-5">
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="section-icon">
-              <Icon name="volume" className="h-[17px] w-[17px]" />
-            </span>
-            <div>
-              <h2 className="text-[13px] font-medium text-slate-100">Голос</h2>
-              <p className="text-[10.5px] text-slate-500">
-                Чем JARVIS отвечает вслух
+              </label>
+              <label className="field">
+                <span className="field-label">Язык</span>
+                <select
+                  className="field-input"
+                  value={draft.stt.language}
+                  onChange={(event) =>
+                    enqueueSave({
+                      ...draftRef.current,
+                      stt: { ...draftRef.current.stt, language: event.target.value },
+                    })
+                  }
+                >
+                  <option value="auto">Определять сам</option>
+                  <option value="ru">Русский</option>
+                  <option value="en">Английский</option>
+                </select>
+              </label>
+              <p className="card-footnote settings-grid-wide">
+                Ключ выбранного сервиса задаётся во вкладке «API-ключи». Аудио отправляется
+                напрямую из JARVIS, без временных программ.
               </p>
             </div>
-          </div>
-          <div className="mode-switch">
-            {modeButton("local", draft.tts.mode, "Локально", (mode) =>
-              enqueueSave({
-                ...draftRef.current,
-                tts: { ...draftRef.current.tts, mode },
-              }),
-            )}
-            {modeButton("api", draft.tts.mode, "Через API", (mode) =>
-              enqueueSave({
-                ...draftRef.current,
-                tts: { ...draftRef.current.tts, mode },
-              }),
-            )}
-          </div>
-        </div>
+          )}
+        </section>
 
-        {draft.tts.mode === "local" ? (
-          <div className="space-y-2.5">
-            {(["supertonic", "silero", "piper"] as const).map((engine) => {
-              const status = sttModelById(engine);
-              const selected = draft.tts.local_engine === engine;
-              const busy = downloading === engine;
-              const progressValue = downloadProgress[engine];
-              const titles: Record<string, string> = {
-                supertonic: "Supertonic 3",
-                silero: "Silero v5",
-                piper: "Piper",
-              };
-              return (
-                <div key={engine} className={`model-row ${selected ? "is-selected" : ""}`}>
-                  <button
-                    type="button"
-                    className="model-pick"
-                    onClick={() =>
+        <section className="glass-card models-card">
+          <div className="card-head">
+            <div className="card-head-title">
+              <span className="section-icon">
+                <Icon name="volume" className="h-[18px] w-[18px]" />
+              </span>
+              <div>
+                <h2 className="card-title">Голос</h2>
+                <p className="card-desc">Чем JARVIS отвечает вслух</p>
+              </div>
+            </div>
+            <SegmentedControl
+              value={draft.tts.mode}
+              options={modeOptions}
+              ariaLabel="Режим озвучки"
+              onChange={(mode) =>
+                enqueueSave({
+                  ...draftRef.current,
+                  tts: { ...draftRef.current.tts, mode },
+                })
+              }
+            />
+          </div>
+
+          {draft.tts.mode === "local" ? (
+            <div className="model-list">
+              {(["supertonic", "silero", "piper"] as const).map((engine) => {
+                const status = sttModelById(engine);
+                const selected = draft.tts.local_engine === engine;
+                const busy = downloading === engine;
+                const progressValue = downloadProgress[engine];
+                const titles: Record<string, string> = {
+                  supertonic: "Supertonic 3",
+                  silero: "Silero v5",
+                  piper: "Piper",
+                };
+                return (
+                  <div
+                    key={engine}
+                    className={`model-card ${selected ? "is-selected" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="model-pick"
+                      aria-pressed={selected}
+                      onClick={() =>
+                        enqueueSave({
+                          ...draftRef.current,
+                          tts: {
+                            ...draftRef.current.tts,
+                            local_engine: engine,
+                            local_voice: ttsVoices[engine][0].id,
+                          },
+                        })
+                      }
+                    >
+                      <span className="choice-dot" aria-hidden="true" />
+                      <span className="model-copy">
+                        <span className="model-title-row">
+                          <span className="model-title">{titles[engine]}</span>
+                          {selected && <span className="active-badge">Активна</span>}
+                        </span>
+                        <span className="model-hint">
+                          {engine === "piper"
+                            ? "Лёгкий голос для русского и английского"
+                            : engine === "silero"
+                              ? "Тёплый русский голос, работает офлайн"
+                              : "Естественный русский голос с несколькими тембрами"}
+                        </span>
+                      </span>
+                    </button>
+                    <div className="model-footer">
+                      <span
+                        className={`model-status ${status?.installed ? "is-ready" : ""}`}
+                      >
+                        <span className="status-dot" aria-hidden="true" />
+                        {status?.installed
+                          ? `Установлен · ${formatSize(status.size_bytes)}`
+                          : `Не скачан · ${formatSize(status?.total_bytes ?? 0)}`}
+                      </span>
+                      {!status?.installed && (
+                        <button
+                          type="button"
+                          className="btn-download"
+                          disabled={downloading !== null}
+                          onClick={() => onDownloadModel(engine)}
+                        >
+                          <Icon name="download" className="h-[14px] w-[14px]" />
+                          {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
+                        </button>
+                      )}
+                    </div>
+                    {busy && progressValue && !progressValue.done && (
+                      <div className="download-track">
+                        <span style={{ width: `${progressValue.percent}%` }} />
+                      </div>
+                    )}
+                    {downloadState(engine)}
+                    {selected && (
+                      <div className="model-voice">
+                        <span className="field-label">Тембр</span>
+                        <select
+                          className="field-input"
+                          value={draft.tts.local_voice}
+                          onChange={(event) =>
+                            enqueueSave({
+                              ...draftRef.current,
+                              tts: {
+                                ...draftRef.current.tts,
+                                local_voice: event.target.value,
+                              },
+                            })
+                          }
+                        >
+                          {ttsVoices[engine].map((voice) => (
+                            <option key={voice.id} value={voice.id}>
+                              {voice.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              <p className="card-footnote">
+                Голоса сохраняются в папку <code>models/tts</code>. Для Supertonic и Silero
+                нужны папки <code>supertonic-venv</code> и <code>silero-venv</code> с
+                установленными зависимостями — без них JARVIS покажет понятную подсказку.
+              </p>
+            </div>
+          ) : (
+            <div className="settings-grid">
+              <label className="field">
+                <span className="field-label">Сервис озвучки</span>
+                <select
+                  className="field-input"
+                  value={draft.tts.api_provider}
+                  onChange={(event) => {
+                    const value = event.target.value as "openai" | "elevenlabs" | "custom";
+                    const current = draftRef.current;
+                    enqueueSave({
+                      ...current,
+                      tts: {
+                        ...current.tts,
+                        api_provider: value,
+                        api_base_url:
+                          value === "openai"
+                            ? "https://api.openai.com/v1"
+                            : value === "elevenlabs"
+                              ? "https://api.elevenlabs.io"
+                              : current.tts.api_base_url,
+                        api_model: ttsApiModels[value]?.[0]?.id ?? current.tts.api_model,
+                        api_voice:
+                          value === "elevenlabs" ? "21m00Tcm4TlvDq8ikWAM" : "alloy",
+                      },
+                    });
+                  }}
+                >
+                  <option value="openai">OpenAI</option>
+                  <option value="elevenlabs">ElevenLabs</option>
+                  <option value="custom">Свой адрес</option>
+                </select>
+              </label>
+              <label className="field">
+                <span className="field-label">Модель</span>
+                {ttsApiModels[draft.tts.api_provider]?.length ? (
+                  <select
+                    className="field-input"
+                    value={draft.tts.api_model}
+                    onChange={(event) =>
                       enqueueSave({
                         ...draftRef.current,
-                        tts: {
-                          ...draftRef.current.tts,
-                          local_engine: engine,
-                          local_voice: ttsVoices[engine][0].id,
-                        },
+                        tts: { ...draftRef.current.tts, api_model: event.target.value },
                       })
                     }
                   >
-                    <span className="choice-dot" />
-                    <span className="min-w-0 flex-1 text-left">
-                      <span className="block text-[12px] text-slate-100">{titles[engine]}</span>
-                      <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500">
-                        {engine === "piper"
-                          ? "Лёгкий голос для русского и английского"
-                          : engine === "silero"
-                            ? "Тёплый русский голос, работает офлайн"
-                            : "Естественный русский голос с несколькими тембрами"}
-                      </span>
-                    </span>
-                  </button>
-                  <div className="model-actions">
-                    <span className={`install-badge ${status?.installed ? "is-ready" : ""}`}>
-                      {status?.installed
-                        ? `Установлен · ${formatSize(status.size_bytes)}`
-                        : `Не скачан · ${formatSize(status?.total_bytes ?? 0)}`}
-                    </span>
-                    {!status?.installed && engine !== "piper" && (
-                      <button
-                        type="button"
-                        className="glass-button"
-                        disabled={downloading !== null}
-                        onClick={() => onDownloadModel(engine)}
-                      >
-                        {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
-                      </button>
-                    )}
-                    {engine === "piper" && !status?.installed && (
-                      <button
-                        type="button"
-                        className="glass-button"
-                        disabled={downloading !== null}
-                        onClick={() => onDownloadModel("piper")}
-                      >
-                        {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
-                      </button>
-                    )}
-                  </div>
-                  {busy && progressValue && !progressValue.done && (
-                    <div className="download-track">
-                      <span style={{ width: `${progressValue.percent}%` }} />
-                    </div>
-                  )}
-                  {downloadState(engine)}
-                  {selected && (
-                    <div className="model-voice">
-                      <span className="field-label">Тембр</span>
-                      <select
-                        className="field-input"
-                        value={draft.tts.local_voice}
-                        onChange={(event) =>
-                          enqueueSave({
-                            ...draftRef.current,
-                            tts: {
-                              ...draftRef.current.tts,
-                              local_voice: event.target.value,
-                            },
-                          })
-                        }
-                      >
-                        {ttsVoices[engine].map((voice) => (
-                          <option key={voice.id} value={voice.id}>
-                            {voice.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-            <p className="text-[10px] leading-relaxed text-slate-600">
-              Голоса сохраняются в папку <code>models/tts</code>. Для Supertonic и Silero
-              нужны папки <code>supertonic-venv</code> и <code>silero-venv</code> с
-              установленными зависимостями — без них JARVIS покажет понятную подсказку.
-            </p>
-          </div>
-        ) : (
-          <div className="settings-grid">
-            <label className="field">
-              <span className="field-label">Сервис озвучки</span>
-              <select
-                className="field-input"
-                value={draft.tts.api_provider}
-                onChange={(event) => {
-                  const value = event.target.value as "openai" | "elevenlabs" | "custom";
-                  const current = draftRef.current;
-                  enqueueSave({
-                    ...current,
-                    tts: {
-                      ...current.tts,
-                      api_provider: value,
-                      api_base_url:
-                        value === "openai"
-                          ? "https://api.openai.com/v1"
-                          : value === "elevenlabs"
-                            ? "https://api.elevenlabs.io"
-                            : current.tts.api_base_url,
-                      api_model: ttsApiModels[value]?.[0]?.id ?? current.tts.api_model,
-                      api_voice:
-                        value === "elevenlabs" ? "21m00Tcm4TlvDq8ikWAM" : "alloy",
-                    },
-                  });
-                }}
-              >
-                <option value="openai">OpenAI</option>
-                <option value="elevenlabs">ElevenLabs</option>
-                <option value="custom">Свой адрес</option>
-              </select>
-            </label>
-            <label className="field">
-              <span className="field-label">Модель</span>
-              {ttsApiModels[draft.tts.api_provider]?.length ? (
-                <select
-                  className="field-input"
-                  value={draft.tts.api_model}
-                  onChange={(event) =>
-                    enqueueSave({
-                      ...draftRef.current,
-                      tts: { ...draftRef.current.tts, api_model: event.target.value },
-                    })
-                  }
-                >
-                  {ttsApiModels[draft.tts.api_provider].map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.label}
-                    </option>
-                  ))}
-                </select>
-              ) : (
+                    {ttsApiModels[draft.tts.api_provider].map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="field-input"
+                    value={draft.tts.api_model}
+                    onChange={(event) =>
+                      updateDraft({
+                        ...draftRef.current,
+                        tts: { ...draftRef.current.tts, api_model: event.target.value },
+                      })
+                    }
+                    onBlur={scheduleBlurSave}
+                    placeholder="Название модели"
+                  />
+                )}
+              </label>
+              <label className="field">
+                <span className="field-label">Голос</span>
                 <input
                   className="field-input"
-                  value={draft.tts.api_model}
+                  value={draft.tts.api_voice}
                   onChange={(event) =>
                     updateDraft({
                       ...draftRef.current,
-                      tts: { ...draftRef.current.tts, api_model: event.target.value },
+                      tts: { ...draftRef.current.tts, api_voice: event.target.value },
                     })
                   }
                   onBlur={scheduleBlurSave}
-                  placeholder="Название модели"
+                  placeholder={
+                    draft.tts.api_provider === "elevenlabs"
+                      ? "Идентификатор голоса"
+                      : "alloy"
+                  }
                 />
-              )}
-            </label>
-            <label className="field">
-              <span className="field-label">Голос</span>
-              <input
-                className="field-input"
-                value={draft.tts.api_voice}
-                onChange={(event) =>
-                  updateDraft({
-                    ...draftRef.current,
-                    tts: { ...draftRef.current.tts, api_voice: event.target.value },
-                  })
-                }
-                onBlur={scheduleBlurSave}
-                placeholder={
-                  draft.tts.api_provider === "elevenlabs" ? "Идентификатор голоса" : "alloy"
-                }
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Адрес сервиса</span>
-              <input
-                className="field-input"
-                value={draft.tts.api_base_url}
-                onChange={(event) =>
-                  updateDraft({
-                    ...draftRef.current,
-                    tts: { ...draftRef.current.tts, api_base_url: event.target.value },
-                  })
-                }
-                onBlur={scheduleBlurSave}
-                placeholder="https://api.openai.com/v1"
-              />
-            </label>
-            <p className="field-hint settings-grid-wide">
-              Для ElevenLabs укажите идентификатор голоса из личного кабинета.
-              Ключ выбранного сервиса задаётся во вкладке «API-ключи».
-            </p>
+              </label>
+              <label className="field">
+                <span className="field-label">Адрес сервиса</span>
+                <input
+                  className="field-input"
+                  value={draft.tts.api_base_url}
+                  onChange={(event) =>
+                    updateDraft({
+                      ...draftRef.current,
+                      tts: { ...draftRef.current.tts, api_base_url: event.target.value },
+                    })
+                  }
+                  onBlur={scheduleBlurSave}
+                  placeholder="https://api.openai.com/v1"
+                />
+              </label>
+              <p className="card-footnote settings-grid-wide">
+                Для ElevenLabs укажите идентификатор голоса из личного кабинета.
+                Ключ выбранного сервиса задаётся во вкладке «API-ключи».
+              </p>
+            </div>
+          )}
+        </section>
+      </div>
+
+      <section className="glass-card personality-card">
+        <div className="card-head">
+          <div className="card-head-title">
+            <span className="section-icon">
+              <Icon name="spark" className="h-[18px] w-[18px]" />
+            </span>
+            <div>
+              <h2 className="card-title">Характер и стиль ответов</h2>
+              <p className="card-desc">
+                Быстрые пресеты личности или собственный системный промпт — применяется
+                со следующего ответа
+              </p>
+            </div>
           </div>
+        </div>
+
+        <div className="personality-grid">
+          {personalityPresets.map((preset) => {
+            const selected = draft.personality.preset === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`choice-card ${selected ? "is-selected" : ""}`}
+                aria-pressed={selected}
+                onClick={() => savePersonality({ preset: preset.id })}
+              >
+                <span className="choice-dot" aria-hidden="true" />
+                <span className="min-w-0 flex-1 text-left">
+                  <span className="block text-[13px] text-[#f3f4f6]">{preset.title}</span>
+                  <span className="mt-1 block text-[12px] leading-relaxed text-[#9ca3af]">
+                    {preset.hint}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {draft.personality.preset === "custom" && (
+          <label className="field mt-4">
+            <span className="field-label">Свой системный промпт / стиль</span>
+            <textarea
+              className="field-input field-textarea"
+              rows={4}
+              value={draft.personality.custom_prompt}
+              placeholder="Например: Отвечай как опытный инженер: дружелюбно, структурно и без воды..."
+              onChange={(event) =>
+                updateDraft({
+                  ...draftRef.current,
+                  personality: {
+                    ...draftRef.current.personality,
+                    custom_prompt: event.target.value,
+                  },
+                })
+              }
+              onBlur={() => enqueueSave(draftRef.current)}
+            />
+            <span className="field-hint">
+              Текст добавляется в системный промпт как раздел «Стиль и характер».
+            </span>
+          </label>
         )}
+
+        <div className="personality-footer">
+          <div className="toggle-row">
+            <div className="toggle-row-copy">
+              <span className="toggle-row-title">Отвечать максимально кратко при голосе</span>
+              <span className="field-hint">
+                Просит модель отвечать голосом в 1–3 коротких предложениях, чтобы не
+                зачитывать длинные простыни.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={draft.personality.voice_concise}
+              aria-label="Отвечать максимально кратко при голосе"
+              className={`service-switch ${draft.personality.voice_concise ? "is-on" : ""}`}
+              onClick={() =>
+                savePersonality({ voice_concise: !draft.personality.voice_concise })
+              }
+            >
+              <span />
+            </button>
+          </div>
+        </div>
       </section>
     </div>
   );

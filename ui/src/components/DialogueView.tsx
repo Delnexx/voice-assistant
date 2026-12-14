@@ -1,5 +1,27 @@
-import { useEffect, useRef, type FormEvent, type MutableRefObject } from "react";
-import { openSource, type AssistantState, type AudioLevel, type SourceLink, type ToolActivity, type TranscriptEntry } from "../lib/ipc";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+  type MutableRefObject,
+} from "react";
+import {
+  deleteChatSession,
+  exportChat,
+  listChatSessions,
+  loadChatSession,
+  newChat,
+  openSource,
+  type AssistantState,
+  type AudioLevel,
+  type ChatAttachmentInput,
+  type ChatSessionSummary,
+  type SourceLink,
+  type ToolActivity,
+  type TranscriptEntry,
+} from "../lib/ipc";
 import { Icon } from "./Icon";
 import Orb from "./Orb";
 
@@ -9,13 +31,15 @@ interface DialogueViewProps {
   levelRef: MutableRefObject<AudioLevel>;
   streaming: boolean;
   activity: ToolActivity | null;
+  liveSources: SourceLink[];
   suspended: boolean;
   muted: boolean;
   input: string;
   onInput: (value: string) => void;
-  onSubmit: () => void;
+  onSubmit: (attachments: ChatAttachmentInput[]) => void;
   onToggleMuted: () => void;
   onInterrupt: () => void;
+  onNotice: (message: string) => void;
 }
 
 const statusLabel: Record<AssistantState, string> = {
@@ -35,6 +59,9 @@ const statusHint: Record<AssistantState, string> = {
 };
 
 const suggestions = ["Что ты умеешь?", "Какая сегодня погода?", "Включи спокойную музыку"];
+const MAX_ATTACHMENTS = 4;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES = 300 * 1024;
 
 function sourceDomain(url: string): string {
   try {
@@ -42,6 +69,46 @@ function sourceDomain(url: string): string {
   } catch {
     return url;
   }
+}
+
+function formatSessionTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function readAttachmentFile(file: File): Promise<ChatAttachmentInput | null> {
+  const name =
+    file.name?.trim() || (file.type.startsWith("image/") ? "Скриншот.png" : "Файл");
+  if (file.type.startsWith("image/")) {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () =>
+        resolve({ name, kind: "image", data: String(reader.result ?? "") });
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+  }
+  const textLike =
+    file.type.startsWith("text/") ||
+    /\.(txt|md|json|csv|log|js|ts|tsx|jsx|rs|py|html|css|xml|ya?ml|ini|cfg|ps1|cmd|bat)$/i.test(
+      file.name,
+    );
+  if (!textLike) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      resolve({ name, kind: "text", data: String(reader.result ?? "") });
+    reader.onerror = () => resolve(null);
+    reader.readAsText(file);
+  });
 }
 
 function SourceList({ sources }: { sources: SourceLink[] }) {
@@ -64,12 +131,39 @@ function SourceList({ sources }: { sources: SourceLink[] }) {
   );
 }
 
+function LiveSearchResults({ sources }: { sources: SourceLink[] }) {
+  if (sources.length === 0) return null;
+  return (
+    <details className="search-live" open>
+      <summary>Результаты поиска · {sources.length}</summary>
+      <div className="search-live-list">
+        {sources.map((source) => (
+          <button
+            key={source.url}
+            type="button"
+            className="search-live-item"
+            title={source.url}
+            onClick={() => void openSource(source.url).catch(() => {})}
+          >
+            <span className="search-live-head">
+              <span className="search-live-title">{source.title}</span>
+              <span className="search-live-domain">{sourceDomain(source.url)}</span>
+            </span>
+            {source.snippet && <span className="search-live-snippet">{source.snippet}</span>}
+          </button>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export default function DialogueView({
   state,
   transcript,
   levelRef,
   streaming,
   activity,
+  liveSources,
   suspended,
   muted,
   input,
@@ -77,123 +171,326 @@ export default function DialogueView({
   onSubmit,
   onToggleMuted,
   onInterrupt,
+  onNotice,
 }: DialogueViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const busy = state === "thinking" || state === "speaking";
+  const hasConversation = transcript.length > 0 || streaming;
+  const [attachments, setAttachments] = useState<ChatAttachmentInput[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
 
   useEffect(() => {
     const node = scrollRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [activity, streaming, transcript]);
+  }, [activity, streaming, transcript, liveSources]);
+
+  const refreshSessions = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      setSessions(await listChatSessions());
+    } catch {
+      setSessions([]);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (historyOpen) void refreshSessions();
+  }, [historyOpen, refreshSessions]);
+
+  const addFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const slots = Math.max(0, MAX_ATTACHMENTS - attachments.length);
+      if (slots === 0) {
+        onNotice(`Можно прикрепить не больше ${MAX_ATTACHMENTS} файлов.`);
+        return;
+      }
+      const next: ChatAttachmentInput[] = [];
+      for (const file of files.slice(0, slots)) {
+        if (file.type.startsWith("image/") && file.size > MAX_IMAGE_BYTES) {
+          onNotice("Изображение больше 8 МБ — уменьшите его или сделайте скриншот окна.");
+          continue;
+        }
+        if (!file.type.startsWith("image/") && file.size > MAX_TEXT_BYTES) {
+          onNotice("Текстовый файл больше 300 КБ не поддерживается.");
+          continue;
+        }
+        const attachment = await readAttachmentFile(file);
+        if (!attachment) {
+          onNotice(`Формат файла «${file.name}» не поддерживается.`);
+          continue;
+        }
+        next.push(attachment);
+      }
+      if (next.length > 0) setAttachments((current) => [...current, ...next].slice(0, MAX_ATTACHMENTS));
+    },
+    [attachments.length, onNotice],
+  );
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!input.trim()) return;
-    onSubmit();
+    if (!input.trim() && attachments.length === 0) return;
+    onSubmit(attachments);
+    setAttachments([]);
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLFormElement>) => {
+    const files: File[] = [];
+    const items = event.clipboardData?.items;
+    if (items) {
+      for (const item of Array.from(items)) {
+        if (item.kind === "file") {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    }
+    if (files.length > 0) {
+      event.preventDefault();
+      void addFiles(files);
+    }
+  };
+
+  const startNewChat = async () => {
+    try {
+      await newChat();
+      setAttachments([]);
+      setHistoryOpen(false);
+    } catch {
+      onNotice("Не удалось начать новый диалог.");
+    }
+  };
+
+  const openSession = async (id: string) => {
+    try {
+      await loadChatSession(id);
+      setHistoryOpen(false);
+    } catch {
+      onNotice("Не удалось загрузить диалог.");
+    }
+  };
+
+  const removeSession = async (id: string) => {
+    try {
+      setSessions(await deleteChatSession(id));
+    } catch {
+      onNotice("Не удалось удалить диалог.");
+    }
+  };
+
+  const exportSession = async (id?: string) => {
+    try {
+      const path = await exportChat(id);
+      onNotice(`Диалог сохранён: ${path}`);
+    } catch (error) {
+      onNotice(
+        typeof error === "string" && error.trim()
+          ? error
+          : "Не удалось экспортировать диалог.",
+      );
+    }
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <section className="relative flex shrink-0 flex-col items-center pt-2 pb-5">
-        <Orb
-          state={state}
-          levelRef={levelRef}
-          suspended={suspended}
-          className="h-[188px] w-[188px]"
-        />
-        <h1 className="mt-2 text-[19px] font-medium tracking-[0.01em] text-slate-100">
-          {statusLabel[state]}
-        </h1>
-        <p className="mt-1.5 text-[11.5px] text-slate-500">{statusHint[state]}</p>
-      </section>
-
-      <div
-        ref={scrollRef}
-        className="scrollbar-soft min-h-0 flex-1 overflow-y-auto px-4 pb-5"
-      >
-        <div className="mx-auto flex w-full max-w-[660px] flex-col gap-4">
-          {transcript.length === 0 && !streaming && (
-            <div className="flex flex-col items-center gap-4 py-8 text-center">
-              <p className="max-w-[360px] text-[12px] leading-relaxed text-slate-500">
-                Здесь появится ваш разговор. Можно говорить голосом или писать — как удобнее.
-              </p>
-              <div className="flex flex-wrap justify-center gap-2">
-                {suggestions.map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    className="suggestion-chip"
-                    onClick={() => onInput(suggestion)}
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {transcript.map((entry, index) => {
-            const user = entry.role === "user";
-            const system = entry.role === "system";
-            return (
-              <div
-                key={`${entry.at}-${index}`}
-                className={`flex ${user ? "justify-end" : "justify-start"}`}
-              >
-                {!user && (
-                  <span className={`message-orb ${system ? "is-system" : ""}`}>
-                    {system ? "!" : <span className="mini-orb is-small" />}
-                  </span>
-                )}
-                <div className="flex max-w-[82%] flex-col items-start gap-2">
-                  <div
-                    className={`rounded-[20px] px-4 py-3 text-[12.5px] leading-relaxed ${
-                      user
-                        ? "message-user"
-                        : system
-                          ? "message-system"
-                          : "message-assistant"
-                    }`}
-                  >
-                    {entry.text}
-                  </div>
-                  {!user && !system && (entry.sources?.length ?? 0) > 0 && (
-                    <SourceList sources={entry.sources!} />
-                  )}
-                </div>
-              </div>
-            );
-          })}
-
-          {streaming && (
-            <div className="flex justify-start">
-              <span className="message-orb">
-                <span className="mini-orb is-small" />
-              </span>
-              <div className="message-assistant flex min-w-0 max-w-[82%] items-center gap-2 overflow-hidden rounded-[20px] px-4 py-3.5">
-                {activity ? (
-                  <>
-                    <span className="search-spinner" />
-                    <span className="activity-label">{activity.label}</span>
-                    {activity.detail && (
-                      <span className="activity-detail">{activity.detail}</span>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <span className="typing-dot" />
-                    <span className="typing-dot [animation-delay:120ms]" />
-                    <span className="typing-dot [animation-delay:240ms]" />
-                  </>
-                )}
-              </div>
-            </div>
+    <div className={`dialogue-view ${hasConversation ? "is-chat" : "is-empty"}`}>
+      <div className="dialogue-toolbar">
+        <div className="dialogue-toolbar-group">
+          <button
+            type="button"
+            className="toolbar-button"
+            onClick={() => setHistoryOpen(true)}
+            aria-label="История диалогов"
+            title="История диалогов"
+          >
+            <Icon name="history" className="h-4 w-4" />
+            <span>История</span>
+          </button>
+          {(hasConversation || transcript.length > 0) && (
+            <button
+              type="button"
+              className="toolbar-button"
+              onClick={() => void startNewChat()}
+              aria-label="Новый чат"
+              title="Новый чат"
+            >
+              <Icon name="plus" className="h-4 w-4" />
+              <span>Новый чат</span>
+            </button>
           )}
         </div>
+        {hasConversation && (
+          <button
+            type="button"
+            className="toolbar-button"
+            onClick={() => void exportSession()}
+            title="Экспортировать переписку в Markdown"
+          >
+            <Icon name="download" className="h-4 w-4" />
+            <span>Экспорт</span>
+          </button>
+        )}
       </div>
 
-      <div className="shrink-0 px-4 pb-4">
-        <form onSubmit={submit} className="dialogue-input mx-auto max-w-[680px]">
+      <section className="dialogue-hero">
+        <div className="orb-parallax">
+          <Orb
+            state={state}
+            levelRef={levelRef}
+            suspended={suspended}
+            className={hasConversation ? "orb-compact" : "orb-hero"}
+          />
+        </div>
+        <div className="dialogue-hero-copy">
+          <h1 className="dialogue-title">{statusLabel[state]}</h1>
+          <p className="dialogue-hint">{statusHint[state]}</p>
+        </div>
+        {!hasConversation && (
+          <div className="suggestion-row">
+            {suggestions.map((suggestion) => (
+              <button
+                key={suggestion}
+                type="button"
+                className="suggestion-chip"
+                onClick={() => onInput(suggestion)}
+              >
+                {suggestion}
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {hasConversation && (
+        <div ref={scrollRef} className="dialogue-scroll scrollbar-soft">
+          <div className="dialogue-thread">
+            {transcript.map((entry, index) => {
+              const user = entry.role === "user";
+              const system = entry.role === "system";
+              return (
+                <div
+                  key={`${entry.at}-${index}`}
+                  className={`message-row ${user ? "is-user" : "is-assistant"}`}
+                >
+                  {!user && (
+                    <span className={`message-orb ${system ? "is-system" : ""}`}>
+                      {system ? "!" : <span className="mini-orb is-small" />}
+                    </span>
+                  )}
+                  <div className="message-stack">
+                    <div
+                      className={`message-bubble ${
+                        user
+                          ? "message-user"
+                          : system
+                            ? "message-system"
+                            : "message-assistant"
+                      }`}
+                    >
+                      {entry.text}
+                      {(entry.attachments?.length ?? 0) > 0 && (
+                        <div className="message-attachments">
+                          {entry.attachments!.map((name) => (
+                            <span key={name} className="attachment-chip is-readonly">
+                              <Icon
+                                name={/\.(png|jpe?g|webp|gif|bmp)$/i.test(name) ? "image" : "file"}
+                                className="h-3.5 w-3.5"
+                              />
+                              {name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    {!user && !system && (entry.sources?.length ?? 0) > 0 && (
+                      <SourceList sources={entry.sources!} />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {streaming && (
+              <div className="message-row is-assistant">
+                <span className="message-orb">
+                  <span className="mini-orb is-small" />
+                </span>
+                <div className="message-stack message-stack-wide">
+                  <div className="message-bubble message-assistant message-activity">
+                    {activity ? (
+                      <>
+                        <span className="search-spinner" />
+                        <span className="activity-label">{activity.label}</span>
+                        {activity.detail && (
+                          <span className="activity-detail">{activity.detail}</span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <span className="typing-dot" />
+                        <span className="typing-dot [animation-delay:120ms]" />
+                        <span className="typing-dot [animation-delay:240ms]" />
+                      </>
+                    )}
+                  </div>
+                  <LiveSearchResults sources={liveSources} />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="dialogue-composer">
+        {attachments.length > 0 && (
+          <div className="attachment-row">
+            {attachments.map((attachment, index) => (
+              <span key={`${attachment.name}-${index}`} className="attachment-chip">
+                <Icon
+                  name={attachment.kind === "image" ? "image" : "file"}
+                  className="h-3.5 w-3.5"
+                />
+                <span className="attachment-name">{attachment.name}</span>
+                <button
+                  type="button"
+                  className="attachment-remove"
+                  aria-label={`Убрать ${attachment.name}`}
+                  onClick={() =>
+                    setAttachments((current) => current.filter((_, i) => i !== index))
+                  }
+                >
+                  <Icon name="close" className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <form onSubmit={submit} onPaste={handlePaste} className="dialogue-input">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden-file-input"
+            accept="image/*,.txt,.md,.json,.csv,.log,.js,.ts,.tsx,.jsx,.rs,.py,.html,.css,.xml,.yml,.yaml,.ini,.cfg,.ps1,.cmd,.bat"
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              void addFiles(files);
+            }}
+          />
+          <button
+            type="button"
+            className="mic-button attach-button"
+            onClick={() => fileInputRef.current?.click()}
+            aria-label="Прикрепить файл или изображение"
+            title="Прикрепить файл или изображение (или вставьте Ctrl+V)"
+          >
+            <Icon name="plus" className="h-[18px] w-[18px]" />
+          </button>
           <button
             type="button"
             className={`mic-button ${muted ? "is-muted" : "is-live"}`}
@@ -208,8 +505,12 @@ export default function DialogueView({
           <input
             value={input}
             onChange={(event) => onInput(event.target.value)}
-            placeholder="Спросите или просто скажите..."
-            className="min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-slate-100 outline-none placeholder:text-slate-600"
+            placeholder={
+              attachments.length > 0
+                ? "Добавьте вопрос к вложению или отправьте как есть..."
+                : "Спросите или просто скажите..."
+            }
+            className="dialogue-input-field"
             aria-label="Сообщение"
           />
 
@@ -228,17 +529,109 @@ export default function DialogueView({
           <button
             type="submit"
             className="input-action send"
-            disabled={!input.trim()}
+            disabled={!input.trim() && attachments.length === 0}
             aria-label="Отправить"
             title="Отправить"
           >
             <Icon name="send" className="h-[17px] w-[17px]" />
           </button>
         </form>
-        <p className="mx-auto mt-2 max-w-[680px] text-center text-[9.5px] text-slate-600">
-          Enter — отправить · голос работает без нажатий
+        <p className="dialogue-footnote">
+          Enter — отправить · Ctrl+V — вставить скриншот · голос работает без нажатий
         </p>
       </div>
+
+      {historyOpen && (
+        <div className="history-overlay">
+          <button
+            type="button"
+            className="history-backdrop"
+            aria-label="Закрыть историю"
+            onClick={() => setHistoryOpen(false)}
+          />
+          <aside className="history-panel glass-card" aria-label="История диалогов">
+            <div className="history-head">
+              <div>
+                <h2 className="card-title">История диалогов</h2>
+                <p className="card-desc">Сохранённые переписки этого компьютера</p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setHistoryOpen(false)}
+                aria-label="Закрыть историю"
+              >
+                <Icon name="close" className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="history-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void startNewChat()}
+              >
+                <Icon name="plus" className="h-4 w-4" />
+                Новый чат
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void exportSession()}
+                disabled={transcript.length === 0}
+              >
+                <Icon name="download" className="h-4 w-4" />
+                Экспорт
+              </button>
+            </div>
+            <div className="history-list scrollbar-soft">
+              {historyLoading && <p className="history-empty">Загрузка...</p>}
+              {!historyLoading && sessions.length === 0 && (
+                <p className="history-empty">
+                  Пока нет сохранённых диалогов. Начните разговор — он появится здесь
+                  автоматически.
+                </p>
+              )}
+              {sessions.map((session) => (
+                <div key={session.id} className="history-item">
+                  <button
+                    type="button"
+                    className="history-item-main"
+                    onClick={() => void openSession(session.id)}
+                  >
+                    <span className="history-item-title">{session.title}</span>
+                    <span className="history-item-meta">
+                      {formatSessionTime(session.updated_at)} · {session.message_count} сообщ.
+                    </span>
+                    {session.preview && (
+                      <span className="history-item-preview">{session.preview}</span>
+                    )}
+                  </button>
+                  <div className="history-item-actions">
+                    <button
+                      type="button"
+                      className="icon-button"
+                      onClick={() => void exportSession(session.id)}
+                      aria-label="Экспортировать диалог"
+                      title="Экспортировать"
+                    >
+                      <Icon name="download" className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      onClick={() => void removeSession(session.id)}
+                      aria-label="Удалить диалог"
+                      title="Удалить"
+                    >
+                      <Icon name="trash" className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }

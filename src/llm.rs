@@ -867,11 +867,15 @@ fn existing_tool_notes(system: &[Value]) -> Vec<String> {
 }
 
 /// Anthropic Messages API tool schema derived from the OpenAI function schema.
-fn anthropic_tools(mode: ToolMode) -> Value {
+fn anthropic_tools(cfg: &Config, mode: ToolMode) -> Value {
     if mode == ToolMode::None {
         return Value::Null;
     }
-    let tools: Vec<Value> = tools::schema()
+    anthropic_tools_from(&tools::schema_for(cfg))
+}
+
+fn anthropic_tools_from(schema: &Value) -> Value {
+    let tools: Vec<Value> = schema
         .as_array()
         .map(|items| {
             items
@@ -968,6 +972,7 @@ fn anthropic_messages(history: &[Value]) -> (String, Vec<Value>) {
 }
 
 fn anthropic_request_body(
+    cfg: Option<&Config>,
     model: &str,
     history: &[Value],
     max_tokens: u32,
@@ -986,7 +991,10 @@ fn anthropic_request_body(
         body["system"] = json!(system);
     }
     if mode == ToolMode::Auto {
-        body["tools"] = anthropic_tools(mode);
+        body["tools"] = match cfg {
+            Some(cfg) => anthropic_tools(cfg, mode),
+            None => anthropic_tools_from(&tools::schema()),
+        };
     }
     body
 }
@@ -1001,6 +1009,7 @@ async fn stream_anthropic_once(
 ) -> Result<StreamOutcome> {
     let round_started = Instant::now();
     let body = anthropic_request_body(
+        Some(cfg),
         &cfg.model,
         history,
         cfg.max_tokens,
@@ -1184,7 +1193,7 @@ fn request_body(
 fn vision_body(
     model: &str,
     prompt: &str,
-    image_base64: &str,
+    image_url: &str,
     max_tokens: u32,
     temperature: f64,
     reasoning_effort: Option<&str>,
@@ -1196,7 +1205,7 @@ fn vision_body(
             "content": [
                 {"type": "text", "text": prompt},
                 {"type": "image_url", "image_url": {
-                    "url": format!("data:image/jpeg;base64,{image_base64}")
+                    "url": image_url
                 }}
             ]
         }],
@@ -1209,7 +1218,7 @@ fn vision_body(
     body
 }
 
-/// Send one image to the optional vision endpoint and return the text answer.
+/// Send one raw base64 JPEG to the optional vision endpoint.
 pub async fn analyze_image(
     client: &reqwest::Client,
     cfg: &Config,
@@ -1217,10 +1226,22 @@ pub async fn analyze_image(
     prompt: &str,
     max_tokens: u32,
 ) -> Result<String> {
+    let url = format!("data:image/jpeg;base64,{image_base64}");
+    analyze_image_url(client, cfg, &url, prompt, max_tokens).await
+}
+
+/// Send an image data URL (JPEG/PNG/WebP) to the optional vision endpoint.
+pub async fn analyze_image_url(
+    client: &reqwest::Client,
+    cfg: &Config,
+    image_url: &str,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<String> {
     let body = vision_body(
         &cfg.vision_model,
         prompt,
-        image_base64,
+        image_url,
         max_tokens,
         cfg.temperature,
         cfg.reasoning_effort.as_deref(),
@@ -1264,7 +1285,7 @@ pub async fn test_connection(
         .build()?;
     let history = vec![json!({"role": "user", "content": "ping"})];
     let (url, body) = if provider == LlmProvider::Anthropic {
-        let mut body = anthropic_request_body(model, &history, 8, 0.0, ToolMode::None);
+        let mut body = anthropic_request_body(None, model, &history, 8, 0.0, ToolMode::None);
         body["stream"] = json!(false);
         (config::anthropic_messages_url(base_url), body)
     } else {
@@ -1338,13 +1359,13 @@ async fn stream_once(
 
     match settings.mode {
         ToolMode::Auto => {
-            body["tools"] = tools::schema();
+            body["tools"] = tools::schema_for(cfg);
             body["tool_choice"] = json!("auto");
         }
         ToolMode::None => {
             // Keep the tools declared but forbid calls: some models return an
             // empty message if the history has tool_calls but no tools at all.
-            body["tools"] = tools::schema();
+            body["tools"] = tools::schema_for(cfg);
             body["tool_choice"] = json!("none");
         }
     }
@@ -1549,7 +1570,7 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "call_1", "content": "Готово"}),
             json!({"role": "assistant", "content": "Открываю."}),
         ];
-        let body = anthropic_request_body("claude-test", &history, 256, 0.2, ToolMode::None);
+        let body = anthropic_request_body(None, "claude-test", &history, 256, 0.2, ToolMode::None);
         assert_eq!(body["model"], "claude-test");
         assert_eq!(body["system"], "Ты JARVIS.");
         assert_eq!(body["max_tokens"], 256);
@@ -1604,6 +1625,7 @@ mod tests {
     #[test]
     fn anthropic_tool_mode_declares_openai_schema_as_input_schema() {
         let body = anthropic_request_body(
+            None,
             "claude-test",
             &[json!({"role": "user", "content": "hi"})],
             64,
@@ -1799,7 +1821,14 @@ mod tests {
 
     #[test]
     fn vision_payload_formats_image_url_and_optional_effort() {
-        let without = vision_body("vision-model", "Опиши экран", "abc123", 800, 0.7, None);
+        let without = vision_body(
+            "vision-model",
+            "Опиши экран",
+            "data:image/jpeg;base64,abc123",
+            800,
+            0.7,
+            None,
+        );
         assert_eq!(without["model"], "vision-model");
         assert_eq!(without["messages"][0]["content"][0]["text"], "Опиши экран");
         assert_eq!(
@@ -1808,7 +1837,14 @@ mod tests {
         );
         assert!(without.get("reasoning_effort").is_none());
 
-        let with = vision_body("vision-model", "Опиши", "abc", 800, 0.7, Some("none"));
+        let with = vision_body(
+            "vision-model",
+            "Опиши",
+            "data:image/png;base64,abc",
+            800,
+            0.7,
+            Some("none"),
+        );
         assert_eq!(with["reasoning_effort"], "none");
     }
 

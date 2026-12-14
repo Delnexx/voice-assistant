@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +11,10 @@ use jarvis_rs::config::{LlmProvider, Settings};
 use jarvis_rs::models::{self, ModelStatus};
 use jarvis_rs::pc_control::PcSummary;
 use jarvis_rs::tools::SourceLink;
-use jarvis_rs::{AssistantState, BargeMode, Config, EngineCommand, EngineEvent, JarvisEngine};
-use serde::Serialize;
+use jarvis_rs::{
+    AssistantState, BargeMode, ChatAttachment, Config, EngineCommand, EngineEvent, JarvisEngine,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -24,6 +27,10 @@ const EVENT_NAME: &str = "jarvis://event";
 const MAIN_VISIBILITY_EVENT: &str = "jarvis://main-visibility";
 const SETTINGS_CHANGED_EVENT: &str = "jarvis://settings-changed";
 const DOWNLOAD_EVENT: &str = "jarvis://download-progress";
+const TRANSCRIPT_EVENT: &str = "jarvis://transcript";
+const CONFIRM_EVENT: &str = "jarvis://confirm-request";
+const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE: &str = "JARVIS";
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct AudioLevel {
@@ -31,13 +38,115 @@ struct AudioLevel {
     output: f32,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TranscriptEntry {
     role: String,
     text: String,
     at: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<SourceLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ChatSession {
+    id: String,
+    title: String,
+    created_at: u64,
+    updated_at: u64,
+    messages: Vec<TranscriptEntry>,
+}
+
+#[derive(Clone, Serialize)]
+struct ChatSessionSummary {
+    id: String,
+    title: String,
+    created_at: u64,
+    updated_at: u64,
+    message_count: usize,
+    preview: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ChatHistory {
+    #[serde(default)]
+    sessions: Vec<ChatSession>,
+}
+
+impl ChatHistory {
+    fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_str::<ChatHistory>(raw.trim_start_matches('\u{feff}')).ok()
+            })
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let payload = serde_json::to_vec_pretty(self)?;
+        std::fs::write(&temp, payload)?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    }
+
+    fn summaries(&self) -> Vec<ChatSessionSummary> {
+        let mut sessions: Vec<&ChatSession> = self.sessions.iter().collect();
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        sessions
+            .into_iter()
+            .map(|session| {
+                let preview = session
+                    .messages
+                    .last()
+                    .map(|message| truncate_text(&message.text.replace(['\n', '\r'], " "), 90))
+                    .unwrap_or_default();
+                ChatSessionSummary {
+                    id: session.id.clone(),
+                    title: session.title.clone(),
+                    created_at: session.created_at,
+                    updated_at: session.updated_at,
+                    message_count: session.messages.len(),
+                    preview,
+                }
+            })
+            .collect()
+    }
+}
+
+fn truncate_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(max).collect::<String>())
+}
+
+#[derive(Clone, Serialize)]
+struct ConfirmRequestView {
+    id: String,
+    title: String,
+    detail: String,
+}
+
+#[derive(Deserialize)]
+struct ChatAttachmentInput {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_attachment_kind")]
+    kind: String,
+    #[serde(default)]
+    data: String,
+}
+
+fn default_attachment_kind() -> String {
+    "text".to_string()
 }
 
 #[derive(Clone, Serialize)]
@@ -55,13 +164,13 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(hotkey: String, config: &Config) -> Self {
+    fn new(hotkey: String, config: &Config, settings: Settings) -> Self {
         Self {
             state: AssistantState::Idle,
             muted: false,
             barge_mode: config.voice_barge_mode,
             hotkey,
-            settings: Settings::from_config(config),
+            settings,
             transcript: Vec::new(),
             audio_outputs: Vec::new(),
             audio_level: AudioLevel::default(),
@@ -213,6 +322,11 @@ struct DesktopState {
     tray_mic: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_mode: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_island: Mutex<Option<MenuItem<tauri::Wry>>>,
+    history: Mutex<ChatHistory>,
+    history_path: PathBuf,
+    active_session: Mutex<Option<String>>,
+    pending_confirmations: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    confirm_seq: AtomicU64,
 }
 
 impl DesktopState {
@@ -238,8 +352,14 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str, sources: Vec<SourceLink>) {
-    if text.trim().is_empty() {
+fn push_transcript(
+    snapshot: &mut Snapshot,
+    role: &str,
+    text: &str,
+    sources: Vec<SourceLink>,
+    attachments: Vec<String>,
+) {
+    if text.trim().is_empty() && attachments.is_empty() {
         return;
     }
     snapshot.transcript.push(TranscriptEntry {
@@ -247,8 +367,9 @@ fn push_transcript(snapshot: &mut Snapshot, role: &str, text: &str, sources: Vec
         text: text.to_string(),
         at: now_ms(),
         sources,
+        attachments,
     });
-    if snapshot.transcript.len() > 80 {
+    if snapshot.transcript.len() > 500 {
         snapshot.transcript.remove(0);
     }
 }
@@ -265,13 +386,15 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
                 output: *output,
             };
         }
-        EngineEvent::Transcript { text, .. } => {
+        EngineEvent::Transcript {
+            text, attachments, ..
+        } => {
             snapshot.pending_sources.clear();
-            push_transcript(snapshot, "user", text, Vec::new());
+            push_transcript(snapshot, "user", text, Vec::new(), attachments.clone());
         }
         EngineEvent::AssistantReply { text, .. } => {
             let sources = std::mem::take(&mut snapshot.pending_sources);
-            push_transcript(snapshot, "assistant", text, sources);
+            push_transcript(snapshot, "assistant", text, sources, Vec::new());
         }
         EngineEvent::ToolFinished {
             name, sources, ..
@@ -293,6 +416,85 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
         // UI maps live errors to friendly notices instead.
         EngineEvent::Error(_) => snapshot.pending_sources.clear(),
         _ => {}
+    }
+}
+
+fn record_history_event(app: &AppHandle, event: &EngineEvent) {
+    if !matches!(
+        event,
+        EngineEvent::Transcript { .. } | EngineEvent::AssistantReply { .. }
+    ) {
+        return;
+    }
+    let state = app.state::<DesktopState>();
+    let entry = {
+        let Ok(snapshot) = state.snapshot.lock() else {
+            return;
+        };
+        let Some(last) = snapshot.transcript.last().cloned() else {
+            return;
+        };
+        last
+    };
+    let mut active = match state.active_session.lock() {
+        Ok(active) => active,
+        Err(_) => return,
+    };
+    let mut history = match state.history.lock() {
+        Ok(history) => history,
+        Err(_) => return,
+    };
+    let session_id = active
+        .get_or_insert_with(|| format!("chat-{}", now_ms()))
+        .clone();
+    let session = match history.sessions.iter_mut().find(|s| s.id == session_id) {
+        Some(session) => session,
+        None => {
+            let title = if entry.role == "user" {
+                let title = truncate_text(entry.text.replace(['\n', '\r'], " ").trim(), 44);
+                if title.is_empty() {
+                    "Диалог с вложением".to_string()
+                } else {
+                    title
+                }
+            } else {
+                "Новый диалог".to_string()
+            };
+            history.sessions.push(ChatSession {
+                id: session_id,
+                title,
+                created_at: entry.at,
+                updated_at: entry.at,
+                messages: Vec::new(),
+            });
+            history.sessions.last_mut().expect("just pushed")
+        }
+    };
+    let duplicate = session.messages.last().is_some_and(|last| {
+        last.at == entry.at && last.role == entry.role && last.text == entry.text
+    });
+    if !duplicate {
+        session.messages.push(entry);
+        if session.messages.len() > 500 {
+            session.messages.remove(0);
+        }
+        session.updated_at = now_ms();
+        if session.title == "Новый диалог"
+            && session.messages.len() == 1
+            && let Some(first) = session.messages.first()
+        {
+            let title = truncate_text(first.text.replace(['\n', '\r'], " ").trim(), 44);
+            if !title.is_empty() {
+                session.title = title;
+            }
+        }
+    }
+    let snapshot_history = history.clone();
+    let path = state.history_path.clone();
+    drop(history);
+    drop(active);
+    if let Err(err) = snapshot_history.save(&path) {
+        eprintln!("chat history save: {err:#}");
     }
 }
 
@@ -370,10 +572,19 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
     let mut events = handle.subscribe();
     drop(handle);
 
-    let settings = Settings::from_config(&config);
+    let mut settings = Settings::from_config(&config);
+    if settings.system.hotkey == DEFAULT_HOTKEY
+        && !hotkey.trim().is_empty()
+        && hotkey != DEFAULT_HOTKEY
+    {
+        settings.system.hotkey = hotkey.clone();
+    }
+    let effective_hotkey = settings.system.hotkey.clone();
+    let history_path = config.db_path.with_file_name("chat_history.json");
+    let history = ChatHistory::load(&history_path);
     let state = DesktopState {
         commands,
-        snapshot: Mutex::new(Snapshot::new(hotkey, &config)),
+        snapshot: Mutex::new(Snapshot::new(effective_hotkey, &config, settings.clone())),
         config: Mutex::new(config),
         settings: Mutex::new(settings),
         settings_write_lock: Mutex::new(()),
@@ -381,6 +592,11 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
         tray_mic: Mutex::new(None),
         tray_mode: Mutex::new(None),
         tray_island: Mutex::new(None),
+        history: Mutex::new(history),
+        history_path,
+        active_session: Mutex::new(None),
+        pending_confirmations: Mutex::new(HashMap::new()),
+        confirm_seq: AtomicU64::new(0),
     };
     app.manage(state);
 
@@ -395,6 +611,7 @@ fn start_engine(app: AppHandle, hotkey: String) -> Result<()> {
                             apply_event(&mut snapshot, &event);
                         }
                     }
+                    record_history_event(&app_for_events, &event);
                     let _ = app_for_events.emit(EVENT_NAME, &event);
                     if matches!(
                         event,
@@ -508,9 +725,20 @@ fn setup_windows(app: &mut tauri::App) -> tauri::Result<()> {
         let app_for_close = app.handle().clone();
         main.on_window_event(move |event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                let _ = main_for_close.hide();
-                let _ = app_for_close.emit(MAIN_VISIBILITY_EVENT, false);
+                let close_to_tray = app_for_close
+                    .try_state::<DesktopState>()
+                    .map(|state| state.settings().system.close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = main_for_close.hide();
+                    let _ = app_for_close.emit(MAIN_VISIBILITY_EVENT, false);
+                } else {
+                    if let Some(state) = app_for_close.try_state::<DesktopState>() {
+                        let _ = state.commands.send(EngineCommand::Shutdown);
+                    }
+                    app_for_close.exit(0);
+                }
             }
             tauri::WindowEvent::Focused(true) => {
                 if main_for_close.is_visible().unwrap_or(false) {
@@ -657,14 +885,59 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-fn register_hotkey(app: &AppHandle, hotkey: &str) {
-    let Ok(shortcut) = hotkey.parse::<Shortcut>() else {
-        eprintln!("JARVIS_HOTKEY: invalid shortcut {hotkey:?}; global hotkey disabled");
-        return;
+fn refresh_global_shortcuts(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+    let register_one = |raw: &str| -> Result<(), String> {
+        let shortcut = raw
+            .trim()
+            .parse::<Shortcut>()
+            .map_err(|_| format!("Некорректное сочетание клавиш: {raw}"))?;
+        manager
+            .register(shortcut)
+            .map_err(|err| format!("Не удалось назначить {raw}: {err}"))
     };
-    if let Err(err) = app.global_shortcut().register(shortcut) {
-        eprintln!("JARVIS_HOTKEY: could not register {hotkey:?}: {err}");
+    register_one(&settings.system.hotkey)?;
+    if settings.input.activation_mode == "push_to_talk" {
+        let ptt = settings.input.push_to_talk_key.trim();
+        if !ptt.is_empty() && !ptt.eq_ignore_ascii_case(settings.system.hotkey.trim())
+            && let Err(err) = register_one(ptt)
+        {
+            eprintln!("PUSH_TO_TALK_KEY: {err}");
+        }
     }
+    Ok(())
+}
+
+fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut) {
+    let state = app.state::<DesktopState>();
+    let settings = state.settings();
+    let ptt = settings.input.activation_mode == "push_to_talk"
+        && !settings
+            .input
+            .push_to_talk_key
+            .trim()
+            .eq_ignore_ascii_case(settings.system.hotkey.trim())
+        && settings
+            .input
+            .push_to_talk_key
+            .trim()
+            .parse::<Shortcut>()
+            .ok()
+            .as_ref()
+            == Some(shortcut);
+    if ptt {
+        let muted = state
+            .snapshot
+            .lock()
+            .map(|snapshot| snapshot.muted)
+            .unwrap_or(false);
+        if !muted {
+            let _ = state.commands.send(EngineCommand::TriggerListen);
+        }
+        return;
+    }
+    handle_hotkey(app);
 }
 
 fn handle_hotkey(app: &AppHandle) {
@@ -766,13 +1039,52 @@ async fn set_audio_output(
 }
 
 #[tauri::command]
-fn send_ask(state: State<'_, DesktopState>, text: String) -> Result<(), String> {
-    if text.trim().is_empty() {
+async fn list_audio_inputs() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        jarvis_rs::audio::list_input_devices().map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+fn send_ask(
+    state: State<'_, DesktopState>,
+    text: String,
+    attachments: Option<Vec<ChatAttachmentInput>>,
+) -> Result<(), String> {
+    let mut converted = Vec::new();
+    for input in attachments.unwrap_or_default().into_iter().take(6) {
+        let name = if input.name.trim().is_empty() {
+            "вложение".to_string()
+        } else {
+            input.name.trim().chars().take(160).collect()
+        };
+        let kind = if input.kind.eq_ignore_ascii_case("image") {
+            "image"
+        } else {
+            "text"
+        };
+        let limit = if kind == "image" { 12_000_000 } else { 400_000 };
+        if input.data.len() > limit {
+            return Err(format!("Вложение «{name}» слишком большое."));
+        }
+        converted.push(ChatAttachment {
+            name,
+            kind: kind.to_string(),
+            data: input.data,
+        });
+    }
+    if text.trim().is_empty() && converted.is_empty() {
         return Err("empty text".to_string());
     }
     state
         .commands
-        .send(EngineCommand::SubmitText { text, speak: true })
+        .send(EngineCommand::SubmitText {
+            text,
+            speak: true,
+            attachments: converted,
+        })
         .map_err(|_| "engine is not running".to_string())
 }
 
@@ -1014,6 +1326,32 @@ async fn delete_memory(id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn clear_memories() -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<usize, String> {
+        let store =
+            jarvis_rs::memory::global().ok_or_else(|| "Память ещё не готова.".to_string())?;
+        let mut removed = 0usize;
+        for _ in 0..200 {
+            let items = store.list_memories(50).map_err(|err| format!("{err:#}"))?;
+            if items.is_empty() {
+                break;
+            }
+            for item in items {
+                if store
+                    .delete_memory(item.id)
+                    .map_err(|err| format!("{err:#}"))?
+                {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 async fn get_pc_summary() -> Result<PcSummary, String> {
     tauri::async_runtime::spawn_blocking(jarvis_rs::pc_control::summary)
         .await
@@ -1111,6 +1449,364 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+fn setup_confirm_bridge(app: &AppHandle) {
+    let app = app.clone();
+    jarvis_rs::confirm::set_handler(std::sync::Arc::new(move |title, detail| {
+        let app = app.clone();
+        Box::pin(async move {
+            let Some(state) = app.try_state::<DesktopState>() else {
+                return false;
+            };
+            let id = format!("confirm-{}", state.confirm_seq.fetch_add(1, Ordering::Relaxed));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if let Ok(mut pending) = state.pending_confirmations.lock() {
+                pending.insert(id.clone(), tx);
+            } else {
+                return false;
+            }
+            let _ = app.emit(
+                CONFIRM_EVENT,
+                ConfirmRequestView {
+                    id: id.clone(),
+                    title,
+                    detail,
+                },
+            );
+            match tokio::time::timeout(Duration::from_secs(120), rx).await {
+                Ok(Ok(approved)) => approved,
+                _ => {
+                    if let Ok(mut pending) = state.pending_confirmations.lock() {
+                        pending.remove(&id);
+                    }
+                    false
+                }
+            }
+        })
+    }));
+}
+
+#[tauri::command]
+fn resolve_confirmation(
+    state: State<'_, DesktopState>,
+    id: String,
+    approved: bool,
+) -> Result<(), String> {
+    let sender = state
+        .pending_confirmations
+        .lock()
+        .map_err(|_| "confirmation lock poisoned".to_string())?
+        .remove(&id);
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(approved);
+            Ok(())
+        }
+        None => Err("Запрос подтверждения уже неактуален.".to_string()),
+    }
+}
+
+#[tauri::command]
+fn list_chat_sessions(state: State<'_, DesktopState>) -> Result<Vec<ChatSessionSummary>, String> {
+    let history = state
+        .history
+        .lock()
+        .map_err(|_| "history lock poisoned".to_string())?;
+    Ok(history.summaries())
+}
+
+#[tauri::command]
+fn load_chat_session(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<Vec<TranscriptEntry>, String> {
+    let transcript = {
+        let history = state
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        history
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.messages.clone())
+            .ok_or_else(|| "Диалог не найден.".to_string())?
+    };
+    {
+        let mut snapshot = state
+            .snapshot
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?;
+        snapshot.transcript = transcript.clone();
+        snapshot.pending_sources.clear();
+    }
+    *state
+        .active_session
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())? = Some(id);
+    let _ = app.emit(TRANSCRIPT_EVENT, transcript.clone());
+    let _ = state.commands.send(EngineCommand::ResetConversation);
+    Ok(transcript)
+}
+
+#[tauri::command]
+fn new_chat(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    {
+        let mut snapshot = state
+            .snapshot
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?;
+        snapshot.transcript.clear();
+        snapshot.pending_sources.clear();
+    }
+    *state
+        .active_session
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())? = None;
+    let _ = app.emit(TRANSCRIPT_EVENT, Vec::<TranscriptEntry>::new());
+    let _ = state.commands.send(EngineCommand::ResetConversation);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_chat_session(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<Vec<ChatSessionSummary>, String> {
+    let (summaries, was_active) = {
+        let mut active = state
+            .active_session
+            .lock()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        let mut history = state
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        history.sessions.retain(|session| session.id != id);
+        let path = state.history_path.clone();
+        let snapshot_history = history.clone();
+        if let Err(err) = snapshot_history.save(&path) {
+            eprintln!("chat history save: {err:#}");
+        }
+        let was_active = active.as_deref() == Some(id.as_str());
+        if was_active {
+            *active = None;
+        }
+        (history.summaries(), was_active)
+    };
+    if was_active {
+        if let Ok(mut snapshot) = state.snapshot.lock() {
+            snapshot.transcript.clear();
+            snapshot.pending_sources.clear();
+        }
+        let _ = app.emit(TRANSCRIPT_EVENT, Vec::<TranscriptEntry>::new());
+        let _ = state.commands.send(EngineCommand::ResetConversation);
+    }
+    Ok(summaries)
+}
+
+#[tauri::command]
+fn export_chat(state: State<'_, DesktopState>, id: Option<String>) -> Result<String, String> {
+    let (title, messages) = if let Some(id) = &id {
+        let history = state
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        let session = history
+            .sessions
+            .iter()
+            .find(|session| &session.id == id)
+            .ok_or_else(|| "Диалог не найден.".to_string())?;
+        (session.title.clone(), session.messages.clone())
+    } else {
+        let snapshot = state
+            .snapshot
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?;
+        (
+            "Диалог с JARVIS".to_string(),
+            snapshot.transcript.clone(),
+        )
+    };
+    if messages.is_empty() {
+        return Err("В диалоге пока нет сообщений для экспорта.".to_string());
+    }
+    let mut markdown = format!("# {title}\n\n");
+    for entry in &messages {
+        let role = match entry.role.as_str() {
+            "user" => "Вы",
+            "assistant" => "JARVIS",
+            _ => "Система",
+        };
+        markdown.push_str(&format!("## {role}\n\n{}\n\n", entry.text.trim()));
+        if !entry.attachments.is_empty() {
+            markdown.push_str(&format!(
+                "_Вложения: {}_\n\n",
+                entry.attachments.join(", ")
+            ));
+        }
+        if !entry.sources.is_empty() {
+            markdown.push_str("**Источники:**\n\n");
+            for source in &entry.sources {
+                markdown.push_str(&format!("- [{}]({})\n", source.title, source.url));
+            }
+            markdown.push('\n');
+        }
+    }
+    let base = state
+        .config()
+        .db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let dir = base.join("exports");
+    std::fs::create_dir_all(&dir).map_err(|err| format!("{err:#}"))?;
+    let path = dir.join(format!("jarvis-chat-{}.md", now_ms()));
+    std::fs::write(&path, markdown).map_err(|err| format!("{err:#}"))?;
+    Ok(path.display().to_string())
+}
+
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+fn autostart_enabled() -> bool {
+    hidden_command("reg.exe")
+        .args(["query", AUTOSTART_KEY, "/v", AUTOSTART_VALUE])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn set_autostart_registry(enabled: bool) -> Result<()> {
+    if enabled {
+        let exe = std::env::current_exe().context("current executable path")?;
+        let value = format!("\"{}\"", exe.display());
+        let output = hidden_command("reg.exe")
+            .args([
+                "add",
+                AUTOSTART_KEY,
+                "/v",
+                AUTOSTART_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .output()
+            .context("reg add autostart")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "не удалось включить автозапуск: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    } else {
+        let output = hidden_command("reg.exe")
+            .args(["delete", AUTOSTART_KEY, "/v", AUTOSTART_VALUE, "/f"])
+            .output()
+            .context("reg delete autostart")?;
+        if !output.status.success() && autostart_enabled() {
+            anyhow::bail!("не удалось отключить автозапуск");
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_autostart() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(autostart_enabled)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn set_autostart(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> Result<Settings, String> {
+    tauri::async_runtime::spawn_blocking(move || set_autostart_registry(enabled))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("{err:#}"))?;
+    let app_for_save = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_save.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        persist_settings(&state, |settings| {
+            settings.system.start_with_windows = enabled;
+        })
+        .map(|(_, settings)| settings)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    let _ = state
+        .commands
+        .send(EngineCommand::ApplySettings(Box::new(saved.clone())));
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, saved.clone());
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn set_hotkey(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    hotkey: String,
+) -> Result<Settings, String> {
+    let hotkey = hotkey.trim().to_string();
+    if hotkey.parse::<Shortcut>().is_err() {
+        return Err("Некорректное сочетание клавиш.".to_string());
+    }
+    let previous = state.settings().system.hotkey.clone();
+    let app_for_save = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_for_save.try_state::<DesktopState>() else {
+            return Err("JARVIS is still starting".to_string());
+        };
+        persist_settings(&state, |settings| {
+            settings.system.hotkey = hotkey;
+        })
+        .map(|(_, settings)| settings)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    if let Err(err) = refresh_global_shortcuts(&app, &saved) {
+        let app_for_revert = app.clone();
+        let previous_clone = previous.clone();
+        let reverted = tauri::async_runtime::spawn_blocking(move || {
+            let Some(state) = app_for_revert.try_state::<DesktopState>() else {
+                return Err("JARVIS is still starting".to_string());
+            };
+            persist_settings(&state, |settings| {
+                settings.system.hotkey = previous_clone;
+            })
+            .map(|(_, settings)| settings)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        let _ = refresh_global_shortcuts(&app, &reverted);
+        return Err(err);
+    }
+    if let Ok(mut snapshot) = state.snapshot.lock() {
+        snapshot.hotkey = saved.system.hotkey.clone();
+    }
+    let _ = state
+        .commands
+        .send(EngineCommand::ApplySettings(Box::new(saved.clone())));
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, saved.clone());
+    Ok(saved)
 }
 
 fn env_api_key_set(id: &str) -> bool {
@@ -1249,17 +1945,6 @@ fn get_settings(state: State<'_, DesktopState>) -> Settings {
     state.settings()
 }
 
-fn model_settings_changed(old: &Settings, new: &Settings) -> bool {
-    if old.llm != new.llm || old.stt != new.stt {
-        return true;
-    }
-    let mut old_tts = old.tts.clone();
-    let mut new_tts = new.tts.clone();
-    old_tts.volume = 0;
-    new_tts.volume = 0;
-    old_tts != new_tts
-}
-
 #[tauri::command]
 async fn save_settings(
     app: AppHandle,
@@ -1286,11 +1971,20 @@ async fn save_settings(
         jarvis_rs::tts::set_volume(volume);
         let _ = state.commands.send(EngineCommand::SetTtsVolume(volume));
     }
-    if model_settings_changed(&old, &settings) {
-        let _ = state
-            .commands
-            .send(EngineCommand::ApplySettings(Box::new(settings.clone())));
+    if old.system.hotkey != settings.system.hotkey
+        || old.input.activation_mode != settings.input.activation_mode
+        || old.input.push_to_talk_key != settings.input.push_to_talk_key
+    {
+        if let Err(err) = refresh_global_shortcuts(&app, &settings) {
+            eprintln!("shortcuts: {err}");
+        }
     }
+    // Always push the latest settings into the running engine so service
+    // toggles, personality, scenarios, speech rate and audio input changes
+    // take effect without restarting the app.
+    let _ = state
+        .commands
+        .send(EngineCommand::ApplySettings(Box::new(settings.clone())));
 
     // Preferred output device is persisted by `set_audio_output` after the
     // device switch succeeds; never apply it twice from a generic save.
@@ -1618,19 +2312,17 @@ fn main() {
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        handle_hotkey(app);
+                        handle_global_shortcut(app, shortcut);
                     }
                 })
                 .build(),
         )
         .setup(move |app| {
             let app_handle = app.handle().clone();
-            // Launching the desktop executable must always present the main
-            // window; the tray is only a secondary entry point.
-            show_main(&app_handle);
             start_engine(app_handle.clone(), hotkey.clone())?;
+            setup_confirm_bridge(&app_handle);
             let initial_settings = app.state::<DesktopState>().settings();
             if !matches!(
                 initial_settings.island_mode,
@@ -1641,13 +2333,29 @@ fn main() {
             }
             setup_windows(app)?;
             setup_tray(app)?;
-            register_hotkey(&app_handle, &hotkey);
-            show_main(&app_handle);
-            let focus_app = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                show_main(&focus_app);
-            });
+            if let Err(err) = refresh_global_shortcuts(&app_handle, &initial_settings) {
+                eprintln!("JARVIS_HOTKEY: {err}");
+            }
+            if initial_settings.system.start_with_windows {
+                let _ = tauri::async_runtime::spawn_blocking(|| {
+                    if let Err(err) = set_autostart_registry(true) {
+                        eprintln!("autostart: {err:#}");
+                    }
+                });
+            }
+            if initial_settings.system.start_minimized {
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.hide();
+                    let _ = app.emit(MAIN_VISIBILITY_EVENT, false);
+                }
+            } else {
+                show_main(&app_handle);
+                let focus_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    show_main(&focus_app);
+                });
+            }
 
             if let Some(device) = initial_settings.preferred_output_device {
                 let cfg = app.state::<DesktopState>().config();
@@ -1677,10 +2385,20 @@ fn main() {
             delete_reminder,
             list_memories,
             delete_memory,
+            clear_memories,
             get_pc_summary,
             rescan_pc_map,
             list_connected_services,
             set_service_enabled,
+            list_chat_sessions,
+            load_chat_session,
+            new_chat,
+            delete_chat_session,
+            export_chat,
+            resolve_confirmation,
+            get_autostart,
+            set_autostart,
+            set_hotkey,
             list_api_keys,
             set_api_key,
             get_settings,
@@ -1689,6 +2407,7 @@ fn main() {
             download_model,
             test_llm,
             list_audio_outputs,
+            list_audio_inputs,
             set_audio_output,
             show_main_window,
             window_minimize,

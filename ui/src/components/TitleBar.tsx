@@ -70,16 +70,16 @@ export default function TitleBar({
 
   return (
     <header className="titlebar" data-tauri-drag-region>
-      <div className="relative z-10 flex h-full w-full items-center gap-3 px-4" data-tauri-drag-region>
-        <div className="flex min-w-0 items-center gap-2.5" data-tauri-drag-region>
+      <div className="titlebar-inner" data-tauri-drag-region>
+        <div className="titlebar-brand" data-tauri-drag-region>
           <span className="mini-orb" />
-          <span className="text-[12px] font-semibold tracking-[0.22em] text-slate-100/90">
-            JARVIS
-          </span>
+          <span className="titlebar-wordmark">JARVIS</span>
         </div>
 
-        <div className="pointer-events-none flex min-w-0 flex-1 justify-center px-4">
-          <div className="relative pointer-events-auto" ref={popoverRef}>
+        <div className="titlebar-drag" data-tauri-drag-region />
+
+        <div className="titlebar-actions">
+          <div className="titlebar-device-wrap" ref={popoverRef}>
             <button
               type="button"
               className={`titlebar-device ${open ? "is-open" : ""}`}
@@ -90,19 +90,17 @@ export default function TitleBar({
               aria-expanded={open}
               aria-label="Устройство вывода и громкость"
             >
-              <Icon name="speaker" className="h-[15px] w-[15px] text-cyan-100/75" />
-              <span className="max-w-[190px] truncate">{label}</span>
-              <Icon name="chevronDown" className="h-[13px] w-[13px] opacity-55" />
+              <Icon name="speaker" className="h-[15px] w-[15px]" />
+              <span className="titlebar-device-label">{label}</span>
+              <Icon name="chevronDown" className="h-[13px] w-[13px] opacity-60" />
             </button>
 
             {open && (
-              <div className="glass-popover absolute left-1/2 top-[calc(100%+10px)] w-[344px] -translate-x-1/2 p-4">
-                <p className="text-[10px] font-medium uppercase tracking-[0.18em] text-slate-500">
-                  Устройство вывода
-                </p>
-                <div className="scrollbar-soft mt-2 max-h-[170px] space-y-1 overflow-y-auto pr-1">
+              <div className="glass-popover titlebar-popover">
+                <p className="popover-label">Устройство вывода</p>
+                <div className="scrollbar-soft mt-2 max-h-[184px] space-y-1 overflow-y-auto pr-1">
                   {outputs.length === 0 && (
-                    <p className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 text-[11px] text-slate-500">
+                    <p className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 text-[12px] text-[#9ca3af]">
                       Устройства пока не найдены
                     </p>
                   )}
@@ -116,20 +114,20 @@ export default function TitleBar({
                         onClick={() => onSelectOutput(output.id)}
                       >
                         <span className="min-w-0 flex-1 text-left">
-                          <span className="block truncate text-[11.5px] text-slate-200">
+                          <span className="block truncate text-[12.5px] text-[#f3f4f6]">
                             {output.name}
                           </span>
-                          <span className="mt-0.5 block truncate text-[9.5px] text-slate-500">
+                          <span className="mt-0.5 block truncate text-[11px] text-[#9ca3af]">
                             {output.adapter || "Системное устройство"}
                           </span>
                         </span>
-                        {selected && <Icon name="check" className="h-4 w-4 text-cyan-200" />}
+                        {selected && <Icon name="check" className="h-4 w-4 text-[#8be9ff]" />}
                       </button>
                     );
                   })}
                 </div>
 
-                <div className="mt-4 space-y-4 border-t border-white/[0.06] pt-4">
+                <div className="mt-4 space-y-4 border-t border-white/[0.08] pt-4">
                   <VolumeSlider
                     label="Громкость вывода"
                     value={outputVolume}
@@ -145,36 +143,38 @@ export default function TitleBar({
               </div>
             )}
           </div>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            className="titlebar-button"
-            onClick={onMinimize}
-            aria-label="Свернуть"
-            title="Свернуть"
-          >
-            <Icon name="minimize" className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            className="titlebar-button"
-            onClick={onToggleMaximize}
-            aria-label="Развернуть"
-            title="Развернуть"
-          >
-            <Icon name="maximize" className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            className="titlebar-button close"
-            onClick={onHide}
-            aria-label="Скрыть в трей"
-            title="Скрыть в трей"
-          >
-            <Icon name="close" className="h-4 w-4" />
-          </button>
+          <span className="titlebar-divider" aria-hidden="true" />
+
+          <div className="titlebar-controls">
+            <button
+              type="button"
+              className="titlebar-button"
+              onClick={onMinimize}
+              aria-label="Свернуть"
+              title="Свернуть"
+            >
+              <Icon name="minimize" className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              className="titlebar-button"
+              onClick={onToggleMaximize}
+              aria-label="Развернуть"
+              title="Развернуть"
+            >
+              <Icon name="maximize" className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              className="titlebar-button close"
+              onClick={onHide}
+              aria-label="Скрыть в трей"
+              title="Скрыть в трей"
+            >
+              <Icon name="close" className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       </div>
     </header>
