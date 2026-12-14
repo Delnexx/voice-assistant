@@ -141,6 +141,7 @@ export interface TranscriptEntry {
   sources?: SourceLink[];
   attachments?: string[];
   trace?: string[];
+  reasoning?: string;
 }
 
 export interface SourceLink {
@@ -205,6 +206,36 @@ export interface PcSummary {
 export interface ConnectedService {
   name: string;
   enabled: boolean;
+  command?: string;
+  args?: string[];
+}
+
+export interface McpServiceInput {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export interface McpInstallSpec {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export interface McpCatalogEntry {
+  id: string;
+  suggestedName: string;
+  name: string;
+  description: string;
+  repo: string;
+  url: string;
+  category: string;
+  stars: number;
+  source: string;
+  catalogUrl: string;
+  install?: McpInstallSpec;
+  installNote?: string;
 }
 
 export interface ApiKeyStatus {
@@ -539,6 +570,18 @@ export async function listConnectedServices(): Promise<ConnectedService[]> {
 
 export async function setServiceEnabled(name: string, enabled: boolean): Promise<void> {
   await invoke("set_service_enabled", { name, enabled });
+}
+
+export async function addMcpService(input: McpServiceInput): Promise<void> {
+  await invoke("add_mcp_service", { input });
+}
+
+export async function removeMcpService(name: string): Promise<void> {
+  await invoke("remove_mcp_service", { name });
+}
+
+export async function searchMcpCatalog(query: string): Promise<McpCatalogEntry[]> {
+  return invoke<McpCatalogEntry[]>("search_mcp_catalog", { query });
 }
 
 export async function listApiKeys(): Promise<ApiKeyStatus[]> {

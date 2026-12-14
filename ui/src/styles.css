@@ -2495,6 +2495,50 @@ select.field-input option {
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
 }
 
+.answer-reasoning {
+  width: 100%;
+  margin-top: 4px;
+  border-radius: 16px;
+  border: 1px solid rgba(125, 232, 255, 0.1);
+  border-top-color: rgba(125, 232, 255, 0.16);
+  background: linear-gradient(160deg, rgba(125, 232, 255, 0.045), rgba(255, 255, 255, 0.015));
+  padding: 10px 12px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition:
+    border-color 280ms var(--ease-out),
+    background-color 280ms var(--ease-out);
+}
+
+.answer-reasoning.is-live {
+  opacity: 0.82;
+}
+
+.answer-reasoning summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.answer-reasoning summary:hover {
+  color: #d1d5db;
+}
+
+.reasoning-text {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(209, 213, 219, 0.86);
+  scrollbar-width: thin;
+}
+
 .live-status {
   display: flex;
   flex-wrap: wrap;
@@ -3124,6 +3168,160 @@ select.field-input option {
   gap: 10px;
 }
 
+.mcp-head-actions {
+  margin-top: 0;
+  flex-shrink: 0;
+}
+
+.mcp-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.mcp-search-bar .field-input {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-form-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  padding: 14px;
+}
+
+.mcp-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mcp-textarea {
+  min-height: 84px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.mcp-error {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #fca5a5;
+}
+
+.mcp-catalog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.mcp-catalog-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.022);
+  padding: 12px 14px;
+  transition:
+    border-color 280ms var(--ease-out),
+    background-color 280ms var(--ease-out);
+}
+
+.mcp-catalog-card:hover {
+  border-color: rgba(125, 232, 255, 0.16);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.mcp-catalog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mcp-catalog-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mcp-catalog-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #f3f4f6;
+}
+
+.mcp-catalog-meta {
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+  color: #9ca3af;
+}
+
+.mcp-catalog-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mcp-catalog-desc {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #9ca3af;
+}
+
+.mcp-catalog-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mcp-catalog-note {
+  font-size: 11.5px;
+  color: #9ca3af;
+}
+
+.mcp-link-button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  transition: color 280ms var(--ease-out);
+}
+
+.mcp-link-button:hover {
+  color: #d1d5db;
+}
+
+.mcp-service-row .icon-button {
+  flex-shrink: 0;
+}
+
+.mcp-service-args {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #6b7280;
+}
+
 .shell-mode-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3211,7 +3409,8 @@ select.field-input option {
 @media (max-width: 1080px) {
   .services-grid,
   .services-list,
-  .shell-mode-grid {
+  .shell-mode-grid,
+  .mcp-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 

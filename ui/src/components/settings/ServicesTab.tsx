@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
 import {
+  addMcpService,
   clearMemories,
   deleteMemory,
   deleteReminder,
   listConnectedServices,
   listMemories,
   listRemindersSafe,
+  openSource,
+  removeMcpService,
+  searchMcpCatalog,
   setServiceEnabled,
   type ConnectedService,
   type JarvisSettings,
+  type McpCatalogEntry,
   type MemoryItem,
   type ReminderItem,
 } from "../../lib/ipc";
@@ -74,6 +79,25 @@ export default function ServicesTab({
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [remindersOpen, setRemindersOpen] = useState(false);
   const [remindersLoading, setRemindersLoading] = useState(false);
+  const [mcpQuery, setMcpQuery] = useState("");
+  const [mcpSearching, setMcpSearching] = useState(false);
+  const [mcpResults, setMcpResults] = useState<McpCatalogEntry[]>([]);
+  const [mcpSearched, setMcpSearched] = useState(false);
+  const [mcpError, setMcpError] = useState("");
+  const [mcpFormOpen, setMcpFormOpen] = useState(false);
+  const [mcpName, setMcpName] = useState("");
+  const [mcpCommand, setMcpCommand] = useState("");
+  const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpEnv, setMcpEnv] = useState("");
+  const [mcpSaving, setMcpSaving] = useState(false);
+
+  const refreshServices = async () => {
+    try {
+      setServices(await listConnectedServices());
+    } catch {
+      onNotice("Не удалось загрузить подключённые сервисы.");
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -89,6 +113,95 @@ export default function ServicesTab({
       active = false;
     };
   }, [onNotice]);
+
+  const openMcpForm = (entry?: McpCatalogEntry) => {
+    setMcpName(entry?.suggestedName ?? "");
+    setMcpCommand(entry?.install?.command ?? "");
+    setMcpArgs((entry?.install?.args ?? []).join("\n"));
+    setMcpEnv(
+      Object.entries(entry?.install?.env ?? {})
+        .map(([key, value]) => `${key}=${value}`)
+        .join("\n"),
+    );
+    setMcpFormOpen(true);
+  };
+
+  const parseMcpEnv = (raw: string): Record<string, string> => {
+    const result: Record<string, string> = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const index = trimmed.indexOf("=");
+      if (index <= 0) continue;
+      const key = trimmed.slice(0, index).trim();
+      const value = trimmed.slice(index + 1).trim();
+      if (key) result[key] = value;
+    }
+    return result;
+  };
+
+  const saveMcpService = async () => {
+    if (!mcpName.trim() || !mcpCommand.trim()) {
+      onNotice("Заполните имя и команду запуска MCP-сервера.");
+      return;
+    }
+    setMcpSaving(true);
+    try {
+      await addMcpService({
+        name: mcpName.trim(),
+        command: mcpCommand.trim(),
+        args: mcpArgs
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean),
+        env: parseMcpEnv(mcpEnv),
+      });
+      await refreshServices();
+      setMcpFormOpen(false);
+      onNotice("MCP-сервер добавлен. Перезапустите JARVIS, чтобы подключить его.");
+    } catch (error) {
+      onNotice(
+        typeof error === "string" && error.trim()
+          ? error
+          : "Не удалось сохранить MCP-сервер.",
+      );
+    } finally {
+      setMcpSaving(false);
+    }
+  };
+
+  const deleteMcpService = async (name: string) => {
+    if (!window.confirm(`Удалить MCP-сервер «${name}» из mcp.json?`)) return;
+    try {
+      await removeMcpService(name);
+      await refreshServices();
+      onNotice("MCP-сервер удалён. Перезапустите JARVIS, чтобы применить изменения.");
+    } catch {
+      onNotice("Не удалось удалить MCP-сервер.");
+    }
+  };
+
+  const runMcpSearch = async () => {
+    const query = mcpQuery.trim();
+    if (!query) return;
+    setMcpSearching(true);
+    setMcpError("");
+    try {
+      const results = await searchMcpCatalog(query);
+      setMcpResults(results);
+      setMcpSearched(true);
+    } catch (error) {
+      setMcpResults([]);
+      setMcpSearched(true);
+      setMcpError(
+        typeof error === "string" && error.trim()
+          ? error
+          : "Не удалось выполнить поиск MCP-серверов.",
+      );
+    } finally {
+      setMcpSearching(false);
+    }
+  };
 
   const saveServices = (partial: Partial<JarvisSettings["services"]>) => {
     void onSave({ ...settings, services: { ...settings.services, ...partial } });
@@ -428,11 +541,170 @@ export default function ServicesTab({
             <div>
               <h2 className="card-title">MCP-сервисы</h2>
               <p className="card-desc">
-                Дополнительные инструменты из mcp.json — их можно включать и выключать
+                Локальные серверы из mcp.json и поиск плагинов по каталогу MCP / GitHub
               </p>
             </div>
           </div>
+          <div className="feature-actions mcp-head-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => openMcpForm()}
+            >
+              <Icon name="plus" className="h-4 w-4" />
+              Добавить локально
+            </button>
+          </div>
         </div>
+
+        {mcpFormOpen && (
+          <div className="mcp-form-panel">
+            <div className="mcp-form-grid">
+              <label className="field">
+                <span className="field-label">Имя сервера</span>
+                <input
+                  className="field-input"
+                  value={mcpName}
+                  onChange={(event) => setMcpName(event.target.value)}
+                  placeholder="github"
+                  spellCheck={false}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Команда запуска</span>
+                <input
+                  className="field-input"
+                  value={mcpCommand}
+                  onChange={(event) => setMcpCommand(event.target.value)}
+                  placeholder="npx / uvx / node / docker"
+                  spellCheck={false}
+                />
+              </label>
+            </div>
+            <label className="field">
+              <span className="field-label">Аргументы (по одному на строку)</span>
+              <textarea
+                className="field-input field-textarea mcp-textarea"
+                value={mcpArgs}
+                onChange={(event) => setMcpArgs(event.target.value)}
+                placeholder={"-y\n@modelcontextprotocol/server-filesystem\nC:/Users/YourName/Documents"}
+                spellCheck={false}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">
+                Переменные окружения (KEY=VALUE, по одной на строку)
+              </span>
+              <textarea
+                className="field-input field-textarea mcp-textarea"
+                value={mcpEnv}
+                onChange={(event) => setMcpEnv(event.target.value)}
+                placeholder="GITHUB_PERSONAL_ACCESS_TOKEN="
+                spellCheck={false}
+              />
+            </label>
+            <div className="feature-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={mcpSaving}
+                onClick={() => void saveMcpService()}
+              >
+                <Icon name="check" className="h-4 w-4" />
+                {mcpSaving ? "Сохраняю..." : "Сохранить MCP-сервер"}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setMcpFormOpen(false)}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        )}
+
+        <form
+          className="mcp-search-bar"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void runMcpSearch();
+          }}
+        >
+          <input
+            className="field-input"
+            value={mcpQuery}
+            onChange={(event) => setMcpQuery(event.target.value)}
+            placeholder="Найти MCP-сервер: GitHub, браузер, база данных, поиск..."
+            aria-label="Поиск MCP-серверов"
+          />
+          <button
+            type="submit"
+            className="btn-secondary"
+            disabled={mcpSearching || !mcpQuery.trim()}
+          >
+            <Icon name="spark" className="h-4 w-4" />
+            {mcpSearching ? "Ищу..." : "Найти"}
+          </button>
+        </form>
+        {mcpError && <p className="mcp-error">{mcpError}</p>}
+        {mcpResults.length > 0 && (
+          <div className="mcp-catalog-list">
+            {mcpResults.map((entry) => (
+              <div key={entry.id} className="mcp-catalog-card">
+                <div className="mcp-catalog-head">
+                  <div className="mcp-catalog-copy">
+                    <span className="mcp-catalog-name">{entry.name}</span>
+                    <span className="mcp-catalog-meta">
+                      {entry.category} · ★ {entry.stars >= 1000 ? `${(entry.stars / 1000).toFixed(1)}k` : entry.stars} · {entry.repo}
+                    </span>
+                  </div>
+                  <div className="mcp-catalog-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void openSource(entry.url).catch(() => {})}
+                    >
+                      Репозиторий
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => openMcpForm(entry)}
+                    >
+                      Добавить
+                    </button>
+                  </div>
+                </div>
+                {entry.description && (
+                  <p className="mcp-catalog-desc">{entry.description}</p>
+                )}
+                <div className="mcp-catalog-tags">
+                  {entry.install ? (
+                    <span className="api-key-badge is-app">{entry.install.command}</span>
+                  ) : (
+                    <span className="api-key-badge is-env">настроить вручную</span>
+                  )}
+                  {entry.installNote && (
+                    <span className="mcp-catalog-note">{entry.installNote}</span>
+                  )}
+                  <button
+                    type="button"
+                    className="mcp-link-button"
+                    onClick={() => void openSource(entry.catalogUrl).catch(() => {})}
+                  >
+                    mcpservers.org
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {mcpSearched && !mcpSearching && mcpResults.length === 0 && !mcpError && (
+          <p className="history-empty">
+            Ничего не найдено. Попробуйте другое название или добавьте сервер локально.
+          </p>
+        )}
 
         {loading ? (
           <p className="history-empty">Загрузка...</p>
@@ -444,7 +716,7 @@ export default function ServicesTab({
         ) : (
           <div className="services-list">
             {services.map((service) => (
-              <div key={service.name} className="list-row">
+              <div key={service.name} className="list-row mcp-service-row">
                 <span className="list-icon">
                   <Icon name="service" className="h-[15px] w-[15px]" />
                 </span>
@@ -454,8 +726,23 @@ export default function ServicesTab({
                   </span>
                   <span className="mt-0.5 block text-[12px] text-[#9ca3af]">
                     {service.enabled ? "Подключён" : "Отключён"}
+                    {service.command ? ` · ${service.command}` : ""}
                   </span>
+                  {service.args && service.args.length > 0 && (
+                    <span className="mcp-service-args" title={service.args.join(" ")}>
+                      {service.args.join(" ")}
+                    </span>
+                  )}
                 </span>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => void deleteMcpService(service.name)}
+                  aria-label={`Удалить ${humanServiceName(service.name)}`}
+                  title="Удалить из mcp.json"
+                >
+                  <Icon name="trash" className="h-4 w-4" />
+                </button>
                 <Toggle
                   checked={service.enabled}
                   onChange={(enabled) => void toggleMcpService(service.name, enabled)}
@@ -467,7 +754,9 @@ export default function ServicesTab({
         )}
 
         <p className="card-footnote">
-          Изменения MCP-сервисов вступают в силу после перезапуска JARVIS.
+          Изменения MCP-сервисов вступают в силу после перезапуска JARVIS. Поиск
+          использует GitHub API и каталог mcpservers.org; для установки заполните
+          команду и переменные окружения.
         </p>
       </section>
     </div>

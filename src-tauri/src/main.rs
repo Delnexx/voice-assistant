@@ -15,7 +15,7 @@ use jarvis_rs::{
     AssistantState, BargeMode, ChatAttachment, Config, EngineCommand, EngineEvent, JarvisEngine,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -50,6 +50,9 @@ struct TranscriptEntry {
     /// Human-readable search/tool trace shown under the assistant answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trace: Vec<String>,
+    /// Model reasoning/thinking text captured from streaming deltas.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    reasoning: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -166,6 +169,8 @@ struct Snapshot {
     pending_sources: Vec<SourceLink>,
     #[serde(skip)]
     pending_trace: Vec<String>,
+    #[serde(skip)]
+    pending_phases: Vec<String>,
 }
 
 impl Snapshot {
@@ -181,6 +186,7 @@ impl Snapshot {
             audio_level: AudioLevel::default(),
             pending_sources: Vec::new(),
             pending_trace: Vec::new(),
+            pending_phases: Vec::new(),
         }
     }
 }
@@ -223,6 +229,18 @@ struct MemoryView {
 struct ConnectedServiceView {
     name: String,
     enabled: bool,
+    command: String,
+    args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct McpServiceInput {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -365,6 +383,7 @@ fn push_transcript(
     sources: Vec<SourceLink>,
     attachments: Vec<String>,
     trace: Vec<String>,
+    reasoning: String,
 ) {
     if text.trim().is_empty() && attachments.is_empty() {
         return;
@@ -376,6 +395,7 @@ fn push_transcript(
         sources,
         attachments,
         trace,
+        reasoning,
     });
     if snapshot.transcript.len() > 500 {
         snapshot.transcript.remove(0);
@@ -384,25 +404,99 @@ fn push_transcript(
 
 fn tool_started_trace(name: &str, detail: &str) -> Option<String> {
     let detail = detail.trim();
-    match name {
-        "web_search" => Some(if detail.is_empty() {
-            "Поиск в интернете".to_string()
-        } else {
-            format!("Ищу в интернете: «{detail}»")
-        }),
-        "fetch_page" => Some(if detail.is_empty() {
-            "Читаю страницу".to_string()
-        } else {
-            format!("Читаю страницу: {detail}")
-        }),
-        "get_weather" => Some(if detail.is_empty() {
-            "Уточняю погоду".to_string()
-        } else {
-            format!("Уточняю погоду: {detail}")
-        }),
-        "see_screen" => Some("Смотрю на экран".to_string()),
-        _ => None,
+    let line = match name {
+        "web_search" => {
+            if detail.is_empty() {
+                "Поиск в интернете".to_string()
+            } else {
+                format!("Ищу в интернете: «{detail}»")
+            }
+        }
+        "fetch_page" => {
+            if detail.is_empty() {
+                "Читаю страницу".to_string()
+            } else {
+                format!("Читаю страницу: {detail}")
+            }
+        }
+        "get_weather" => {
+            if detail.is_empty() {
+                "Уточняю погоду".to_string()
+            } else {
+                format!("Уточняю погоду: {detail}")
+            }
+        }
+        "see_screen" => "Смотрю на экран".to_string(),
+        "play_music" | "mcp__spotify__play" | "spotify_dj" => {
+            if detail.is_empty() {
+                "Включаю музыку".to_string()
+            } else {
+                format!("Включаю: {detail}")
+            }
+        }
+        "play_playlist" | "play_playlist_track" | "play_set" => {
+            if detail.is_empty() {
+                "Включаю плейлист".to_string()
+            } else {
+                format!("Включаю плейлист: {detail}")
+            }
+        }
+        "spotify_control" | "media_control" | "mcp__spotify__control" => {
+            if detail.is_empty() {
+                "Управляю воспроизведением".to_string()
+            } else {
+                format!("Управляю воспроизведением: {detail}")
+            }
+        }
+        "spotify_queue" | "mcp__spotify__queue" => "Управляю очередью Spotify".to_string(),
+        "spotify_devices" | "mcp__spotify__devices" => "Проверяю устройства Spotify".to_string(),
+        "mcp__spotify__search" => {
+            if detail.is_empty() {
+                "Ищу в Spotify".to_string()
+            } else {
+                format!("Ищу в Spotify: {detail}")
+            }
+        }
+        "mcp__spotify__status" => "Проверяю, что играет в Spotify".to_string(),
+        "mcp__spotify__playlists" | "mcp__spotify__playlist" => {
+            "Смотрю плейлисты Spotify".to_string()
+        }
+        "mcp__spotify__whoami" => "Проверяю аккаунт Spotify".to_string(),
+        "open_app" => {
+            if detail.is_empty() {
+                "Открываю приложение".to_string()
+            } else {
+                format!("Открываю: {detail}")
+            }
+        }
+        "open_url" => "Открываю ссылку".to_string(),
+        "run_command" => "Выполняю команду".to_string(),
+        "read_file" | "write_file" | "list_dir" => "Работаю с файлами".to_string(),
+        "memory" | "notes" | "timers" => "Работаю с памятью и заметками".to_string(),
+        _ => {
+            let label = name
+                .strip_prefix("mcp__")
+                .unwrap_or(name)
+                .replace(['_', '-'], " ");
+            if detail.is_empty() {
+                format!("Выполняю: {label}")
+            } else {
+                format!("Выполняю: {label} — {detail}")
+            }
+        }
+    };
+    Some(line)
+}
+
+fn clean_tool_summary(summary: &str) -> String {
+    let first = summary.lines().next().unwrap_or("").trim();
+    if first.ends_with(')')
+        && let Some(position) = first.rfind(" (")
+        && first[position + 2..first.len() - 1].contains("ms")
+    {
+        return first[..position].trim().to_string();
     }
+    first.to_string()
 }
 
 fn tool_finished_trace(name: &str, summary: &str, sources: &[SourceLink]) -> Option<String> {
@@ -424,7 +518,16 @@ fn tool_finished_trace(name: &str, summary: &str, sources: &[SourceLink]) -> Opt
             Some("Снимок экрана проанализирован".to_string())
         }
         "get_weather" if !lower.contains("ошибка") => Some("Погода получена".to_string()),
-        _ => None,
+        _ => {
+            let clean = clean_tool_summary(summary);
+            if clean.is_empty() {
+                None
+            } else if clean.to_lowercase().starts_with("ошибка") {
+                Some(format!("Ошибка: {}", truncate_text(&clean, 150)))
+            } else {
+                Some(truncate_text(&clean, 170))
+            }
+        }
     }
 }
 
@@ -445,6 +548,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
         } => {
             snapshot.pending_sources.clear();
             snapshot.pending_trace.clear();
+            snapshot.pending_phases.clear();
             push_transcript(
                 snapshot,
                 "user",
@@ -452,12 +556,39 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
                 Vec::new(),
                 attachments.clone(),
                 Vec::new(),
+                String::new(),
             );
         }
-        EngineEvent::AssistantReply { text, .. } => {
+        EngineEvent::AssistantReply {
+            text, reasoning, ..
+        } => {
             let sources = std::mem::take(&mut snapshot.pending_sources);
-            let trace = std::mem::take(&mut snapshot.pending_trace);
-            push_transcript(snapshot, "assistant", text, sources, Vec::new(), trace);
+            let mut trace = std::mem::take(&mut snapshot.pending_trace);
+            let phases = std::mem::take(&mut snapshot.pending_phases);
+            if trace.is_empty() && reasoning.trim().is_empty() {
+                trace = phases;
+            }
+            push_transcript(
+                snapshot,
+                "assistant",
+                text,
+                sources,
+                Vec::new(),
+                trace,
+                reasoning.clone(),
+            );
+        }
+        EngineEvent::Status { label, detail } => {
+            if !label.trim().is_empty() {
+                let step = if detail.trim().is_empty() {
+                    label.trim().to_string()
+                } else {
+                    format!("{}: {}", label.trim(), detail.trim())
+                };
+                if snapshot.pending_phases.last() != Some(&step) {
+                    snapshot.pending_phases.push(step);
+                }
+            }
         }
         EngineEvent::ToolStarted { name, detail } => {
             if let Some(step) = tool_started_trace(name, detail) {
@@ -491,6 +622,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
         EngineEvent::Error(_) => {
             snapshot.pending_sources.clear();
             snapshot.pending_trace.clear();
+            snapshot.pending_phases.clear();
         }
         _ => {}
     }
@@ -1449,8 +1581,15 @@ fn mcp_path() -> PathBuf {
     jarvis_rs::config::resolve_runtime_path("mcp.json")
 }
 
-fn mcp_services(root: &Value) -> BTreeMap<String, bool> {
-    let mut services = BTreeMap::new();
+#[derive(Clone, Default)]
+struct McpServiceDetails {
+    enabled: bool,
+    command: String,
+    args: Vec<String>,
+}
+
+fn mcp_services(root: &Value) -> BTreeMap<String, McpServiceDetails> {
+    let mut services: BTreeMap<String, McpServiceDetails> = BTreeMap::new();
     for section in ["servers", "mcpServers"] {
         let Some(servers) = root.get(section).and_then(Value::as_object) else {
             continue;
@@ -1460,13 +1599,82 @@ fn mcp_services(root: &Value) -> BTreeMap<String, bool> {
                 .get("disabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let command = server
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args = server
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             services
                 .entry(name.clone())
-                .and_modify(|current| *current = *current && enabled)
-                .or_insert(enabled);
+                .and_modify(|current| {
+                    current.enabled = current.enabled && enabled;
+                    if current.command.is_empty() {
+                        current.command = command.clone();
+                        current.args = args.clone();
+                    }
+                })
+                .or_insert(McpServiceDetails {
+                    enabled,
+                    command,
+                    args,
+                });
         }
     }
     services
+}
+
+fn read_mcp_root(path: &Path) -> Result<Value, String> {
+    if !path.exists() {
+        return Ok(json!({ "servers": {} }));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|err| format!("{err:#}"))?;
+    let root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|_| "Не удалось прочитать mcp.json.".to_string())?;
+    if !root.is_object() {
+        return Err("mcp.json должен содержать JSON-объект.".to_string());
+    }
+    Ok(root)
+}
+
+fn write_mcp_root(path: &Path, root: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| format!("{err:#}"))?;
+    }
+    let serialized = serde_json::to_string_pretty(root).map_err(|err| format!("{err:#}"))? + "\n";
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&temp, serialized).map_err(|err| format!("{err:#}"))?;
+    std::fs::rename(&temp, path).map_err(|err| format!("{err:#}"))?;
+    Ok(())
+}
+
+fn active_mcp_section<'a>(
+    root: &'a mut serde_json::Map<String, Value>,
+) -> Result<&'a mut serde_json::Map<String, Value>, String> {
+    for section in ["servers", "mcpServers"] {
+        if root.get(section).and_then(Value::as_object).is_some() {
+            return root
+                .get_mut(section)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| "Не удалось прочитать раздел сервисов.".to_string());
+        }
+    }
+    root.insert("servers".to_string(), json!({}));
+    root.get_mut("servers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Не удалось создать раздел сервисов.".to_string())
 }
 
 #[tauri::command]
@@ -1476,12 +1684,15 @@ async fn list_connected_services() -> Result<Vec<ConnectedServiceView>, String> 
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(&path).map_err(|err| format!("{err:#}"))?;
-        let root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-            .map_err(|_| "Не удалось прочитать список сервисов.".to_string())?;
+        let root = read_mcp_root(&path)?;
         Ok(mcp_services(&root)
             .into_iter()
-            .map(|(name, enabled)| ConnectedServiceView { name, enabled })
+            .map(|(name, details)| ConnectedServiceView {
+                name,
+                enabled: details.enabled,
+                command: details.command,
+                args: details.args,
+            })
             .collect())
     })
     .await
@@ -1495,15 +1706,14 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
         if !path.exists() {
             return Err("Настройки сервисов ещё не созданы.".to_string());
         }
-        let raw = std::fs::read_to_string(&path).map_err(|err| format!("{err:#}"))?;
-        let mut root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-            .map_err(|_| "Не удалось прочитать настройки сервисов.".to_string())?;
-        let Some(root) = root.as_object_mut() else {
+        let mut root = read_mcp_root(&path)?;
+        let Some(root_object) = root.as_object_mut() else {
             return Err("Не удалось прочитать настройки сервисов.".to_string());
         };
         let mut changed = false;
         for section in ["servers", "mcpServers"] {
-            let Some(servers) = root.get_mut(section).and_then(Value::as_object_mut) else {
+            let Some(servers) = root_object.get_mut(section).and_then(Value::as_object_mut)
+            else {
                 continue;
             };
             let Some(server) = servers.get_mut(&name).and_then(Value::as_object_mut) else {
@@ -1519,13 +1729,104 @@ async fn set_service_enabled(name: String, enabled: bool) -> Result<(), String> 
         if !changed {
             return Err("Сервис не найден.".to_string());
         }
-        let serialized =
-            serde_json::to_string_pretty(&root).map_err(|err| format!("{err:#}"))? + "\n";
-        std::fs::write(&path, serialized).map_err(|err| format!("{err:#}"))?;
-        Ok(())
+        write_mcp_root(&path, &root)
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn add_mcp_service(input: McpServiceInput) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err("Укажите имя MCP-сервера.".to_string());
+        }
+        if name.len() > 64
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        {
+            return Err(
+                "Имя может содержать только латинские буквы, цифры, «_», «-» и «.»."
+                    .to_string(),
+            );
+        }
+        let command = input.command.trim();
+        if command.is_empty() {
+            return Err("Укажите команду запуска MCP-сервера.".to_string());
+        }
+        let path = mcp_path();
+        let mut root = read_mcp_root(&path)?;
+        let Some(root_object) = root.as_object_mut() else {
+            return Err("Не удалось прочитать mcp.json.".to_string());
+        };
+        let servers = active_mcp_section(root_object)?;
+        let mut server = serde_json::Map::new();
+        server.insert("command".to_string(), json!(command));
+        let args: Vec<String> = input
+            .args
+            .into_iter()
+            .map(|arg| arg.trim().to_string())
+            .filter(|arg| !arg.is_empty())
+            .collect();
+        if !args.is_empty() {
+            server.insert("args".to_string(), json!(args));
+        }
+        let mut env = serde_json::Map::new();
+        for (key, value) in input.env {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if !key
+                .chars()
+                .enumerate()
+                .all(|(index, ch)| ch.is_ascii_alphanumeric() || ch == '_' && index > 0)
+                || key.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+            {
+                return Err(format!("Некорректное имя переменной окружения: {key}"));
+            }
+            env.insert(key.to_string(), Value::String(value));
+        }
+        if !env.is_empty() {
+            server.insert("env".to_string(), Value::Object(env));
+        }
+        servers.insert(name.to_string(), Value::Object(server));
+        write_mcp_root(&path, &root)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn remove_mcp_service(name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let path = mcp_path();
+        let mut root = read_mcp_root(&path)?;
+        let Some(root_object) = root.as_object_mut() else {
+            return Err("Не удалось прочитать mcp.json.".to_string());
+        };
+        let mut removed = false;
+        for section in ["servers", "mcpServers"] {
+            if let Some(servers) = root_object.get_mut(section).and_then(Value::as_object_mut) {
+                removed |= servers.remove(&name).is_some();
+            }
+        }
+        if !removed {
+            return Err("Сервис не найден.".to_string());
+        }
+        write_mcp_root(&path, &root)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn search_mcp_catalog(query: String) -> Result<Vec<jarvis_rs::mcp_catalog::McpCatalogEntry>, String> {
+    jarvis_rs::mcp_catalog::search(&query)
+        .await
+        .map_err(|err| format!("{err:#}"))
 }
 
 fn setup_confirm_bridge(app: &AppHandle) {
@@ -1619,6 +1920,7 @@ fn load_chat_session(
         snapshot.transcript = transcript.clone();
         snapshot.pending_sources.clear();
         snapshot.pending_trace.clear();
+        snapshot.pending_phases.clear();
     }
     *state
         .active_session
@@ -1639,6 +1941,7 @@ fn new_chat(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String
         snapshot.transcript.clear();
         snapshot.pending_sources.clear();
         snapshot.pending_trace.clear();
+        snapshot.pending_phases.clear();
     }
     *state
         .active_session
@@ -1681,6 +1984,7 @@ fn delete_chat_session(
             snapshot.transcript.clear();
             snapshot.pending_sources.clear();
             snapshot.pending_trace.clear();
+            snapshot.pending_phases.clear();
         }
         let _ = app.emit(TRANSCRIPT_EVENT, Vec::<TranscriptEntry>::new());
         let _ = state.commands.send(EngineCommand::ResetConversation);
@@ -2470,6 +2774,9 @@ fn main() {
             rescan_pc_map,
             list_connected_services,
             set_service_enabled,
+            add_mcp_service,
+            remove_mcp_service,
+            search_mcp_catalog,
             list_chat_sessions,
             load_chat_session,
             new_chat,

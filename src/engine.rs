@@ -107,8 +107,12 @@ pub enum EngineEvent {
     /// Raw answer text delta for immediate UI rendering while the model and
     /// TTS are still working.
     AssistantDelta(String),
+    /// Streaming model reasoning/thinking text (never spoken).
+    AssistantReasoningDelta(String),
     AssistantReply {
         text: String,
+        #[serde(default)]
+        reasoning: String,
         llm_ttft_ms: u64,
         tts_first_ms: u64,
         total_ms: u64,
@@ -1092,6 +1096,7 @@ impl JarvisEngine {
             let tool_started_events = self.events.clone();
             let tool_finished_events = self.events.clone();
             let delta_events = self.events.clone();
+            let reasoning_events = self.events.clone();
             let status_events = self.events.clone();
             let on_sentence = move |sentence: &str| {
                 let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
@@ -1099,6 +1104,12 @@ impl JarvisEngine {
             let on_delta = move |delta: &str| {
                 if !delta.is_empty() {
                     let _ = delta_events.send(EngineEvent::AssistantDelta(delta.to_string()));
+                }
+            };
+            let on_reasoning = move |delta: &str| {
+                if !delta.is_empty() {
+                    let _ = reasoning_events
+                        .send(EngineEvent::AssistantReasoningDelta(delta.to_string()));
                 }
             };
             let on_status = move |label: &str, detail: &str| {
@@ -1138,6 +1149,7 @@ impl JarvisEngine {
                 let callbacks = TurnCallbacks {
                     on_sentence: &on_sentence,
                     on_delta: &on_delta,
+                    on_reasoning: &on_reasoning,
                     on_status: &on_status,
                     on_tool_started: &on_tool_started,
                     on_tool_finished: &on_tool_finished,
@@ -1238,6 +1250,7 @@ impl JarvisEngine {
             .map(|result| result.metrics.clone())
             .unwrap_or_default();
         let media_started = llm_metrics.started_media;
+        let reply_reasoning = llm_metrics.reasoning.clone();
 
         let origin = turn.origin.transcript_source();
         let vad_speech_ms = wake.as_ref().map(|w| w.vad_speech_ms).unwrap_or_default();
@@ -1307,6 +1320,7 @@ impl JarvisEngine {
             .unwrap_or(total);
         self.emit(EngineEvent::AssistantReply {
             text: reply_text,
+            reasoning: reply_reasoning,
             llm_ttft_ms: llm_ttft.as_millis() as u64,
             tts_first_ms: tts_first.as_millis() as u64,
             total_ms: total.as_millis() as u64,
@@ -2358,8 +2372,14 @@ mod tests {
         assert_eq!(value["type"], "transcript");
         assert_eq!(value["data"]["source"], "voice");
 
+        let reasoning_delta = EngineEvent::AssistantReasoningDelta("step".to_string());
+        let value = serde_json::to_value(&reasoning_delta).unwrap();
+        assert_eq!(value["type"], "assistant_reasoning_delta");
+        assert_eq!(value["data"], "step");
+
         let reply = EngineEvent::AssistantReply {
             text: "done".to_string(),
+            reasoning: "think".to_string(),
             llm_ttft_ms: 10,
             tts_first_ms: 20,
             total_ms: 30,
@@ -2368,6 +2388,7 @@ mod tests {
         let value = serde_json::to_value(&reply).unwrap();
         assert_eq!(value["type"], "assistant_reply");
         assert_eq!(value["data"]["total_ms"], 30);
+        assert_eq!(value["data"]["reasoning"], "think");
 
         let now = EngineEvent::NowPlaying(None);
         let value = serde_json::to_value(&now).unwrap();

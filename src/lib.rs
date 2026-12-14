@@ -10,6 +10,7 @@ pub mod confirm;
 pub mod engine;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod memory;
 pub mod models;
 pub mod pc_control;

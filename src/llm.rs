@@ -42,6 +42,10 @@ pub struct LlmTurnMetrics {
     pub tools: Vec<ToolCallMetrics>,
     #[serde(default)]
     pub started_media: bool,
+    /// Model reasoning/thinking text captured from streaming deltas, if the
+    /// provider exposes it (`reasoning_content`, `reasoning`, Anthropic thinking).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +81,9 @@ pub struct TurnCallbacks<'a> {
     /// Raw streaming text deltas for immediate UI display (before sentence
     /// splitting/TTS).
     pub on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    /// Streaming model reasoning/thinking deltas (when the provider exposes
+    /// them). Never spoken by TTS.
+    pub on_reasoning: &'a (dyn Fn(&str) + Send + Sync),
     /// Human-readable current phase (label, detail) of the model/tool loop.
     pub on_status: &'a (dyn Fn(&str, &str) + Send + Sync),
     pub on_tool_started: &'a (dyn Fn(&str, &str) + Send + Sync),
@@ -85,6 +92,7 @@ pub struct TurnCallbacks<'a> {
 
 fn noop_sentence(_: &str) {}
 fn noop_delta(_: &str) {}
+fn noop_reasoning(_: &str) {}
 fn noop_status(_: &str, _: &str) {}
 fn noop_tool_started(_: &str, _: &str) {}
 fn noop_tool_finished(_: &str, _: &str, _: &[tools::SourceLink]) {}
@@ -113,6 +121,7 @@ impl TurnCallbacks<'static> {
         TurnCallbacks {
             on_sentence: &noop_sentence,
             on_delta: &noop_delta,
+            on_reasoning: &noop_reasoning,
             on_status: &noop_status,
             on_tool_started: &noop_tool_started,
             on_tool_finished: &noop_tool_finished,
@@ -274,6 +283,7 @@ pub async fn run_turn(
     let callbacks = TurnCallbacks {
         on_sentence: say,
         on_delta: &noop_delta,
+        on_reasoning: &noop_reasoning,
         on_status: &noop_status,
         on_tool_started: &noop_tool_started,
         on_tool_finished: &noop_tool_finished,
@@ -540,9 +550,108 @@ impl SentenceGate {
 
 struct StreamOutcome {
     content: String,
+    reasoning: String,
     calls: Vec<Call>,
     metrics: LlmRoundMetrics,
     held: Option<Vec<String>>,
+}
+
+/// Extract a reasoning/thinking text fragment from an OpenAI-compatible SSE
+/// delta (DeepSeek/OpenCode use `reasoning_content`; other gateways use
+/// `reasoning`, `thinking` or `analysis`).
+fn reasoning_delta(delta: &Value) -> Option<&str> {
+    for key in ["reasoning_content", "reasoning", "thinking", "analysis"] {
+        if let Some(text) = delta.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn append_reasoning(target: &mut String, fragment: &str) {
+    let fragment = fragment.trim();
+    if fragment.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push_str("\n\n");
+    }
+    let remaining = 12_000usize.saturating_sub(target.chars().count());
+    if remaining > 0 {
+        target.extend(fragment.chars().take(remaining));
+    }
+}
+
+/// Playback commands ("включи X", "поставь X", "переключи X") must use
+/// music/action tools directly; forbid wasting a round on web search or
+/// opening a browser for them.
+fn looks_like_playback_command(user_request: &str) -> bool {
+    let lower = user_request.trim().to_lowercase().replace('ё', "е");
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut index = 0;
+    while index < tokens.len()
+        && matches!(
+            tokens[index],
+            "джарвис" | "а" | "ну" | "давай" | "теперь" | "пожалуйста" | "please"
+        )
+    {
+        index += 1;
+    }
+    let Some(verb) = tokens.get(index) else {
+        return false;
+    };
+    if !matches!(
+        *verb,
+        "включи"
+            | "включить"
+            | "поставь"
+            | "поставить"
+            | "вруби"
+            | "переключи"
+            | "переключить"
+            | "сыграй"
+            | "играй"
+            | "play"
+    ) {
+        return false;
+    }
+    // Factual/news/search requests may legitimately start with "включи ...".
+    const NON_MEDIA: &[&str] = &[
+        "новост",
+        "погод",
+        "курс",
+        "цен",
+        "факт",
+        "информац",
+        "расскаж",
+        "объясн",
+        "что такое",
+        "найди",
+        "покажи",
+        "рецепт",
+        "совет",
+        "анекдот",
+        "цитат",
+        "будильник",
+        "таймер",
+        "напомин",
+        "свет",
+        "файл",
+        "папк",
+        "сайт",
+        "страниц",
+        "браузер",
+        "приложен",
+    ];
+    !NON_MEDIA.iter().any(|word| lower.contains(word))
 }
 
 fn is_music_play_tool(name: &str) -> bool {
@@ -582,6 +691,7 @@ pub async fn run_turn_with_metrics(
     let mut tool_notes: Vec<String> = Vec::new();
     let mut search_results_count = 0usize;
     let user_request = last_user_text(history).to_string();
+    let playback_command = looks_like_playback_command(&user_request);
     let mut metrics = LlmTurnMetrics::default();
     let action_request = looks_like_action_request(last_user_text(history));
     let mut corrective_pending = false;
@@ -632,6 +742,7 @@ pub async fn run_turn_with_metrics(
             history,
             callbacks.on_sentence,
             callbacks.on_delta,
+            callbacks.on_reasoning,
             interrupted,
             StreamSettings {
                 mode,
@@ -649,6 +760,7 @@ pub async fn run_turn_with_metrics(
         }
         let StreamOutcome {
             content,
+            reasoning: round_reasoning,
             calls,
             metrics: round_metrics,
             held,
@@ -656,6 +768,15 @@ pub async fn run_turn_with_metrics(
             Ok(outcome) => outcome,
             Err(err) => return (Err(err), metrics),
         };
+        append_reasoning(&mut metrics.reasoning, &round_reasoning);
+        if cfg.debug && !round_reasoning.trim().is_empty() {
+            eprintln!(
+                "[{}] [llm] round {} reasoning: {} chars",
+                config::log_timestamp(),
+                round + 1,
+                round_reasoning.chars().count()
+            );
+        }
         metrics.rounds.push(round_metrics);
         let held_claim = held.is_some();
         if held_claim && cfg.debug {
@@ -719,7 +840,11 @@ pub async fn run_turn_with_metrics(
                 return (Err(anyhow::anyhow!("interrupted")), metrics);
             }
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
-            let result = if call.name == "web_search" && search_results_count >= 1 {
+            let blocked_browser_for_playback = playback_command
+                && matches!(call.name.as_str(), "web_search" | "fetch_page" | "open_url");
+            let result = if blocked_browser_for_playback {
+                "Не используй web_search, fetch_page или open_url для команд включения музыки и управления воспроизведением. Сразу вызови play_music или mcp__spotify__play (или spotify_control для паузы/переключения) с названием из просьбы пользователя; если трек не нашёлся — уточни у пользователя.".to_string()
+            } else if call.name == "web_search" && search_results_count >= 1 {
                 // Avoid spending another full model round + search timeout when
                 // results are already available in this turn.
                 "Поиск уже выполнен в этом ходе и дал достаточно источников. Используй уже полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string()
@@ -1080,6 +1205,7 @@ async fn stream_anthropic_once(
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
     on_delta: &(dyn Fn(&str) + Send + Sync),
+    on_reasoning: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
@@ -1114,6 +1240,7 @@ async fn stream_anthropic_once(
     let mut stream = response.bytes_stream();
     let mut pending: Vec<u8> = Vec::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut calls: BTreeMap<usize, Acc> = BTreeMap::new();
     let mut splitter = Splitter::new();
     let mut ttft_ms: Option<u64> = None;
@@ -1157,6 +1284,13 @@ async fn stream_anthropic_once(
                         if ttft_ms.is_none() {
                             ttft_ms = Some(request_started.elapsed().as_millis() as u64);
                         }
+                    } else if block["type"] == "thinking" {
+                        if let Some(thought) = block["thinking"].as_str()
+                            && !thought.is_empty()
+                        {
+                            reasoning.push_str(thought);
+                            on_reasoning(thought);
+                        }
                     } else if let Some(text) = block["text"].as_str()
                         && !text.is_empty()
                     {
@@ -1172,6 +1306,16 @@ async fn stream_anthropic_once(
                     let index = event["index"].as_u64().unwrap_or(0) as usize;
                     let delta = &event["delta"];
                     match delta["type"].as_str().unwrap_or("") {
+                        "thinking_delta" => {
+                            if let Some(thought) = delta["thinking"].as_str()
+                                && !thought.is_empty()
+                            {
+                                if reasoning.chars().count() < 12_000 {
+                                    reasoning.push_str(thought);
+                                }
+                                on_reasoning(thought);
+                            }
+                        }
                         "text_delta" => {
                             if let Some(text) = delta["text"].as_str()
                                 && !text.is_empty()
@@ -1231,6 +1375,7 @@ async fn stream_anthropic_once(
     }
     Ok(StreamOutcome {
         content,
+        reasoning,
         calls: calls
             .into_values()
             .map(|acc| Call {
@@ -1417,12 +1562,22 @@ async fn stream_once(
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
     on_delta: &(dyn Fn(&str) + Send + Sync),
+    on_reasoning: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
     if cfg.llm_provider == LlmProvider::Anthropic {
-        return stream_anthropic_once(client, cfg, history, say, on_delta, interrupted, settings)
-            .await;
+        return stream_anthropic_once(
+            client,
+            cfg,
+            history,
+            say,
+            on_delta,
+            on_reasoning,
+            interrupted,
+            settings,
+        )
+        .await;
     }
     let round_started = Instant::now();
     let reasoning_effort = match cfg.llm_provider {
@@ -1475,6 +1630,7 @@ async fn stream_once(
     let mut stream = response.bytes_stream();
     let mut pending: Vec<u8> = Vec::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut calls: BTreeMap<usize, Acc> = BTreeMap::new();
     let mut splitter = Splitter::new();
     let mut ttft_ms: Option<u64> = None;
@@ -1518,6 +1674,13 @@ async fn stream_once(
             let Some(delta) = choices.first().and_then(|c| c.get("delta")) else {
                 continue;
             };
+
+            if let Some(thought) = reasoning_delta(delta) {
+                if reasoning.chars().count() < 12_000 {
+                    reasoning.push_str(thought);
+                }
+                on_reasoning(thought);
+            }
 
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() && ttft_ms.is_none() {
@@ -1611,6 +1774,7 @@ async fn stream_once(
 
     Ok(StreamOutcome {
         content,
+        reasoning,
         calls,
         metrics: round_metrics,
         held,
@@ -2123,6 +2287,39 @@ mod tests {
         .await;
         setter.await.unwrap();
         assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn playback_commands_block_browser_tools() {
+        assert!(super::looks_like_playback_command("Включи Sample Track"));
+        assert!(super::looks_like_playback_command(
+            "А теперь включи обратно Sample Track этих"
+        ));
+        assert!(super::looks_like_playback_command("Поставь Sample Artist"));
+        assert!(!super::looks_like_playback_command(
+            "Включи новости за сегодня"
+        ));
+        assert!(!super::looks_like_playback_command(
+            "Расскажи про Sample Track"
+        ));
+        assert!(!super::looks_like_playback_command("Какая погода?"));
+    }
+
+    #[test]
+    fn reasoning_delta_reads_common_provider_fields() {
+        assert_eq!(
+            super::reasoning_delta(&json!({"reasoning_content": "step one"})),
+            Some("step one")
+        );
+        assert_eq!(
+            super::reasoning_delta(&json!({"reasoning": "step two"})),
+            Some("step two")
+        );
+        assert_eq!(
+            super::reasoning_delta(&json!({"thinking": "step three"})),
+            Some("step three")
+        );
+        assert_eq!(super::reasoning_delta(&json!({"content": "answer"})), None);
     }
 
     #[test]

@@ -99,7 +99,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first — prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query; use fetch_page only for a specific authoritative URL when snippets are insufficient.",
+                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. NEVER use for finding/playing music, tracks, artists or playlists — call play_music or mcp__spotify__play instead. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first — prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query; use fetch_page only for a specific authoritative URL when snippets are insufficient.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -396,7 +396,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_url",
-                "description": "Open an http/https URL in the user's default browser. Use ONLY when the user explicitly asks to open a site or page. Never use open_url to search, verify facts, or show source links — use web_search/fetch_page for research.",
+                "description": "Open an http/https URL in the user's default browser. Use ONLY when the user explicitly asks to open a site or page. Never use open_url to search, verify facts, show source links, or look up/play music — use web_search/fetch_page for research and play_music/mcp__spotify__play for music.",
                 "parameters": {
                     "type": "object",
                     "properties": {"url": {"type": "string"}},
@@ -454,7 +454,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "fetch_page",
-                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when a specific authoritative page (official GitHub release/changelog, docs, article) is needed to answer accurately; do not open browser tabs for this.",
+                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when a specific authoritative page (official GitHub release/changelog, docs, article) is needed to answer accurately; do not use for music lookup and do not open browser tabs for this.",
                 "parameters": {
                     "type": "object",
                     "properties": {
