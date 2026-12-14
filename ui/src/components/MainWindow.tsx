@@ -6,10 +6,13 @@ import {
   interruptTurn,
   isMainWindowVisible,
   listAudioOutputs,
+  listenConfirmRequest,
   listenDownloadProgress,
   listenEngine,
   listenMainVisibility,
   listenSettingsChanged,
+  listenTranscript,
+  resolveConfirmation,
   saveSettings,
   sendAsk,
   setAudioOutput,
@@ -23,6 +26,8 @@ import {
   type AudioLevel,
   type AudioOutput,
   type BargeMode,
+  type ChatAttachmentInput,
+  type ConfirmRequest,
   type DownloadProgress,
   type InitialState,
   type IslandMode,
@@ -34,6 +39,7 @@ import {
 import { applyIslandMode, readIslandMode, writeIslandMode } from "../lib/islandMode";
 import type { ViewId } from "../lib/views";
 import DialogueView from "./DialogueView";
+import { Icon } from "./Icon";
 import SettingsView from "./SettingsView";
 import Sidebar from "./Sidebar";
 import TitleBar from "./TitleBar";
@@ -53,6 +59,14 @@ function humanizeError(raw: string): string {
   }
   if (lower.includes("spotify")) {
     return "Не удалось выполнить действие со Spotify.";
+  }
+  if (
+    lower.includes("изображен") ||
+    lower.includes("vision") ||
+    lower.includes("вложен") ||
+    lower.includes("зрение")
+  ) {
+    return raw.length > 180 ? `${raw.slice(0, 180)}…` : raw;
   }
   return "Что-то пошло не так. Попробуйте ещё раз.";
 }
@@ -107,6 +121,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const [notice, setNotice] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [activity, setActivity] = useState<ToolActivity | null>(null);
+  const [liveSources, setLiveSources] = useState<SourceLink[]>([]);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
   const levelRef = useRef<AudioLevel>(initial.audio_level);
   const pendingSourcesRef = useRef<SourceLink[]>([]);
@@ -287,6 +303,34 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
 
   useEffect(() => {
     let active = true;
+    let unlistenTranscript = () => {};
+    let unlistenConfirm = () => {};
+    void listenTranscript((next) => {
+      if (!active) return;
+      pendingSourcesRef.current = [];
+      setTranscript(next);
+      setStreaming(false);
+      setActivity(null);
+      setLiveSources([]);
+    }).then((stop) => {
+      if (active) unlistenTranscript = stop;
+      else stop();
+    });
+    void listenConfirmRequest((request) => {
+      if (active) setConfirmRequest(request);
+    }).then((stop) => {
+      if (active) unlistenConfirm = stop;
+      else stop();
+    });
+    return () => {
+      active = false;
+      unlistenTranscript();
+      unlistenConfirm();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     let unlisten = () => {};
     void listenEngine((event) => {
       if (!active) return;
@@ -307,13 +351,22 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           output: Math.max(0, Math.min(1, data.output ?? 0)),
         };
       } else if (event.type === "transcript") {
-        const data = event.data as { text?: string };
-        if (data.text?.trim()) {
+        const data = event.data as {
+          text?: string;
+          attachments?: string[];
+        };
+        if (data.text?.trim() || (data.attachments?.length ?? 0) > 0) {
           pendingSourcesRef.current = [];
           setActivity(null);
+          setLiveSources([]);
           setTranscript((current) => [
-            ...current.slice(-99),
-            { role: "user", text: data.text!, at: Date.now() },
+            ...current.slice(-499),
+            {
+              role: "user",
+              text: data.text ?? "",
+              at: Date.now(),
+              attachments: data.attachments?.length ? data.attachments : undefined,
+            },
           ]);
           setStreaming(true);
         }
@@ -322,10 +375,11 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         const sources = pendingSourcesRef.current;
         pendingSourcesRef.current = [];
         setActivity(null);
+        setLiveSources([]);
         setStreaming(false);
         if (data.text?.trim()) {
           setTranscript((current) => [
-            ...current.slice(-99),
+            ...current.slice(-499),
             {
               role: "assistant",
               text: data.text!,
@@ -350,10 +404,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           const found = data.sources ?? [];
           if (found.length > 0) {
             const known = new Set(pendingSourcesRef.current.map((source) => source.url));
-            pendingSourcesRef.current = [
-              ...pendingSourcesRef.current,
-              ...found.filter((source) => !known.has(source.url)),
-            ];
+            const fresh = found.filter((source) => !known.has(source.url));
+            pendingSourcesRef.current = [...pendingSourcesRef.current, ...fresh];
+            setLiveSources((current) => {
+              const urls = new Set(current.map((source) => source.url));
+              return [...current, ...fresh.filter((source) => !urls.has(source.url))];
+            });
             setActivity({
               label: `Нашёл ${sourceCountLabel(pendingSourcesRef.current.length)}`,
             });
@@ -373,6 +429,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         }
       } else if (event.type === "error") {
         setActivity(null);
+        setLiveSources([]);
+        setStreaming(false);
         pendingSourcesRef.current = [];
         showNotice(humanizeError(String(event.data ?? "")));
       }
@@ -515,29 +573,46 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     }
   };
 
-  const submit = async () => {
+  const submit = async (attachments: ChatAttachmentInput[] = []) => {
     const text = input.trim();
-    if (!text) return;
+    if (!text && attachments.length === 0) return;
     setInput("");
     pendingSourcesRef.current = [];
     setActivity(null);
+    setLiveSources([]);
     setStreaming(true);
     try {
-      await sendAsk(text);
-    } catch {
+      await sendAsk(text, attachments);
+    } catch (error) {
       setStreaming(false);
-      showNotice("Не удалось отправить сообщение.");
+      showNotice(
+        typeof error === "string" && error.trim()
+          ? error
+          : "Не удалось отправить сообщение.",
+      );
     }
   };
 
   const interrupt = async () => {
     pendingSourcesRef.current = [];
     setActivity(null);
+    setLiveSources([]);
     setStreaming(false);
     try {
       await interruptTurn();
     } catch {
       showNotice("Не удалось прервать ответ.");
+    }
+  };
+
+  const answerConfirmation = async (approved: boolean) => {
+    const request = confirmRequest;
+    if (!request) return;
+    setConfirmRequest(null);
+    try {
+      await resolveConfirmation(request.id, approved);
+    } catch {
+      showNotice("Запрос подтверждения уже неактуален.");
     }
   };
 
@@ -597,13 +672,15 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 levelRef={levelRef}
                 streaming={streaming}
                 activity={activity}
+                liveSources={liveSources}
                 suspended={!windowVisible}
                 muted={muted}
                 input={input}
                 onInput={setInput}
-                onSubmit={() => void submit()}
+                onSubmit={(attachments) => void submit(attachments)}
                 onToggleMuted={() => void toggleMuted()}
                 onInterrupt={() => void interrupt()}
+                onNotice={showNotice}
               />
             )}
             {view === "settings" && (
@@ -628,6 +705,34 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           </main>
         </div>
       </div>
+
+      {confirmRequest && (
+        <div className="confirm-overlay" role="dialog" aria-modal="true" aria-label={confirmRequest.title}>
+          <div className="confirm-card glass-card">
+            <span className="section-icon">
+              <Icon name="keyboard" className="h-[18px] w-[18px]" />
+            </span>
+            <h2 className="card-title">{confirmRequest.title}</h2>
+            <pre className="confirm-detail">{confirmRequest.detail}</pre>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void answerConfirmation(false)}
+              >
+                Отклонить
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void answerConfirmation(true)}
+              >
+                Разрешить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

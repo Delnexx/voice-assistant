@@ -79,11 +79,11 @@ export default function ApiKeysTab({
         <p className="text-[12.5px] text-[#9ca3af]">Загрузка...</p>
       ) : keys.length === 0 ? (
         <div className="empty-state">
-          <Icon name="key" className="h-6 w-6 text-slate-600" />
+          <Icon name="key" className="h-6 w-6 text-[#9ca3af]" />
           <p>Ключи недоступны. Проверьте, что JARVIS запущен.</p>
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="grid gap-3 lg:grid-cols-2">
           {keys.map((key) => {
             const draft = drafts[key.id] ?? "";
             const busy = saving === key.id;

@@ -41,16 +41,90 @@ export interface TtsSettings {
   api_model: string;
   api_voice: string;
   volume: number;
+  speed: number;
+}
+
+export interface InputSettings {
+  input_device: string | null;
+  vad_threshold: number;
+  echo_cancellation: boolean;
+  noise_suppression: boolean;
+  activation_mode: "wake" | "push_to_talk";
+  wake_words: string;
+  push_to_talk_key: string;
+}
+
+export interface ServicesSettings {
+  vision: boolean;
+  memory: boolean;
+  web_search: boolean;
+  clipboard: boolean;
+  media: boolean;
+  shell: boolean;
+  shell_mode: "confirm" | "safe";
+  search_mode: "auto" | "duckduckgo" | "tavily";
+}
+
+export interface PersonalitySettings {
+  preset: "default" | "concise" | "jarvis" | "friendly" | "custom";
+  custom_prompt: string;
+  voice_concise: boolean;
+}
+
+export interface SystemSettings {
+  start_with_windows: boolean;
+  start_minimized: boolean;
+  close_to_tray: boolean;
+  hotkey: string;
+}
+
+export interface ScenarioAction {
+  kind: string;
+  value: string;
+}
+
+export interface Scenario {
+  id: string;
+  name: string;
+  trigger: string;
+  enabled: boolean;
+  actions: ScenarioAction[];
 }
 
 export interface JarvisSettings {
   llm: LlmSettings;
   stt: SttSettings;
   tts: TtsSettings;
+  input: InputSettings;
+  services: ServicesSettings;
+  personality: PersonalitySettings;
+  system: SystemSettings;
+  scenarios: Scenario[];
   barge_mode: BargeMode;
   preferred_output_device: string | null;
   island_mode: IslandMode;
   sidebar_collapsed: boolean;
+}
+
+export interface ChatAttachmentInput {
+  name: string;
+  kind: "text" | "image";
+  data: string;
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  message_count: number;
+  preview: string;
+}
+
+export interface ConfirmRequest {
+  id: string;
+  title: string;
+  detail: string;
 }
 
 export interface AudioOutput {
@@ -65,11 +139,13 @@ export interface TranscriptEntry {
   text: string;
   at: number;
   sources?: SourceLink[];
+  attachments?: string[];
 }
 
 export interface SourceLink {
   title: string;
   url: string;
+  snippet?: string;
 }
 
 export interface ToolActivity {
@@ -181,7 +257,39 @@ export const fallbackSettings: JarvisSettings = {
     api_model: "gpt-4o-mini-tts",
     api_voice: "alloy",
     volume: 100,
+    speed: 1,
   },
+  input: {
+    input_device: null,
+    vad_threshold: 0.01,
+    echo_cancellation: true,
+    noise_suppression: true,
+    activation_mode: "wake",
+    wake_words: "джарвис,jarvis",
+    push_to_talk_key: "F8",
+  },
+  services: {
+    vision: true,
+    memory: true,
+    web_search: true,
+    clipboard: true,
+    media: true,
+    shell: true,
+    shell_mode: "safe",
+    search_mode: "auto",
+  },
+  personality: {
+    preset: "default",
+    custom_prompt: "",
+    voice_concise: false,
+  },
+  system: {
+    start_with_windows: false,
+    start_minimized: false,
+    close_to_tray: true,
+    hotkey: "Ctrl+Shift+Space",
+  },
+  scenarios: [],
   barge_mode: "classic",
   preferred_output_device: null,
   island_mode: "always",
@@ -259,8 +367,87 @@ export async function listenMainVisibility(
   return listen<boolean>("jarvis://main-visibility", (event) => handler(event.payload));
 }
 
-export async function sendAsk(text: string): Promise<void> {
-  await invoke("send_ask", { text });
+export async function sendAsk(
+  text: string,
+  attachments: ChatAttachmentInput[] = [],
+): Promise<void> {
+  await invoke("send_ask", { text, attachments });
+}
+
+export async function listAudioInputs(): Promise<string[]> {
+  return invoke<string[]>("list_audio_inputs");
+}
+
+export async function clearMemories(): Promise<number> {
+  return invoke<number>("clear_memories");
+}
+
+export async function listChatSessions(): Promise<ChatSessionSummary[]> {
+  return invoke<ChatSessionSummary[]>("list_chat_sessions");
+}
+
+export async function loadChatSession(id: string): Promise<TranscriptEntry[]> {
+  return invoke<TranscriptEntry[]>("load_chat_session", { id });
+}
+
+export async function newChat(): Promise<void> {
+  await invoke("new_chat");
+}
+
+export async function deleteChatSession(id: string): Promise<ChatSessionSummary[]> {
+  return invoke<ChatSessionSummary[]>("delete_chat_session", { id });
+}
+
+export async function exportChat(id?: string): Promise<string> {
+  return invoke<string>("export_chat", { id: id ?? null });
+}
+
+export async function listRemindersSafe(): Promise<ReminderItem[]> {
+  try {
+    return await listReminders();
+  } catch {
+    return [];
+  }
+}
+
+export async function listenTranscript(
+  handler: (transcript: TranscriptEntry[]) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<TranscriptEntry[]>("jarvis://transcript", (event) =>
+      handler(event.payload),
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function listenConfirmRequest(
+  handler: (request: ConfirmRequest) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<ConfirmRequest>("jarvis://confirm-request", (event) =>
+      handler(event.payload),
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function resolveConfirmation(id: string, approved: boolean): Promise<void> {
+  await invoke("resolve_confirmation", { id, approved });
+}
+
+export async function getAutostart(): Promise<boolean> {
+  return invoke<boolean>("get_autostart");
+}
+
+export async function setAutostart(enabled: boolean): Promise<JarvisSettings> {
+  return invoke<JarvisSettings>("set_autostart", { enabled });
+}
+
+export async function setHotkey(hotkey: string): Promise<JarvisSettings> {
+  return invoke<JarvisSettings>("set_hotkey", { hotkey });
 }
 
 export async function interruptTurn(): Promise<void> {

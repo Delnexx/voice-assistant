@@ -103,8 +103,17 @@ export default function SettingsView({
           />
         )}
         {tab === "keys" && <ApiKeysTab onNotice={onNotice} />}
-        {tab === "services" && <ServicesTab onNotice={onNotice} />}
-        {tab === "system" && <SystemTab hotkey={hotkey} onNotice={onNotice} />}
+        {tab === "services" && (
+          <ServicesTab settings={settings} onSave={onSave} onNotice={onNotice} />
+        )}
+        {tab === "system" && (
+          <SystemTab
+            settings={settings}
+            hotkey={hotkey}
+            onSave={onSave}
+            onNotice={onNotice}
+          />
+        )}
       </div>
     </div>
   );

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
-use image::{RgbImage, RgbaImage, imageops::FilterType};
+use image::{RgbImage, RgbaImage};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -15,7 +15,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSCREEN, SM_CYSCREEN,
 };
 
-const MAX_WIDTH: u32 = 1_280;
 const JPEG_QUALITY: u8 = 80;
 
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +31,7 @@ pub struct ScreenCapture {
     pub capture_ms: u64,
 }
 
-/// Capture, downscale and JPEG-encode on a blocking thread.
+/// Capture at the native screen/window resolution and JPEG-encode on a blocking thread.
 pub async fn capture(target: CaptureTarget) -> Result<ScreenCapture> {
     tokio::task::spawn_blocking(move || capture_blocking(target))
         .await
@@ -48,7 +47,6 @@ fn capture_blocking(target: CaptureTarget) -> Result<ScreenCapture> {
         })?,
         CaptureTarget::Screen => capture_primary_screen()?,
     };
-    let image = downscale(image);
     let (width, height) = image.dimensions();
     let jpeg = encode_jpeg(&image, JPEG_QUALITY)?;
     let base64_jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg);
@@ -176,15 +174,6 @@ fn capture_rect(left: i32, top: i32, width: i32, height: i32) -> Result<RgbaImag
     result
 }
 
-fn downscale(image: RgbaImage) -> RgbaImage {
-    let (width, height) = image.dimensions();
-    if width <= MAX_WIDTH {
-        return image;
-    }
-    let new_height = ((height as f64 * MAX_WIDTH as f64 / width as f64).round() as u32).max(1);
-    image::imageops::resize(&image, MAX_WIDTH, new_height, FilterType::Triangle)
-}
-
 fn encode_jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     let (width, height) = image.dimensions();
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
@@ -212,23 +201,14 @@ mod tests {
     }
 
     #[test]
-    fn downscales_wide_images_preserving_aspect() {
-        let image = downscale(sample(2_000, 500));
-        assert_eq!(image.dimensions(), (1_280, 320));
-
-        let small = downscale(sample(800, 600));
-        assert_eq!(small.dimensions(), (800, 600));
-    }
-
-    #[test]
-    fn encodes_valid_jpeg() {
-        let image = downscale(sample(2_000, 500));
+    fn encodes_native_resolution_jpeg() {
+        let image = sample(2_000, 500);
         let jpeg = encode_jpeg(&image, 80).unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
         assert!(jpeg.ends_with(&[0xff, 0xd9]));
 
         let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
-        assert_eq!(decoded.dimensions(), (1_280, 320));
+        assert_eq!(decoded.dimensions(), (2_000, 500));
     }
 
     /// Manual check against the real desktop; skipped in CI.

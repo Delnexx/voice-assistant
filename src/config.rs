@@ -200,6 +200,8 @@ pub struct TtsSettings {
     pub api_model: String,
     pub api_voice: String,
     pub volume: u8,
+    /// Speech rate multiplier (0.8..=1.5) for local engines that support it.
+    pub speed: f32,
 }
 
 impl Default for TtsSettings {
@@ -213,8 +215,122 @@ impl Default for TtsSettings {
             api_model: "gpt-4o-mini-tts".to_string(),
             api_voice: "alloy".to_string(),
             volume: 100,
+            speed: 1.0,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputSettings {
+    pub input_device: Option<String>,
+    pub vad_threshold: f32,
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+    /// `wake` (always-on keyword) or `push_to_talk`.
+    pub activation_mode: String,
+    pub wake_words: String,
+    pub push_to_talk_key: String,
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            vad_threshold: 0.01,
+            echo_cancellation: true,
+            noise_suppression: true,
+            activation_mode: "wake".to_string(),
+            wake_words: "джарвис,jarvis".to_string(),
+            push_to_talk_key: "F8".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServicesSettings {
+    pub vision: bool,
+    pub memory: bool,
+    pub web_search: bool,
+    pub clipboard: bool,
+    pub media: bool,
+    pub shell: bool,
+    /// `confirm` (ask before every command) or `safe` (allow only safe commands).
+    pub shell_mode: String,
+    /// `auto`, `duckduckgo`, or `tavily`.
+    pub search_mode: String,
+}
+
+impl Default for ServicesSettings {
+    fn default() -> Self {
+        Self {
+            vision: true,
+            memory: true,
+            web_search: true,
+            clipboard: true,
+            media: true,
+            shell: true,
+            shell_mode: "safe".to_string(),
+            search_mode: "auto".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonalitySettings {
+    /// `default`, `concise`, `jarvis`, `friendly`, or `custom`.
+    pub preset: String,
+    pub custom_prompt: String,
+    pub voice_concise: bool,
+}
+
+impl Default for PersonalitySettings {
+    fn default() -> Self {
+        Self {
+            preset: "default".to_string(),
+            custom_prompt: String::new(),
+            voice_concise: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemSettings {
+    pub start_with_windows: bool,
+    pub start_minimized: bool,
+    pub close_to_tray: bool,
+    pub hotkey: String,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            start_with_windows: false,
+            start_minimized: false,
+            close_to_tray: true,
+            hotkey: "Ctrl+Shift+Space".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ScenarioAction {
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Scenario {
+    pub id: String,
+    pub name: String,
+    pub trigger: String,
+    pub enabled: bool,
+    pub actions: Vec<ScenarioAction>,
 }
 
 /// User-editable settings persisted in `data/settings.json`.
@@ -225,9 +341,16 @@ impl Default for TtsSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// 0 for legacy files without the newer sections; normalized saves write 1.
+    pub schema_version: u32,
     pub llm: LlmSettings,
     pub stt: SttSettings,
     pub tts: TtsSettings,
+    pub input: InputSettings,
+    pub services: ServicesSettings,
+    pub personality: PersonalitySettings,
+    pub system: SystemSettings,
+    pub scenarios: Vec<Scenario>,
     pub barge_mode: BargeMode,
     pub preferred_output_device: Option<String>,
     pub island_mode: IslandMode,
@@ -237,9 +360,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            schema_version: 0,
             llm: LlmSettings::default(),
             stt: SttSettings::default(),
             tts: TtsSettings::default(),
+            input: InputSettings::default(),
+            services: ServicesSettings::default(),
+            personality: PersonalitySettings::default(),
+            system: SystemSettings::default(),
+            scenarios: Vec::new(),
             barge_mode: BargeMode::Classic,
             preferred_output_device: None,
             island_mode: IslandMode::Always,
@@ -264,7 +393,14 @@ impl Settings {
         }
         let settings = serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}'))
             .with_context(|| format!("failed to parse {}", path.display()))?;
-        Ok(Some(settings.normalized()))
+        let legacy = settings.schema_version < 1;
+        let mut normalized = settings.normalized();
+        if legacy {
+            // Keep the legacy marker so apply_settings can preserve
+            // environment-derived audio/wake defaults during migration.
+            normalized.schema_version = 0;
+        }
+        Ok(Some(normalized))
     }
 
     /// Atomic temp-file + rename write. Saves are serialized per process and
@@ -313,6 +449,7 @@ impl Settings {
     }
 
     pub fn normalized(mut self) -> Self {
+        self.schema_version = 1;
         self.llm.base_url = self.llm.base_url.trim().to_string();
         self.llm.model = self.llm.model.trim().to_string();
         self.stt.local_model = match self.stt.local_model.trim().to_lowercase().as_str() {
@@ -377,6 +514,91 @@ impl Settings {
         self.tts.api_model = self.tts.api_model.trim().to_string();
         self.tts.api_voice = self.tts.api_voice.trim().to_string();
         self.tts.volume = self.tts.volume.min(100);
+        self.tts.speed = if self.tts.speed.is_finite() {
+            self.tts.speed.clamp(0.8, 1.5)
+        } else {
+            1.0
+        };
+
+        self.input.input_device = self
+            .input
+            .input_device
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.input.vad_threshold = if self.input.vad_threshold.is_finite() {
+            self.input.vad_threshold.clamp(0.001, 0.05)
+        } else {
+            0.01
+        };
+        self.input.activation_mode = match self.input.activation_mode.trim().to_lowercase().as_str()
+        {
+            "push_to_talk" | "ptt" => "push_to_talk".to_string(),
+            _ => "wake".to_string(),
+        };
+        self.input.wake_words = self.input.wake_words.trim().to_string();
+        if self.input.wake_words.is_empty() {
+            self.input.wake_words = "джарвис,jarvis".to_string();
+        }
+        self.input.push_to_talk_key = self.input.push_to_talk_key.trim().to_string();
+        if self.input.push_to_talk_key.is_empty() {
+            self.input.push_to_talk_key = "F8".to_string();
+        }
+
+        self.services.shell_mode = match self.services.shell_mode.trim().to_lowercase().as_str() {
+            "confirm" | "ask" => "confirm".to_string(),
+            _ => "safe".to_string(),
+        };
+        self.services.search_mode = match self.services.search_mode.trim().to_lowercase().as_str() {
+            "duckduckgo" | "ddg" => "duckduckgo".to_string(),
+            "tavily" => "tavily".to_string(),
+            _ => "auto".to_string(),
+        };
+
+        self.personality.preset = match self.personality.preset.trim().to_lowercase().as_str() {
+            "concise" => "concise".to_string(),
+            "jarvis" => "jarvis".to_string(),
+            "friendly" => "friendly".to_string(),
+            "custom" => "custom".to_string(),
+            _ => "default".to_string(),
+        };
+        self.personality.custom_prompt = self
+            .personality
+            .custom_prompt
+            .trim()
+            .chars()
+            .take(12_000)
+            .collect();
+
+        self.system.hotkey = self.system.hotkey.trim().to_string();
+        if self.system.hotkey.is_empty() {
+            self.system.hotkey = "Ctrl+Shift+Space".to_string();
+        }
+
+        self.scenarios.truncate(50);
+        for (index, scenario) in self.scenarios.iter_mut().enumerate() {
+            scenario.id = scenario.id.trim().to_string();
+            if scenario.id.is_empty() {
+                scenario.id = format!("scenario-{}", index + 1);
+            }
+            scenario.name = scenario.name.trim().chars().take(120).collect();
+            scenario.trigger = scenario.trigger.trim().chars().take(240).collect();
+            if scenario.name.is_empty() {
+                scenario.name = if scenario.trigger.is_empty() {
+                    format!("Сценарий {}", index + 1)
+                } else {
+                    scenario.trigger.clone()
+                };
+            }
+            scenario
+                .actions
+                .retain(|action| !action.kind.trim().is_empty());
+            scenario.actions.truncate(12);
+            for action in &mut scenario.actions {
+                action.kind = action.kind.trim().to_lowercase();
+                action.value = action.value.trim().chars().take(500).collect();
+            }
+        }
+
         if self
             .preferred_output_device
             .as_deref()
@@ -394,6 +616,7 @@ impl Settings {
             _ => cfg.supertonic_voice.clone(),
         };
         Self {
+            schema_version: 1,
             llm: LlmSettings {
                 provider: cfg.llm_provider,
                 base_url: cfg.base_url.clone(),
@@ -426,12 +649,38 @@ impl Settings {
                 api_model: cfg.tts_api_model.clone(),
                 api_voice: cfg.tts_api_voice.clone(),
                 volume: tts_percent(cfg.tts_volume),
+                speed: cfg
+                    .supertonic_speed
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.8, 1.5),
             },
+            input: InputSettings {
+                input_device: cfg.input_device.clone(),
+                vad_threshold: cfg.wake_min_rms.clamp(0.001, 0.05),
+                echo_cancellation: cfg.aec_enabled,
+                noise_suppression: cfg.noise_suppression,
+                activation_mode: cfg.activation_mode.clone(),
+                wake_words: if cfg.wake_words.is_empty() {
+                    "джарвис,jarvis".to_string()
+                } else {
+                    cfg.wake_words.join(", ")
+                },
+                push_to_talk_key: cfg.push_to_talk_key.clone(),
+            },
+            services: cfg.app_settings.services.clone(),
+            personality: cfg.app_settings.personality.clone(),
+            system: cfg.app_settings.system.clone(),
+            scenarios: cfg.app_settings.scenarios.clone(),
             barge_mode: cfg.voice_barge_mode,
             preferred_output_device: cfg.preferred_output_device.clone(),
             island_mode: cfg.island_mode,
             sidebar_collapsed: cfg.sidebar_collapsed,
         }
+        .normalized()
     }
 }
 
@@ -594,6 +843,9 @@ pub struct Config {
     pub barge_in: bool,
     pub barge_in_min_rms: f32,
     pub aec_enabled: bool,
+    pub noise_suppression: bool,
+    pub activation_mode: String,
+    pub push_to_talk_key: String,
     pub voice_barge_mode: BargeMode,
     pub barge_warmup_ms: u64,
     pub realtime_barge_in: bool,
@@ -779,6 +1031,21 @@ impl Config {
                 std::env::var("BARGE_IN_MIN_RMS").ok().as_deref(),
             ),
             aec_enabled: env_bool("AEC_ENABLED", true),
+            noise_suppression: env_bool("NOISE_SUPPRESSION", true),
+            activation_mode: match std::env::var("VOICE_ACTIVATION")
+                .unwrap_or_else(|_| "wake".to_string())
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
+                "push_to_talk" | "ptt" => "push_to_talk".to_string(),
+                _ => "wake".to_string(),
+            },
+            push_to_talk_key: std::env::var("PUSH_TO_TALK_KEY")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "F8".to_string()),
             voice_barge_mode,
             barge_warmup_ms: barge_warmup_ms_from(std::env::var("BARGE_WARMUP_MS").ok().as_deref()),
             realtime_barge_in: voice_barge_mode == BargeMode::Live,
@@ -909,7 +1176,25 @@ impl Config {
     /// re-resolve the provider keys from DPAPI. Safe to call at runtime after a
     /// settings change.
     pub fn apply_settings(&mut self, settings: &Settings) {
-        let settings = settings.clone().normalized();
+        let legacy = settings.schema_version < 1;
+        let mut settings = settings.clone().normalized();
+        if legacy {
+            // Older settings.json files predate the Input/System sections;
+            // keep environment-derived audio/wake settings instead of
+            // overwriting them with struct defaults on first launch.
+            settings.input.input_device = self.input_device.clone();
+            settings.input.vad_threshold = self.wake_min_rms.clamp(0.001, 0.05);
+            settings.input.echo_cancellation = self.aec_enabled;
+            settings.input.noise_suppression = self.noise_suppression;
+            settings.input.activation_mode = self.activation_mode.clone();
+            settings.input.wake_words = if self.wake_words.is_empty() {
+                "джарвис,jarvis".to_string()
+            } else {
+                self.wake_words.join(", ")
+            };
+            settings.input.push_to_talk_key = self.push_to_talk_key.clone();
+            settings = settings.normalized();
+        }
         self.app_settings = settings.clone();
         self.llm_provider = settings.llm.provider;
         let base_url = if settings.llm.base_url.trim().is_empty() {
@@ -965,10 +1250,23 @@ impl Config {
             settings.tts.api_voice.trim().to_string()
         };
         self.tts_volume = settings.tts.volume as f32 / 100.0;
+        self.supertonic_speed = format!("{:.2}", settings.tts.speed);
+        self.piper_length = format!("{:.2}", 0.85 / settings.tts.speed);
         match self.tts_engine.as_str() {
             "silero" => self.silero_speaker = settings.tts.local_voice.clone(),
             "piper" => {}
             _ => self.supertonic_voice = settings.tts.local_voice.to_uppercase(),
+        }
+
+        self.input_device = settings.input.input_device.clone();
+        self.wake_min_rms = settings.input.vad_threshold.clamp(0.001, 0.05);
+        self.aec_enabled = settings.input.echo_cancellation;
+        self.noise_suppression = settings.input.noise_suppression;
+        self.activation_mode = settings.input.activation_mode.clone();
+        self.push_to_talk_key = settings.input.push_to_talk_key.clone();
+        let wake_words = parse_wake_words(&settings.input.wake_words);
+        if !wake_words.is_empty() {
+            self.wake_words = wake_words;
         }
 
         self.voice_barge_mode = settings.barge_mode;
@@ -1804,6 +2102,36 @@ mod tests {
         // A corrupt file is reported, not silently treated as valid.
         std::fs::write(&path, "{").unwrap();
         assert!(Settings::load(&path).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_settings_keep_schema_marker_for_migration() {
+        let dir = test_dir("legacy-settings");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"llm":{"provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o"}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap().expect("settings");
+        assert_eq!(loaded.schema_version, 0);
+        assert_eq!(loaded.llm.model, "gpt-4o");
+
+        let mut fresh = Settings::default();
+        fresh.tts.speed = 9.0;
+        fresh.input.vad_threshold = 0.5;
+        fresh.services.shell_mode = "ask".to_string();
+        fresh.services.search_mode = "ddg".to_string();
+        fresh.personality.preset = "JARVIS".to_string();
+        let normalized = fresh.normalized();
+        assert_eq!(normalized.schema_version, 1);
+        assert_eq!(normalized.tts.speed, 1.5);
+        assert_eq!(normalized.input.vad_threshold, 0.05);
+        assert_eq!(normalized.services.shell_mode, "confirm");
+        assert_eq!(normalized.services.search_mode, "duckduckgo");
+        assert_eq!(normalized.personality.preset, "jarvis");
+
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -60,6 +60,8 @@ static TAVILY_DEAD_UNTIL: AtomicI64 = AtomicI64::new(0);
 pub struct SourceLink {
     pub title: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
 }
 
 pub fn schema() -> Value {
@@ -349,7 +351,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Run a shell command on the user's computer (git, docker, curl, build, tests, Windows settings). Default shell is PowerShell, executed via -EncodedCommand; use shell=cmd for batch syntax. 30 s timeout; dangerous commands are blocked. Use only when the user asks to execute something and report the output briefly.",
+                "description": "Run a shell command on the user's computer (git, docker, curl, build, tests, Windows settings). Default shell is PowerShell, executed via -EncodedCommand; use shell=cmd for batch syntax. 30 s timeout; the Services settings may require user confirmation or restrict commands to safe ones. Use only when the user asks to execute something and report the output briefly.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -521,6 +523,56 @@ pub fn schema() -> Value {
     tools
 }
 
+/// Whether a tool is allowed by the given Services settings. Unknown names
+/// and MCP tools stay enabled so dynamic servers keep working.
+pub fn service_tool_allowed(services: &crate::config::ServicesSettings, name: &str) -> bool {
+    if name.starts_with("mcp__") {
+        return true;
+    }
+    match name {
+        "see_screen" => services.vision,
+        "memory" | "notes" => services.memory,
+        "web_search" | "fetch_page" | "get_weather" => services.web_search,
+        "clipboard" => services.clipboard,
+        "timers"
+        | "media_control"
+        | "audio_output"
+        | "play_music"
+        | "play_playlist"
+        | "play_playlist_track"
+        | "play_set"
+        | "spotify_queue"
+        | "spotify_control"
+        | "spotify_dj"
+        | "spotify_ai_dj_prompt"
+        | "spotify_devices" => services.media,
+        "run_command" => services.shell,
+        _ => true,
+    }
+}
+
+pub fn tool_enabled(cfg: &Config, name: &str) -> bool {
+    service_tool_allowed(&cfg.app_settings.services, name)
+}
+
+/// Tool schema filtered by the enabled Services toggles.
+pub fn schema_for(cfg: &Config) -> Value {
+    let all = schema();
+    let Some(items) = all.as_array() else {
+        return all;
+    };
+    Value::Array(
+        items
+            .iter()
+            .filter(|item| {
+                let name = item["function"]["name"].as_str().unwrap_or("");
+                tool_enabled(cfg, name)
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolExecOutcome {
     pub output: String,
@@ -542,6 +594,16 @@ pub async fn execute_timed(
 ) -> ToolExecOutcome {
     let started = Instant::now();
     let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+    if !tool_enabled(cfg, name) {
+        return ToolExecOutcome {
+            output: format!("Ошибка инструмента {name}: возможность отключена в настройках."),
+            sources: Vec::new(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            capture_ms: None,
+            vision_http_ms: None,
+        };
+    }
 
     if let Some(result) = crate::mcp::call(name, &args).await {
         let output = match result {
@@ -842,13 +904,18 @@ fn tavily_lines(value: &Value) -> Vec<String> {
 }
 
 /// Search results from every provider use the same `N. Title - URL` line
-/// format, so the UI can show source links without a second API call.
+/// format with an optional indented snippet line, so the UI can show live
+/// source previews while the model is still thinking.
 pub fn extract_sources(output: &str) -> Vec<SourceLink> {
     let mut seen = HashSet::new();
     let mut sources = Vec::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut index = 0;
 
-    for line in output.lines() {
-        let line = line.trim();
+    while index < lines.len() {
+        let raw_line = lines[index];
+        index += 1;
+        let line = raw_line.trim();
         let Some(position) = line.rfind(" - http") else {
             continue;
         };
@@ -870,6 +937,17 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
         {
             title = title[dot + 2..].trim();
         }
+        let mut snippet = String::new();
+        if let Some(next) = lines.get(index) {
+            let trimmed = next.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains(" - http")
+                && (next.starts_with(' ') || next.starts_with('\t'))
+            {
+                snippet = trimmed.chars().take(240).collect();
+                index += 1;
+            }
+        }
         sources.push(SourceLink {
             title: if title.is_empty() {
                 url.clone()
@@ -877,6 +955,7 @@ pub fn extract_sources(output: &str) -> Vec<SourceLink> {
                 title.to_string()
             },
             url,
+            snippet,
         });
         if sources.len() >= 8 {
             break;
@@ -1054,8 +1133,11 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
     }
 
     // Tavily is the preferred provider when a key is configured; Bright Data
-    // SERP remains the fallback used by older installations.
-    if let Some(found) = tavily_search(client, cfg, query).await
+    // SERP remains the fallback used by older installations. Users can force
+    // the built-in DuckDuckGo path or restrict search to Tavily in Services.
+    let search_mode = cfg.app_settings.services.search_mode.as_str();
+    if search_mode != "duckduckgo"
+        && let Some(found) = tavily_search(client, cfg, query).await
         && !found.is_empty()
     {
         let result = found.join("\n");
@@ -1065,7 +1147,8 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
         return Ok(result);
     }
 
-    if let Some(found) = brightdata_search(client, cfg, query).await
+    if search_mode == "auto"
+        && let Some(found) = brightdata_search(client, cfg, query).await
         && !found.is_empty()
     {
         let result = found.join("\n");
@@ -2965,18 +3048,80 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str, shell: &str) -> Res
     if shell == "powershell" && low.contains("-noexit") {
         anyhow::bail!("-NoExit запрещён: команда не должна висеть в интерактивной сессии");
     }
-    const BLOCKED: &[&str] = &[
-        "format ",
-        "shutdown",
-        "rm -rf /",
-        "del /s",
-        "rd /s",
-        "git push --force",
-        "remove-item -recurse",
-        "cipher /w",
-    ];
-    if BLOCKED.iter().any(|bad| low.contains(bad)) {
-        anyhow::bail!("команда заблокирована как опасная");
+    if cfg.app_settings.services.shell_mode == "confirm" {
+        let approved = crate::confirm::request(
+            "Подтвердите выполнение команды".to_string(),
+            format!("{shell}: {command}"),
+        )
+        .await;
+        if !approved {
+            anyhow::bail!("выполнение команды не подтверждено пользователем");
+        }
+    } else {
+        const BLOCKED: &[&str] = &[
+            "format ",
+            "shutdown",
+            "rm -rf /",
+            "del /s",
+            "rd /s",
+            "git push --force",
+            "remove-item -recurse",
+            "cipher /w",
+        ];
+        // Extra guardrails for the "only safe commands" mode.
+        const SAFE_BLOCKED: &[&str] = &[
+            "remove-item",
+            " rm ",
+            "rm -",
+            " del ",
+            "erase ",
+            "rd ",
+            "rmdir ",
+            "reg add",
+            "reg delete",
+            "bcdedit",
+            "diskpart",
+            "takeown",
+            "icacls",
+            "schtasks",
+            "taskkill",
+            "stop-process",
+            "set-executionpolicy",
+            "invoke-expression",
+            "iex ",
+            "downloadstring",
+            "net user",
+            "sc delete",
+            "wmic ",
+        ];
+        let leading = low.trim_start();
+        const SAFE_PREFIXES: &[&str] = &[
+            "rm ",
+            "rmdir ",
+            "del ",
+            "erase ",
+            "rd ",
+            "taskkill ",
+            "stop-process ",
+            "wmic ",
+            "iex ",
+            "invoke-expression ",
+            "reg ",
+            "sc ",
+            "schtasks ",
+            "takeown ",
+            "icacls ",
+            "diskpart ",
+            "bcdedit ",
+        ];
+        if BLOCKED.iter().any(|bad| low.contains(bad))
+            || SAFE_BLOCKED.iter().any(|bad| low.contains(bad))
+            || SAFE_PREFIXES.iter().any(|bad| leading.starts_with(bad))
+        {
+            anyhow::bail!(
+                "команда заблокирована в безопасном режиме; включите подтверждение команд в настройках"
+            );
+        }
     }
 
     let workdir = if cwd.trim().is_empty() {
@@ -3259,8 +3404,8 @@ fn truncate(text: &str, max: usize) -> String {
 mod tests {
     use super::{
         encode_powershell_command, extract_sources, html_to_text, local_playlist_track_with,
-        playlist_hints_from_context, resolve_playlist_name_from, strip_clixml, tavily_lines,
-        validate_http_url,
+        playlist_hints_from_context, resolve_playlist_name_from, service_tool_allowed,
+        strip_clixml, tavily_lines, validate_http_url,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -3301,8 +3446,35 @@ mod tests {
             sources[0].url,
             "https://blog.rust-lang.org/2026/01/01/rust-1.90"
         );
+        assert_eq!(sources[0].snippet, "Snippet text");
         assert_eq!(sources[1].title, "Other page");
         assert_eq!(sources[1].url, "https://example.com/page?q=1");
+        assert!(sources[1].snippet.is_empty());
+    }
+
+    #[test]
+    fn service_toggles_gate_builtin_tools() {
+        let mut services = crate::config::ServicesSettings::default();
+        assert!(service_tool_allowed(&services, "see_screen"));
+        assert!(service_tool_allowed(&services, "web_search"));
+        assert!(service_tool_allowed(&services, "run_command"));
+        assert!(service_tool_allowed(&services, "mcp__files__read"));
+        services.vision = false;
+        services.web_search = false;
+        services.memory = false;
+        services.media = false;
+        services.shell = false;
+        services.clipboard = false;
+        assert!(!service_tool_allowed(&services, "see_screen"));
+        assert!(!service_tool_allowed(&services, "web_search"));
+        assert!(!service_tool_allowed(&services, "get_weather"));
+        assert!(!service_tool_allowed(&services, "memory"));
+        assert!(!service_tool_allowed(&services, "timers"));
+        assert!(!service_tool_allowed(&services, "media_control"));
+        assert!(!service_tool_allowed(&services, "run_command"));
+        assert!(!service_tool_allowed(&services, "clipboard"));
+        assert!(service_tool_allowed(&services, "open_app"));
+        assert!(service_tool_allowed(&services, "mcp__files__read"));
     }
 
     fn playlists() -> Vec<LocalPlaylist> {

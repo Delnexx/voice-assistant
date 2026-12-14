@@ -31,9 +31,15 @@ pub struct AecProcessor {
 
 impl AecProcessor {
     pub fn new() -> Result<Self> {
+        Self::new_with(true, true)
+    }
+
+    /// Build the audio processor with independent echo cancellation and noise
+    /// suppression toggles. The high-pass filter is always applied.
+    pub fn new_with(echo_cancellation: bool, noise_suppression: bool) -> Result<Self> {
         let config = AecConfig {
-            echo_canceller: Some(EchoCanceller::default()),
-            noise_suppression: Some(NoiseSuppression {
+            echo_canceller: echo_cancellation.then(EchoCanceller::default),
+            noise_suppression: noise_suppression.then(|| NoiseSuppression {
                 level: NoiseSuppressionLevel::High,
                 ..Default::default()
             }),
@@ -707,6 +713,19 @@ pub fn write_wav(path: &Path, samples_16k: &[f32]) -> Result<()> {
     }
     writer.finalize()?;
     Ok(())
+}
+
+/// Names of all capture devices currently exposed by the default host.
+pub fn list_input_devices() -> Result<Vec<String>> {
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    for device in host.input_devices()? {
+        let name = device.to_string();
+        if !name.trim().is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// Record one second from every input device and report signal levels.

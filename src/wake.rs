@@ -443,7 +443,7 @@ fn open_loopback_state(
     healthy: &Arc<AtomicBool>,
     warned: &mut bool,
 ) -> LoopbackState {
-    if !cfg.aec_enabled {
+    if !cfg.aec_enabled && !cfg.noise_suppression {
         healthy.store(false, Ordering::SeqCst);
         return LoopbackState {
             capture: None,
@@ -452,10 +452,33 @@ fn open_loopback_state(
         };
     }
 
+    // Noise suppression works without loopback; echo cancellation needs it.
+    if !cfg.aec_enabled {
+        healthy.store(false, Ordering::SeqCst);
+        let aec = match audio::AecProcessor::new_with(false, cfg.noise_suppression) {
+            Ok(processor) => {
+                *warned = false;
+                Some(processor)
+            }
+            Err(err) => {
+                if !*warned {
+                    eprintln!("ns: sonora init failed ({err}); noise suppression disabled");
+                    *warned = true;
+                }
+                None
+            }
+        };
+        return LoopbackState {
+            capture: None,
+            frames: None,
+            aec,
+        };
+    }
+
     match audio::open_loopback_capture_with_health(healthy.clone()) {
         Ok(capture) => {
             let frames = Some(capture.frames.clone());
-            let aec = match audio::AecProcessor::new() {
+            let aec = match audio::AecProcessor::new_with(cfg.aec_enabled, cfg.noise_suppression) {
                 Ok(processor) => {
                     *warned = false;
                     Some(processor)
@@ -481,10 +504,15 @@ fn open_loopback_state(
                 *warned = true;
             }
             healthy.store(false, Ordering::SeqCst);
+            // Even without loopback the NS-only processor still cleans the mic.
+            let aec = cfg
+                .noise_suppression
+                .then(|| audio::AecProcessor::new_with(false, true).ok())
+                .flatten();
             LoopbackState {
                 capture: None,
                 frames: None,
-                aec: None,
+                aec,
             }
         }
     }
@@ -753,16 +781,17 @@ fn run_listener(
                     aec_frame.copy_from_slice(&frame_buf[..audio::AEC_FRAME_SAMPLES]);
                     frame_buf.drain(..audio::AEC_FRAME_SAMPLES);
 
-                    if let (Some(processor), Some(queue)) = (aec.as_mut(), loopback_frames.as_ref())
-                    {
+                    if let Some(processor) = aec.as_mut() {
                         // WASAPI loopback produces nothing while the render
                         // device is silent; never wait for a render frame.
-                        while let Some(render) = queue
-                            .try_lock()
-                            .ok()
-                            .and_then(|mut queue| queue.pop_front())
-                        {
-                            processor.analyze_render_f32(&render);
+                        if let Some(queue) = loopback_frames.as_ref() {
+                            while let Some(render) = queue
+                                .try_lock()
+                                .ok()
+                                .and_then(|mut queue| queue.pop_front())
+                            {
+                                processor.analyze_render_f32(&render);
+                            }
                         }
                         let _ = processor.process_capture_f32(&mut aec_frame);
                     }
@@ -1196,13 +1225,17 @@ fn process_segment(
         }
         Mode::Idle => {
             let barge = control.lock().map(|control| control.barge).unwrap_or(false);
-            let matched = match_wake(&heard, &cfg.wake_words).or_else(|| {
-                if barge {
-                    match_wake_anywhere(&heard, &cfg.wake_words)
-                } else {
-                    None
-                }
-            });
+            let matched = if cfg.activation_mode == "push_to_talk" && !barge {
+                None
+            } else {
+                match_wake(&heard, &cfg.wake_words).or_else(|| {
+                    if barge {
+                        match_wake_anywhere(&heard, &cfg.wake_words)
+                    } else {
+                        None
+                    }
+                })
+            };
 
             if let Some(remainder) = matched {
                 let _ = std::fs::remove_file(&path);

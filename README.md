@@ -120,11 +120,26 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   suppression, and a final `tool_choice: none` round so every turn ends with an
   answer.
 - Optional separate vision endpoint (`VISION_URL`, `VISION_MODEL`,
-  `VISION_API_KEY`). `see_screen` captures the active window or primary screen,
-  downscales to 1280 px wide, encodes JPEG at quality 80, and sends it as a
-  base64 data URL.
+  `VISION_API_KEY`). `see_screen` captures the active window or primary screen
+  at native resolution, encodes JPEG at quality 80, and sends it as a base64
+  data URL. Chat attachments can include text files and images (button `+` or
+  `Ctrl+V`); images are analysed through the same vision endpoint before the
+  main tool loop.
 - Live system prompt: `system_prompt.txt` is re-read on every turn; the
   compiled-in copy is only a fallback. `{now}` is replaced with local time.
+  Settings → `Модели` → `Характер` can append a personality preset (concise,
+  JARVIS-style, friendly), a custom prompt block, and a voice-conciseness
+  instruction that also tightens the spoken sentence/character budget.
+- Services toggles gate built-in tools at runtime: screen vision, long-term
+  memory (with view/clear UI), web search/weather (auto/Tavily/DuckDuckGo),
+  clipboard access, timers/reminders/media controls, and shell commands
+  (`safe` blocklist mode or `confirm` mode with an in-app confirmation dialog).
+- Voice scenarios stored in settings run directly before the LLM: a trigger
+  phrase executes an ordered chain of actions (open app/site, set volume,
+  switch output device, close/minimize windows, run command).
+- Chat history is saved to `data/chat_history.json` as sessions; the dialogue
+  history drawer can load, delete, start a new chat, and export Markdown to
+  `data/exports/`.
 
 ### Windows media and Spotify
 
@@ -339,7 +354,7 @@ jarvis-rs/
 | `llm` | OpenAI-compatible SSE client, tool-call accumulation, DSML fallback parser, vision payload, history compaction. |
 | `tools` | Tool registry, web search providers, Spotify CLI, file/shell tools, memory tools, screen capture entry point. |
 | `pc_control` | Start Menu/registry discovery, fuzzy app ranking, window enumeration/actions, clipboard, `sysinfo` snapshot. |
-| `vision` | GDI capture, BGRA -> RGBA, downscale to 1280 px, JPEG quality 80, base64. |
+| `vision` | GDI capture at native resolution, BGRA -> RGBA, JPEG quality 80, base64. |
 | `memory` | SQLite schema, CRUD, atomic reminder claim, local time parsing. |
 | `windows_media` | MTA COM worker for WASAPI session ducking and SMTC sessions. |
 | `mcp` | Loads `mcp.json`, spawns servers, lists tools, routes calls with per-server timeouts. |
@@ -437,22 +452,35 @@ background, subtle noise, and cursor parallax. A compact collapsible sidebar
 holds only `Диалог` and `Настройки`, while the titlebar keeps the output-device
 popover on the right so the floating status island stays centered. The dialogue
 view has a WebGL 3D orb (calm idle breathing, cyan listening ripples, organic
-speech waves) centered with quick prompts on an empty chat and compacted at
-the top once the conversation starts, plus a floating glass input capsule.
+speech waves, halo fading to zero before the canvas edge) centered with quick
+prompts on an empty chat and compacted at the top once the conversation starts.
+The input capsule supports `+` file/screenshot attachments and `Ctrl+V` image
+paste; the top-left toolbar opens the chat history drawer (load, delete, new
+chat, export to Markdown). While `web_search` runs, semi-transparent live search
+results with snippets appear under the assistant's status bubble, and final
+source links stay under the answer.
 `Настройки` uses five horizontal tabs: `Модели` (bento layout with a compact
-`Мозг` card and side-by-side `Слух`/`Голос` cards with sliding local/API
-segmented controls, active-model badges, and separate status/download actions),
-`Звук и речь`, `API-ключи`, `Сервисы`, and `Система и ПК` (hotkey, appearance,
-indexed apps and `Обновить список программ`). The dialogue view shows a live
-search activity row ("Searching the web…", "N sources found") while
-`web_search` runs and renders clickable source links under the final answer.
+`Мозг` card, side-by-side `Слух`/`Голос` cards with sliding local/API
+segmented controls, active-model badges, separate status/download actions, and a
+`Характер` card with personality presets, custom prompt and concise-voice
+toggle), `Звук и речь` (microphone picker, live level meter, VAD threshold,
+echo/noise toggles, wake-word or push-to-talk activation, speech rate
+0.8×–1.5×, speakers, voice volume, barge mode, island mode), `API-ключи`
+(two-column grid), `Сервисы` (real toggles for vision, memory with view/clear,
+web search/weather source and clipboard, timers/reminders/media, shell safety
+mode with confirmation dialog, plus MCP services), and `Система и ПК`
+(autostart, start-minimized, close-to-tray, hotkey capture, voice scenario
+builder, and indexed apps).
 
 All user choices are stored in `data/settings.json` (gitignored) and overlay
 the `.env` defaults on every start. This includes the LLM provider/URL/model,
-STT and TTS modes, local model/engine/voice, barge mode, preferred output
-device, island mode, and sidebar state. Writes use a temp file followed by a
-rename. `data/secrets.dat` remains the only place for API keys and is encrypted
-with Windows DPAPI; the UI only receives a masked `configured` status.
+STT/TTS modes and voices, speech speed, input device/VAD/AEC/NS/activation,
+services toggles, personality, system behavior/hotkey, scenarios, barge mode,
+preferred output device, island mode, and sidebar state. Writes use a temp file
+followed by a rename. `data/secrets.dat` remains the only place for API keys
+and is encrypted with Windows DPAPI; the UI only receives a masked `configured`
+status. Older settings files are migrated without losing `.env` audio/wake
+defaults.
 
 Supported LLM providers are OpenCode Go, OpenAI, OpenRouter, Groq, DeepSeek,
 Gemini's OpenAI-compatible endpoint, Anthropic's native `/v1/messages` API,
@@ -464,9 +492,11 @@ through OpenAI/Groq/custom `/audio/transcriptions`; TTS can run locally
 `models/stt`/`models/tts` with a `.part` file and emit
 `jarvis://download-progress` events.
 
-Launching `jarvis-desktop.exe` always shows, unminimizes, and focuses the main
-window. `tauri-plugin-single-instance` forwards a second launch to the already
-running instance instead of starting a conflicting copy.
+By default launching `jarvis-desktop.exe` shows, unminimizes, and focuses the
+main window; `Система и ПК` can enable autostart with Windows, start minimized
+to the tray, or disable close-to-tray so the close button exits the app.
+`tauri-plugin-single-instance` forwards a second launch to the already running
+instance instead of starting a conflicting copy.
 The root `npm run tauri:build` script builds `ui/`
 before the release binary so `ui/dist` is never stale.
 
@@ -620,7 +650,10 @@ everything else gets `/v1/chat/completions`. Anthropic uses native
 | `CONTINUOUS_CHAT` | `1` | Follow-up window without the wake word. |
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
 | `BARGE_IN_MIN_RMS` | `0.09` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
-| `AEC_ENABLED` | `1` | WebRTC AEC3 + noise suppression using WASAPI loopback; falls back to raw mic if unavailable. |
+| `AEC_ENABLED` | `1` | WebRTC AEC3 using WASAPI loopback; falls back to raw mic if unavailable. |
+| `NOISE_SUPPRESSION` | `1` | Standalone WebRTC noise suppression; works even when `AEC_ENABLED=0`. |
+| `VOICE_ACTIVATION` | `wake` | `wake` (keyword) or `push_to_talk` (global key press starts listening). |
+| `PUSH_TO_TALK_KEY` | `F8` | Global shortcut used in `push_to_talk` mode. |
 | `VOICE_BARGE_MODE` | `classic` | `classic` = wake/stop/Space only; `live` = seamless voice barge-in, gated on AEC + healthy loopback. |
 | `BARGE_WARMUP_MS` | `300` | Ignore post-AEC speech after TTS starts while AEC3 converges, clamped to 0–2000 ms. |
 | `REALTIME_BARGE_IN` | — | Deprecated fallback when `VOICE_BARGE_MODE` is unset: `1`/`true` selects `live`. |
@@ -700,6 +733,8 @@ sentences when available.
 | `user_context.txt` | fixed `user_context.txt` | Appended to the system prompt as a separate personal-context section. |
 | `system_prompt.txt` | fixed `system_prompt.txt` | Re-read every turn; `{now}` placeholder. |
 | `data/settings.json` | next to `JARVIS_DB_PATH` | Desktop user settings; atomic temp-file + rename write, overlays `.env`. |
+| `data/chat_history.json` | next to `JARVIS_DB_PATH` | Saved desktop dialogue sessions for the history drawer. |
+| `data/exports/*.md` | next to `JARVIS_DB_PATH` | Markdown exports created by `Экспорт` in the history drawer. |
 | `data/secrets.dat` | next to `JARVIS_DB_PATH` | DPAPI-encrypted provider keys; never contains plaintext on disk. |
 | `.env` | resolved path | Loaded before configuration; project values override the shell. |
 

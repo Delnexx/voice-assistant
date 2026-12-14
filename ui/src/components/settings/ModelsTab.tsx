@@ -123,6 +123,38 @@ const modeOptions: { value: SpeechMode; label: string }[] = [
   { value: "api", label: "Через API" },
 ];
 
+const personalityPresets: {
+  id: JarvisSettings["personality"]["preset"];
+  title: string;
+  hint: string;
+}[] = [
+  {
+    id: "default",
+    title: "По умолчанию",
+    hint: "Базовый характер JARVIS из системного промпта",
+  },
+  {
+    id: "concise",
+    title: "Краткий ассистент",
+    hint: "Коротко и по делу, без вступлений и повторов",
+  },
+  {
+    id: "jarvis",
+    title: "Как Джарвис из фильма",
+    hint: "Собранный, вежливый, с лёгкой сдержанной иронией",
+  },
+  {
+    id: "friendly",
+    title: "Дружелюбный",
+    hint: "Тёплый и простой стиль общения",
+  },
+  {
+    id: "custom",
+    title: "Свой текст",
+    hint: "Собственный блок стиля и характера",
+  },
+];
+
 function formatSize(bytes: number): string {
   if (bytes <= 0) return "размер уточняется";
   const mb = bytes / (1024 * 1024);
@@ -166,6 +198,7 @@ export default function ModelsTab({
       llm: current.llm,
       stt: current.stt,
       tts: { ...current.tts, volume: settings.tts.volume },
+      personality: current.personality,
     };
     draftRef.current = merged;
     setDraft(merged);
@@ -262,6 +295,15 @@ export default function ModelsTab({
     } finally {
       setTesting(false);
     }
+  };
+
+  const savePersonality = (
+    partial: Partial<JarvisSettings["personality"]>,
+  ) => {
+    enqueueSave({
+      ...draftRef.current,
+      personality: { ...draftRef.current.personality, ...partial },
+    });
   };
 
   const downloadState = (id: string) => {
@@ -807,6 +849,95 @@ export default function ModelsTab({
           )}
         </section>
       </div>
+
+      <section className="glass-card personality-card">
+        <div className="card-head">
+          <div className="card-head-title">
+            <span className="section-icon">
+              <Icon name="spark" className="h-[18px] w-[18px]" />
+            </span>
+            <div>
+              <h2 className="card-title">Характер и стиль ответов</h2>
+              <p className="card-desc">
+                Быстрые пресеты личности или собственный системный промпт — применяется
+                со следующего ответа
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="personality-grid">
+          {personalityPresets.map((preset) => {
+            const selected = draft.personality.preset === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`choice-card ${selected ? "is-selected" : ""}`}
+                aria-pressed={selected}
+                onClick={() => savePersonality({ preset: preset.id })}
+              >
+                <span className="choice-dot" aria-hidden="true" />
+                <span className="min-w-0 flex-1 text-left">
+                  <span className="block text-[13px] text-[#f3f4f6]">{preset.title}</span>
+                  <span className="mt-1 block text-[12px] leading-relaxed text-[#9ca3af]">
+                    {preset.hint}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {draft.personality.preset === "custom" && (
+          <label className="field mt-4">
+            <span className="field-label">Свой системный промпт / стиль</span>
+            <textarea
+              className="field-input field-textarea"
+              rows={4}
+              value={draft.personality.custom_prompt}
+              placeholder="Например: Отвечай как опытный инженер: дружелюбно, структурно и без воды..."
+              onChange={(event) =>
+                updateDraft({
+                  ...draftRef.current,
+                  personality: {
+                    ...draftRef.current.personality,
+                    custom_prompt: event.target.value,
+                  },
+                })
+              }
+              onBlur={() => enqueueSave(draftRef.current)}
+            />
+            <span className="field-hint">
+              Текст добавляется в системный промпт как раздел «Стиль и характер».
+            </span>
+          </label>
+        )}
+
+        <div className="personality-footer">
+          <div className="toggle-row">
+            <div className="toggle-row-copy">
+              <span className="toggle-row-title">Отвечать максимально кратко при голосе</span>
+              <span className="field-hint">
+                Просит модель отвечать голосом в 1–3 коротких предложениях, чтобы не
+                зачитывать длинные простыни.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={draft.personality.voice_concise}
+              aria-label="Отвечать максимально кратко при голосе"
+              className={`service-switch ${draft.personality.voice_concise ? "is-on" : ""}`}
+              onClick={() =>
+                savePersonality({ voice_concise: !draft.personality.voice_concise })
+              }
+            >
+              <span />
+            </button>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::audio;
-use crate::config::{BargeMode, Config, Settings};
+use crate::config::{BargeMode, Config, PersonalitySettings, Scenario, Settings};
 use crate::llm::{self, LlmRoundMetrics, LlmTurnMetrics, ToolCallMetrics, TurnCallbacks};
 use crate::memory::{self, MemoryStore};
 use crate::tools::SourceLink;
@@ -100,6 +100,8 @@ pub enum EngineEvent {
     Transcript {
         text: String,
         source: TranscriptSource,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     AssistantSentence(String),
     AssistantReply {
@@ -131,10 +133,23 @@ pub enum EngineEvent {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub name: String,
+    /// `image` (base64 data) or `text` (UTF-8 file contents).
+    pub kind: String,
+    pub data: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EngineCommand {
-    SubmitText { text: String, speak: bool },
+    SubmitText {
+        text: String,
+        speak: bool,
+        #[serde(default)]
+        attachments: Vec<ChatAttachment>,
+    },
     TriggerListen,
     InterruptSpeech,
     SetMuted(bool),
@@ -143,6 +158,7 @@ pub enum EngineCommand {
     SetTtsVolume(f32),
     ApplySettings(Box<Settings>),
     RescanPcMap,
+    ResetConversation,
     Shutdown,
 }
 
@@ -223,6 +239,7 @@ struct QueuedTurn {
     speak: bool,
     origin: TurnOrigin,
     wake: Option<WakeMetrics>,
+    attachments: Vec<ChatAttachment>,
 }
 
 struct ReminderJob {
@@ -457,6 +474,7 @@ pub struct JarvisEngine {
     last_audio_level: (f32, f32),
     last_tts_volume: f32,
     wait_token: u64,
+    reset_history_pending: bool,
 }
 
 impl JarvisEngine {
@@ -473,6 +491,7 @@ impl JarvisEngine {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let tts = Arc::new(Tts::spawn(cfg.clone()));
         let tts_handle = tts.handle();
+        let engine_cfg_for_prompt = cfg.clone();
 
         let engine = JarvisEngine {
             cfg,
@@ -483,7 +502,7 @@ impl JarvisEngine {
             tts_handle,
             wake: None,
             wake_retry_at: Instant::now() + Duration::from_secs(10),
-            history: vec![system_message()],
+            history: vec![system_message_for(&engine_cfg_for_prompt)],
             control: EngineControl::default(),
             queued_turns: VecDeque::new(),
             queued_reminders: VecDeque::new(),
@@ -497,6 +516,7 @@ impl JarvisEngine {
             last_audio_level: (0.0, 0.0),
             last_tts_volume: crate::tts::global_volume(),
             wait_token: 0,
+            reset_history_pending: false,
         };
 
         let join = tokio::spawn(async move { engine.run(command_rx).await });
@@ -611,7 +631,7 @@ impl JarvisEngine {
                             if let Some(mut turn) = active.take() {
                                 self.stop_barge(&mut turn);
                             }
-                            self.history = vec![system_message()];
+                            self.history = vec![system_message_for(&self.cfg)];
                             let next = self.next_idle_work(false).await;
                             apply_next!(next);
                         }
@@ -741,8 +761,12 @@ impl JarvisEngine {
         }
 
         match command {
-            EngineCommand::SubmitText { text, speak } => {
-                if text.trim().is_empty() {
+            EngineCommand::SubmitText {
+                text,
+                speak,
+                attachments,
+            } => {
+                if text.trim().is_empty() && attachments.is_empty() {
                     self.emit(EngineEvent::Error("empty text".to_string()));
                     return CommandOutcome::Continue(None);
                 }
@@ -751,6 +775,7 @@ impl JarvisEngine {
                     speak,
                     origin: TurnOrigin::Text,
                     wake: None,
+                    attachments,
                 };
                 if self.busy(active, tts_wait) {
                     self.request_interrupt(active);
@@ -829,7 +854,9 @@ impl JarvisEngine {
             EngineCommand::ApplySettings(settings) => {
                 let settings = settings.as_ref().clone();
                 let previous = self.cfg.app_settings.clone();
-                let stt_changed = previous.stt != settings.stt;
+                let wake_changed = previous.stt != settings.stt
+                    || previous.input != settings.input
+                    || previous.barge_mode != settings.barge_mode;
                 let mut previous_tts = previous.tts.clone();
                 let mut next_tts = settings.tts.clone();
                 previous_tts.volume = 0;
@@ -845,11 +872,24 @@ impl JarvisEngine {
                 } else {
                     self.tts_handle.set_volume(self.cfg.tts_volume);
                 }
-                if stt_changed {
+                if wake_changed {
                     if let Some(mut wake) = self.wake.take() {
                         wake.stop();
                     }
                     self.wake_retry_at = Instant::now();
+                }
+                if previous.services.memory
+                    && !settings.services.memory
+                    && let Some(first) = self.history.first_mut()
+                    && let Some(text) = first["content"].as_str()
+                {
+                    // Drop injected memories from the active conversation prompt.
+                    let truncated = text
+                        .split("\n\n### ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ")
+                        .next()
+                        .unwrap_or(text)
+                        .to_string();
+                    first["content"] = json!(truncated);
                 }
                 self.audio_route_epoch = audio::output_route_epoch();
                 self.emit(EngineEvent::BargeModeChanged(self.cfg.voice_barge_mode));
@@ -858,6 +898,21 @@ impl JarvisEngine {
             EngineCommand::RescanPcMap => {
                 if let Err(err) = Self::rescan_pc_map().await {
                     self.emit(EngineEvent::Error(format!("pc_map rescan: {err:#}")));
+                }
+                CommandOutcome::Continue(None)
+            }
+            EngineCommand::ResetConversation => {
+                self.queued_turns.clear();
+                self.realtime_barge_pending = false;
+                self.listen_after_turn = false;
+                if self.busy(active, tts_wait) {
+                    self.request_interrupt(active);
+                    self.reset_history_pending = true;
+                } else {
+                    self.history = vec![system_message_for(&self.cfg)];
+                    if !self.control.muted {
+                        self.set_state(AssistantState::Idle);
+                    }
                 }
                 CommandOutcome::Continue(None)
             }
@@ -899,11 +954,38 @@ impl JarvisEngine {
         self.tts.interrupt();
     }
 
+    fn match_scenario(&self, text: &str) -> Option<Scenario> {
+        let normalized = normalize_trigger(text);
+        if normalized.is_empty() {
+            return None;
+        }
+        self.cfg
+            .app_settings
+            .scenarios
+            .iter()
+            .filter(|scenario| scenario.enabled)
+            .find(|scenario| {
+                let trigger = normalize_trigger(&scenario.trigger);
+                if trigger.chars().count() < 2 {
+                    return false;
+                }
+                normalized == trigger
+                    || (trigger.chars().count() >= 4 && normalized.contains(&trigger))
+            })
+            .cloned()
+    }
+
     async fn start_turn(&mut self, turn: QueuedTurn) -> StartedTurn {
         let turn_started = Instant::now();
+        let attachment_names: Vec<String> = turn
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect();
         self.emit(EngineEvent::Transcript {
             text: turn.text.clone(),
             source: turn.origin.transcript_source(),
+            attachments: attachment_names,
         });
 
         if !self.control.muted {
@@ -911,7 +993,7 @@ impl JarvisEngine {
         }
 
         let prompt_started = Instant::now();
-        let system = system_message();
+        let system = system_message_for(&self.cfg);
         if self.history.is_empty() {
             self.history.push(system);
         } else {
@@ -921,8 +1003,7 @@ impl JarvisEngine {
         let prompt_memory_ms = prompt_started.elapsed().as_millis() as u64;
 
         let history_before = self.history.clone();
-        let mut task_history = self.history.clone();
-        task_history.push(json!({"role": "user", "content": turn.text.clone()}));
+        let task_history = self.history.clone();
 
         let speak = turn.speak && !self.control.muted;
         let duck_started = Instant::now();
@@ -941,51 +1022,104 @@ impl JarvisEngine {
         // (see handle_sentence), not while LLM/tool work is still running.
         let barge_signals = speak.then(|| signal_tx.clone());
 
+        let scenario = self.match_scenario(&turn.text);
         let client = self.client.clone();
         let cfg = self.cfg.clone();
-        let tool_started_events = self.events.clone();
-        let tool_finished_events = self.events.clone();
         let sentence_tx = signal_tx.clone();
         let task_interrupted = interrupted.clone();
 
-        let on_sentence = move |sentence: &str| {
-            let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
-        };
-        let on_tool_started = move |name: &str, detail: &str| {
-            let _ = tool_started_events.send(EngineEvent::ToolStarted {
-                name: name.to_string(),
-                detail: detail.to_string(),
-            });
-        };
-        let on_tool_finished = move |name: &str, summary: &str, sources: &[SourceLink]| {
-            let _ = tool_finished_events.send(EngineEvent::ToolFinished {
-                name: name.to_string(),
-                summary: summary.to_string(),
-                sources: sources.to_vec(),
-            });
-        };
-
-        let join = tokio::spawn(async move {
-            let callbacks = TurnCallbacks {
-                on_sentence: &on_sentence,
-                on_tool_started: &on_tool_started,
-                on_tool_finished: &on_tool_finished,
+        let join = if let Some(scenario) = scenario {
+            let history = task_history;
+            let user_text = turn.text.clone();
+            tokio::spawn(async move {
+                let mut outputs = Vec::new();
+                for action in &scenario.actions {
+                    if let Some((tool, args)) = scenario_action_call(action) {
+                        let output =
+                            crate::tools::execute(&client, &cfg, tool, &args.to_string()).await;
+                        outputs.push(output);
+                    }
+                }
+                let failed = outputs
+                    .iter()
+                    .filter(|output| output.starts_with("Ошибка инструмента"))
+                    .count();
+                let reply = if scenario.actions.is_empty() {
+                    format!("Сценарий «{}» пока не содержит действий.", scenario.name)
+                } else if failed == 0 {
+                    format!("Запускаю сценарий «{}».", scenario.name)
+                } else {
+                    format!(
+                        "Сценарий «{}» выполнен частично: не удалось действий — {} из {}.",
+                        scenario.name,
+                        failed,
+                        scenario.actions.len()
+                    )
+                };
+                let _ = sentence_tx.send(TurnSignal::Sentence(reply.clone()));
+                let mut history = history;
+                history.push(json!({"role": "user", "content": user_text}));
+                history.push(json!({"role": "assistant", "content": reply.clone()}));
+                TurnTaskResult {
+                    history,
+                    result: Ok(reply),
+                    metrics: LlmTurnMetrics::default(),
+                }
+            })
+        } else {
+            let tool_started_events = self.events.clone();
+            let tool_finished_events = self.events.clone();
+            let on_sentence = move |sentence: &str| {
+                let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
             };
-            let mut history = task_history;
-            let (result, metrics) = llm::run_turn_with_metrics(
-                &client,
-                &cfg,
-                &mut history,
-                &callbacks,
-                &task_interrupted,
-            )
-            .await;
-            TurnTaskResult {
-                history,
-                result: result.map_err(|err| format!("{err:#}")),
-                metrics,
-            }
-        });
+            let on_tool_started = move |name: &str, detail: &str| {
+                let _ = tool_started_events.send(EngineEvent::ToolStarted {
+                    name: name.to_string(),
+                    detail: detail.to_string(),
+                });
+            };
+            let on_tool_finished = move |name: &str, summary: &str, sources: &[SourceLink]| {
+                let _ = tool_finished_events.send(EngineEvent::ToolFinished {
+                    name: name.to_string(),
+                    summary: summary.to_string(),
+                    sources: sources.to_vec(),
+                });
+            };
+            let text = turn.text.clone();
+            let attachments = turn.attachments.clone();
+            tokio::spawn(async move {
+                let mut history = task_history;
+                let content = match build_user_content(&client, &cfg, &text, &attachments).await {
+                    Ok(content) => content,
+                    Err(err) => {
+                        return TurnTaskResult {
+                            history,
+                            result: Err(format!("{err:#}")),
+                            metrics: LlmTurnMetrics::default(),
+                        };
+                    }
+                };
+                history.push(json!({"role": "user", "content": content}));
+                let callbacks = TurnCallbacks {
+                    on_sentence: &on_sentence,
+                    on_tool_started: &on_tool_started,
+                    on_tool_finished: &on_tool_finished,
+                };
+                let (result, metrics) = llm::run_turn_with_metrics(
+                    &client,
+                    &cfg,
+                    &mut history,
+                    &callbacks,
+                    &task_interrupted,
+                )
+                .await;
+                TurnTaskResult {
+                    history,
+                    result: result.map_err(|err| format!("{err:#}")),
+                    metrics,
+                }
+            })
+        };
 
         let limiter = TtsLimiter::for_request(&self.cfg, &turn.text);
 
@@ -1237,6 +1371,7 @@ impl JarvisEngine {
                         speak: true,
                         origin: TurnOrigin::Voice,
                         wake,
+                        attachments: Vec::new(),
                     });
                 }
             }
@@ -1246,6 +1381,10 @@ impl JarvisEngine {
     async fn next_idle_work(&mut self, allow_followup: bool) -> NextWork {
         if self.control.shutdown {
             return NextWork::None;
+        }
+        if self.reset_history_pending {
+            self.reset_history_pending = false;
+            self.history = vec![system_message_for(&self.cfg)];
         }
 
         if self.realtime_barge_pending {
@@ -1443,6 +1582,7 @@ impl JarvisEngine {
                             speak: true,
                             origin: TurnOrigin::Voice,
                             wake,
+                            attachments: Vec::new(),
                         })
                         .await,
                     );
@@ -1558,6 +1698,121 @@ impl JarvisEngine {
             drop(rx);
         }
         self.reminder_duck = None;
+    }
+}
+
+fn normalize_trigger(text: &str) -> String {
+    text.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn scenario_action_call(action: &crate::config::ScenarioAction) -> Option<(&'static str, Value)> {
+    let value = action.value.trim();
+    match action.kind.trim() {
+        "open_app" if !value.is_empty() => Some(("open_app", json!({"name": value}))),
+        "open_url" if !value.is_empty() => Some(("open_url", json!({"url": value}))),
+        "set_volume" => value.parse::<i64>().ok().map(|volume| {
+            (
+                "audio_output",
+                json!({
+                    "action": "volume",
+                    "target": "system",
+                    "device": "",
+                    "value": volume.clamp(0, 100)
+                }),
+            )
+        }),
+        "switch_output" if !value.is_empty() => Some((
+            "audio_output",
+            json!({"action": "set", "target": "system", "device": value}),
+        )),
+        "close_windows" => Some((
+            "window_control",
+            if value.is_empty() {
+                json!({"action": "minimize_all"})
+            } else {
+                json!({"action": "close", "query": value})
+            },
+        )),
+        "run_command" if !value.is_empty() => Some((
+            "run_command",
+            json!({"command": value, "shell": "powershell"}),
+        )),
+        _ => None,
+    }
+}
+
+fn image_base64_payload(data: &str) -> &str {
+    match data.find("base64,") {
+        Some(position) => &data[position + "base64,".len()..],
+        None => data,
+    }
+}
+
+/// Fold attached files into the user message and route images through the
+/// configured multimodal vision endpoint before starting the tool loop.
+async fn build_user_content(
+    client: &reqwest::Client,
+    cfg: &Config,
+    text: &str,
+    attachments: &[ChatAttachment],
+) -> Result<String> {
+    if attachments.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut blocks = Vec::new();
+    for attachment in attachments {
+        let name = if attachment.name.trim().is_empty() {
+            "вложение"
+        } else {
+            attachment.name.trim()
+        };
+        if attachment.kind.eq_ignore_ascii_case("image") {
+            if !cfg.app_settings.services.vision {
+                anyhow::bail!("зрение экрана отключено в настройках сервисов");
+            }
+            let prompt = if text.trim().is_empty() {
+                "Опиши подробно, что изображено на этом изображении. Выдели важный текст, ошибки и детали.".to_string()
+            } else {
+                format!(
+                    "Пользователь спрашивает: {}\n\nОпиши изображение так, чтобы ответить на этот вопрос: важный текст, ошибки, детали интерфейса.",
+                    text.trim()
+                )
+            };
+            let data_url = if attachment.data.starts_with("data:image/") {
+                attachment.data.clone()
+            } else {
+                format!(
+                    "data:image/jpeg;base64,{}",
+                    image_base64_payload(&attachment.data)
+                )
+            };
+            let analysis = llm::analyze_image_url(
+                client,
+                cfg,
+                &data_url,
+                &prompt,
+                cfg.max_tokens.clamp(256, 1200),
+            )
+            .await
+            .with_context(|| format!("не удалось проанализировать изображение «{name}»"))?;
+            blocks.push(format!("[Изображение «{name}»]\n{analysis}"));
+        } else {
+            let content: String = attachment.data.chars().take(20_000).collect();
+            blocks.push(format!("[Файл «{name}»]\n{content}"));
+        }
+    }
+    let joined = blocks.join("\n\n");
+    if text.trim().is_empty() {
+        Ok(joined)
+    } else {
+        Ok(format!("{joined}\n\n{text}"))
     }
 }
 
@@ -1729,7 +1984,7 @@ pub async fn ask_once_with_metrics(
     // monitor discovery does not show up as prompt_memory_ms.
     let _ = crate::pc_control::environment_passport();
     let prompt_started = Instant::now();
-    let mut history = vec![system_message()];
+    let mut history = vec![system_message_for(cfg)];
     let prompt_memory_ms = prompt_started.elapsed().as_millis() as u64;
     history.push(json!({"role": "user", "content": question}));
     let interrupted = AtomicBool::new(false);
@@ -1753,6 +2008,52 @@ pub async fn ask_once_with_metrics(
 
 /// Current system prompt with user context, persisted memories and local time.
 pub fn system_message() -> Value {
+    match Config::active() {
+        Some(cfg) => system_message_for(cfg),
+        None => build_system_message(&Settings::default()),
+    }
+}
+
+/// System prompt built with the live settings (personality, memory toggle).
+pub fn system_message_for(cfg: &Config) -> Value {
+    build_system_message(&cfg.app_settings)
+}
+
+fn personality_section(personality: &PersonalitySettings) -> Option<String> {
+    let mut sections = Vec::new();
+    match personality.preset.as_str() {
+        "concise" => sections.push(
+            "### СТИЛЬ ОТВЕТОВ\nКраткий ассистент: отвечай по делу, без вступлений и повторов. Сначала главное, затем детали только по запросу."
+                .to_string(),
+        ),
+        "jarvis" => sections.push(
+            "### СТИЛЬ ОТВЕТОВ\nТы — JARVIS: собранный, вежливый и уверенный помощник в духе Тони Старка. Говори с лёгкой сдержанной иронией, обращайся уважительно, решения предлагай чётко и по существу."
+                .to_string(),
+        ),
+        "friendly" => sections.push(
+            "### СТИЛЬ ОТВЕТОВ\nДружелюбный и тёплый ассистент: поддерживай собеседника, объясняй простыми словами, допускается лёгкий неформальный тон."
+                .to_string(),
+        ),
+        "custom" if !personality.custom_prompt.trim().is_empty() => sections.push(format!(
+            "### СТИЛЬ И ХАРАКТЕР\n{}",
+            personality.custom_prompt.trim()
+        )),
+        _ => {}
+    }
+    if personality.voice_concise {
+        sections.push(
+            "### КРАТКОСТЬ В ГОЛОСЕ\nПри голосовых ответах отвечай максимально кратко: 1–3 коротких предложения, без длинных перечислений и простыней."
+                .to_string(),
+        );
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+fn build_system_message(settings: &Settings) -> Value {
     let now = chrono::Local::now();
     let stamp = now.format("%d.%m.%Y, %H:%M").to_string();
     let path = crate::config::resolve_runtime_path("system_prompt.txt");
@@ -1763,10 +2064,17 @@ pub fn system_message() -> Value {
     let context = std::fs::read_to_string(&context_path).unwrap_or_default();
     let mut prompt = with_user_context(prompt, &context);
 
+    if let Some(section) = personality_section(&settings.personality) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
+
     prompt.push_str("\n\n### ENVIRONMENT PASSPORT\n");
     prompt.push_str(crate::pc_control::environment_passport());
 
-    if let Some(section) = memory_prompt_section() {
+    if settings.services.memory
+        && let Some(section) = memory_prompt_section()
+    {
         prompt.push_str("\n\n");
         prompt.push_str(&section);
     }
@@ -1831,6 +2139,10 @@ impl TtsLimiter {
     fn for_request(cfg: &Config, request: &str) -> Self {
         let (max_sentences, max_chars) =
             detail_limits(request, cfg.tts_max_sentences, cfg.tts_max_chars);
+        let detail_request = max_sentences > cfg.tts_max_sentences || max_chars > cfg.tts_max_chars;
+        if cfg.app_settings.personality.voice_concise && !detail_request {
+            return Self::new(max_sentences.min(2), max_chars.min(220));
+        }
         Self::new(max_sentences, max_chars)
     }
 
@@ -1870,6 +2182,51 @@ fn detail_limits(request: &str, max_sentences: usize, max_chars: usize) -> (usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scenario_helpers_match_triggers_and_map_actions() {
+        assert_eq!(normalize_trigger("  Режим   работы! "), "режим работы");
+        let volume = crate::config::ScenarioAction {
+            kind: "set_volume".to_string(),
+            value: "30".to_string(),
+        };
+        let (tool, args) = scenario_action_call(&volume).expect("volume action");
+        assert_eq!(tool, "audio_output");
+        assert_eq!(args["action"], "volume");
+        assert_eq!(args["value"], 30);
+
+        let close = crate::config::ScenarioAction {
+            kind: "close_windows".to_string(),
+            value: "".to_string(),
+        };
+        let (tool, args) = scenario_action_call(&close).expect("close action");
+        assert_eq!(tool, "window_control");
+        assert_eq!(args["action"], "minimize_all");
+
+        let empty = crate::config::ScenarioAction {
+            kind: "open_app".to_string(),
+            value: "".to_string(),
+        };
+        assert!(scenario_action_call(&empty).is_none());
+    }
+
+    #[test]
+    fn personality_presets_and_voice_concise_sections() {
+        let jarvis = PersonalitySettings {
+            preset: "jarvis".to_string(),
+            ..Default::default()
+        };
+        assert!(personality_section(&jarvis).unwrap().contains("JARVIS"));
+
+        let custom = PersonalitySettings {
+            preset: "custom".to_string(),
+            custom_prompt: "Будь краток и точен.".to_string(),
+            voice_concise: true,
+        };
+        let section = personality_section(&custom).unwrap();
+        assert!(section.contains("Будь краток и точен."));
+        assert!(section.contains("КРАТКОСТЬ В ГОЛОСЕ"));
+    }
 
     #[test]
     fn live_barge_fallback_reason_is_informative() {
@@ -1955,6 +2312,7 @@ mod tests {
         let transcript = EngineEvent::Transcript {
             text: "hello".to_string(),
             source: TranscriptSource::Voice,
+            attachments: Vec::new(),
         };
         let value = serde_json::to_value(&transcript).unwrap();
         assert_eq!(value["type"], "transcript");
@@ -1982,6 +2340,7 @@ mod tests {
             sources: vec![SourceLink {
                 title: "Example".to_string(),
                 url: "https://example.com".to_string(),
+                snippet: String::new(),
             }],
         };
         let value = serde_json::to_value(&tool).unwrap();
@@ -2097,6 +2456,7 @@ mod tests {
         let command = EngineCommand::SubmitText {
             text: "hi".to_string(),
             speak: false,
+            attachments: Vec::new(),
         };
         let value = serde_json::to_value(&command).unwrap();
         assert_eq!(value["type"], "submit_text");

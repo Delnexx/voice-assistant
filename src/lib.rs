@@ -6,6 +6,7 @@ pub mod android_dj;
 pub mod audio;
 pub mod audio_output;
 pub mod config;
+pub mod confirm;
 pub mod engine;
 pub mod llm;
 pub mod mcp;
@@ -22,4 +23,6 @@ pub mod windows_media;
 
 pub use audio_output::AudioDevice;
 pub use config::{BargeMode, Config};
-pub use engine::{AssistantState, EngineCommand, EngineEvent, EngineHandle, JarvisEngine};
+pub use engine::{
+    AssistantState, ChatAttachment, EngineCommand, EngineEvent, EngineHandle, JarvisEngine,
+};

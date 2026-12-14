@@ -89,13 +89,15 @@ void main() {
   float angle = atan(uv.y, uv.x);
 
   // Organic silhouette deformation: calm idle, attentive listening, voice waves.
+  // All angular terms are periodic so the silhouette stays seamless at atan's ±PI cut.
   float idleRipple = 0.005 * sin(angle * 3.0 + t * 0.55) + 0.0035 * sin(angle * 5.0 - t * 0.4);
-  float listenRipple = (0.010 + energy * 0.048) * sin(
-    angle * 6.0 - t * 2.8 + noise3(vec3(angle * 1.8, t * 0.55, 0.4)) * 3.0
+  float listenNoise = noise3(vec3(cos(angle) * 1.6, sin(angle) * 1.6, t * 0.55));
+  float listenRipple = (0.008 + energy * 0.040) * sin(
+    angle * 6.0 - t * 2.8 + listenNoise * 3.0
   );
   float speakA = sin(angle * 5.0 + t * 4.2 + sin(angle * 2.0 - t * 1.3) * 1.2);
   float speakB = sin(angle * 8.0 - t * 3.1 + 1.7);
-  float speakRipple = (0.008 + energy * 0.06) * (0.65 * speakA + 0.35 * speakB);
+  float speakRipple = (0.008 + energy * 0.055) * (0.65 * speakA + 0.35 * speakB);
   float thinkRipple = (0.008 + energy * 0.02) * sin(angle * 4.0 + t * 1.6);
   float shape = idleRipple + listen * listenRipple + speak * speakRipple + think * thinkRipple;
   shape *= 1.0 - mute * 0.85;
@@ -110,10 +112,12 @@ void main() {
   accent = mix(accent, vec3(0.58, 0.63, 0.71), mute * 0.85);
 
   float haloFalloff = exp(-max(r - R, 0.0) * 7.6);
-  float haloBase = 0.10 + 0.035 * breathe + listen * (0.10 + energy * 0.14)
-    + speak * (0.10 + 0.16 * u_pulse + energy * 0.12) + think * 0.08;
+  // Fade the halo to exact zero before the quad boundary so the canvas square never shows.
+  float edgeFade = 1.0 - smoothstep(0.325, 0.47, r);
+  float haloBase = 0.10 + 0.035 * breathe + listen * (0.08 + energy * 0.12)
+    + speak * (0.08 + 0.14 * u_pulse + energy * 0.10) + think * 0.08;
   haloBase *= 1.0 - mute * 0.55;
-  float haloAlpha = clamp(haloBase * haloFalloff, 0.0, 0.72);
+  float haloAlpha = clamp(haloBase * haloFalloff * edgeFade, 0.0, 0.6);
 
   float aa = 1.6 / min(u_res.x, u_res.y);
   float edge = smoothstep(R + aa, R - aa * 1.5, r);
