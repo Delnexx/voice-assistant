@@ -77,12 +77,15 @@ pub struct TurnCallbacks<'a> {
     /// Raw streaming text deltas for immediate UI display (before sentence
     /// splitting/TTS).
     pub on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    /// Human-readable current phase (label, detail) of the model/tool loop.
+    pub on_status: &'a (dyn Fn(&str, &str) + Send + Sync),
     pub on_tool_started: &'a (dyn Fn(&str, &str) + Send + Sync),
     pub on_tool_finished: &'a (dyn Fn(&str, &str, &[tools::SourceLink]) + Send + Sync),
 }
 
 fn noop_sentence(_: &str) {}
 fn noop_delta(_: &str) {}
+fn noop_status(_: &str, _: &str) {}
 fn noop_tool_started(_: &str, _: &str) {}
 fn noop_tool_finished(_: &str, _: &str, _: &[tools::SourceLink]) {}
 
@@ -110,6 +113,7 @@ impl TurnCallbacks<'static> {
         TurnCallbacks {
             on_sentence: &noop_sentence,
             on_delta: &noop_delta,
+            on_status: &noop_status,
             on_tool_started: &noop_tool_started,
             on_tool_finished: &noop_tool_finished,
         }
@@ -270,6 +274,7 @@ pub async fn run_turn(
     let callbacks = TurnCallbacks {
         on_sentence: say,
         on_delta: &noop_delta,
+        on_status: &noop_status,
         on_tool_started: &noop_tool_started,
         on_tool_finished: &noop_tool_finished,
     };
@@ -549,6 +554,8 @@ pub async fn run_turn_with_metrics(
 ) -> (Result<String>, LlmTurnMetrics) {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tool_notes: Vec<String> = Vec::new();
+    let mut search_results_count = 0usize;
+    let user_request = last_user_text(history).to_string();
     let mut metrics = LlmTurnMetrics::default();
     let action_request = looks_like_action_request(last_user_text(history));
     let mut corrective_pending = false;
@@ -562,6 +569,25 @@ pub async fn run_turn_with_metrics(
         }
         let mode = round_mode(round);
         let final_round = mode == ToolMode::None;
+        let (status_label, status_detail) = if round == 0 {
+            ("Думаю", "Понимаю запрос…")
+        } else {
+            let used_information_tools = tool_notes.iter().any(|note| {
+                note.starts_with("web_search")
+                    || note.starts_with("fetch_page")
+                    || note.starts_with("get_weather")
+                    || note.starts_with("see_screen")
+            });
+            if used_information_tools {
+                (
+                    "Анализирую результаты",
+                    "Изучаю найденные источники и формирую ответ…",
+                )
+            } else {
+                ("Обрабатываю результат", "Формирую ответ…")
+            }
+        };
+        (callbacks.on_status)(status_label, status_detail);
         if final_round {
             // Some models return an empty message when tools are forbidden but
             // the history ends with tool results. Ask for the summary directly.
@@ -667,14 +693,30 @@ pub async fn run_turn_with_metrics(
                 return (Err(anyhow::anyhow!("interrupted")), metrics);
             }
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
-            let result = if seen.insert(key) {
+            let result = if call.name == "web_search" && search_results_count >= 1 {
+                // Avoid spending another full model round + search timeout when
+                // results are already available in this turn.
+                "Поиск уже выполнен в этом ходе и дал достаточно источников. Используй уже полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string()
+            } else if seen.insert(key) {
                 (callbacks.on_tool_started)(
                     &call.name,
                     &tool_started_detail(&call.name, &call.args),
                 );
+                let call_args = if call.name == "web_search" {
+                    let mut value: Value =
+                        serde_json::from_str(&call.args).unwrap_or_else(|_| json!({}));
+                    if let Some(map) = value.as_object_mut()
+                        && !map.contains_key("user_query")
+                    {
+                        map.insert("user_query".to_string(), json!(user_request));
+                    }
+                    serde_json::to_string(&value).unwrap_or_else(|_| call.args.clone())
+                } else {
+                    call.args.clone()
+                };
                 let outcome = match cancellable(
                     interrupted,
-                    tools::execute_timed(client, cfg, &call.name, &call.args),
+                    tools::execute_timed(client, cfg, &call.name, &call_args),
                 )
                 .await
                 {
@@ -721,6 +763,13 @@ pub async fn run_turn_with_metrics(
                     && call_starts_media(&call.name, &call.args)
                 {
                     metrics.started_media = true;
+                }
+                if call.name == "web_search"
+                    && !outcome.output.starts_with("Поиск не дал")
+                    && !outcome.output.starts_with("Ошибка инструмента")
+                {
+                    search_results_count =
+                        search_results_count.saturating_add(outcome.sources.len().max(1));
                 }
                 outcome.output
             } else {

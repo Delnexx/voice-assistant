@@ -137,17 +137,33 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 - **Wigolo web search** (`KnockOutEZ/wigolo`, local-first, no API keys): in
   `auto` mode JARVIS calls a running loopback Wigolo daemon (`WIGOLO_URL`) or
   the local/npx-cached `wigolo` CLI (`WIGOLO_BIN` override, fallback
-  `npx -y wigolo@0.4.0`) before Tavily/Bright Data/DuckDuckGo. Search results
-  are normalized to `N. Title - URL` with snippets; source extraction accepts
-  ASCII/Unicode dashes so results from every provider are shown. Direct-engine
-  fallback races DuckDuckGo and Bing instead of waiting on both and never drops
-  every result through relevance filtering. Live search tests:
+  `npx -y wigolo@0.4.0`) before Tavily/Bright Data/DuckDuckGo. Loopback daemon
+  probes are capped at 200 ms so a dead port never stalls search. Search
+  results are normalized to `N. Title - URL` with snippets; source extraction
+  accepts ASCII/Unicode dashes so results from every provider are shown.
+  Direct-engine fallback races DuckDuckGo and Bing instead of waiting on both
+  and Wikipedia keeps strict relevance filtering. Only one successful
+  `web_search` result set is used per turn; a repeated search call is skipped
+  with a reminder to answer from the data already found. Live search tests:
   `cargo test --release wigolo_http_search_parses_daemon_response` and the
   ignored live checks `cargo test --release wigolo_cli_live_search_smoke -- --ignored`.
-- **Streaming UI:** raw model deltas (`AssistantDelta`) are streamed to the UI
-  immediately, so the answer appears token-by-token instead of waiting for TTS
-  playback; search queries, tool steps and source cards stay under the answer
-  and are persisted in chat history.
+- **GitHub-aware research:** for version/changelog/release/fork/GitHub queries
+  `web_search` also searches GitHub repositories (using the model's query plus
+  the original user request so project names like "водка"/vodka are preserved),
+  fetches the matching release notes (`GITHUB_TOKEN`/`GH_TOKEN` optional for
+  higher rate limits), and returns the official release body first. An
+  authoritative matching GitHub release short-circuits slower auxiliary
+  engines, so changelog requests resolve in ~1.4 s instead of timing out.
+  Ignored live check: `cargo test --release github_search_live_smoke -- --ignored`.
+- **Streaming UI:** raw model deltas (`AssistantDelta`) and explicit phase
+  events (`Status`: thinking, searching, reading a page, analyzing sources,
+  generating an answer, running a scenario) are streamed to the UI
+  immediately. The dialogue shows the active phase, tool summary and elapsed
+  seconds (with a slow-response hint after 12 s) instead of blank dots, renders
+  the answer token-by-token while TTS is still working, shows search/source
+  trace and source cards with snippets under the final answer, and appends
+  clear system error bubbles when a turn fails. Replacing a stalled turn no
+  longer adds an empty «Ответ прерван.» bubble.
 - Voice scenarios stored in settings run directly before the LLM: a trigger
   phrase executes an ordered chain of actions (open app/site, set volume,
   switch output device, close/minimize windows, run command).
@@ -734,6 +750,7 @@ sentences when available.
 | `ADB_SERIAL` | empty | Device serial for ADB. |
 | `WIGOLO_URL` | `http://127.0.0.1:3333` | Optional running Wigolo REST daemon URL; tried before the CLI. |
 | `WIGOLO_BIN` | empty | Optional path to Wigolo CLI binary/script; otherwise local/npx-cached install or `npx -y wigolo@0.4.0` is used. |
+| `GITHUB_TOKEN` / `GH_TOKEN` | empty | Optional GitHub token for release/changelog lookups; raises GitHub API rate limits without being logged. |
 | `TAVILY_API_KEY` | empty | Optional Tavily search key; when set, Tavily is tried before Bright Data. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_ZONE` | `serp_api1` | Bright Data zone. |

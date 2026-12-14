@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,7 +72,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information: news, prices, patches, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. For GitHub repositories, issues, releases and README pages include site:github.com or the repository name; prefer official docs and GitHub for technical questions. Distinguish hardware builds from unofficial ports when the user asks about them.",
+                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first — prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query; use fetch_page only for a specific authoritative URL when snippets are insufficient.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -367,7 +368,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_url",
-                "description": "Open an http/https URL in the default browser.",
+                "description": "Open an http/https URL in the user's default browser. Use ONLY when the user explicitly asks to open a site or page. Never use open_url to search, verify facts, or show source links — use web_search/fetch_page for research.",
                 "parameters": {
                     "type": "object",
                     "properties": {"url": {"type": "string"}},
@@ -425,7 +426,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "fetch_page",
-                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when search snippets are not enough and the user needs the actual page content.",
+                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when a specific authoritative page (official GitHub release/changelog, docs, article) is needed to answer accurately; do not open browser tabs for this.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -641,7 +642,15 @@ pub async fn execute_timed(
     }
 
     let result = match name {
-        "web_search" => web_search(client, cfg, args["query"].as_str().unwrap_or("")).await,
+        "web_search" => {
+            web_search_with_context(
+                client,
+                cfg,
+                args["query"].as_str().unwrap_or(""),
+                args["user_query"].as_str().unwrap_or(""),
+            )
+            .await
+        }
         "open_app" => open_app(cfg, args["name"].as_str().unwrap_or("")).await,
         "window_control" => {
             window_control(
@@ -1171,10 +1180,10 @@ async fn wigolo_search_cli(cfg: &Config, query: &str) -> Result<Vec<String>> {
     let child = command
         .spawn()
         .with_context(|| format!("не удалось запустить wigolo ({program})"))?;
-    let output = match tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await
+    let output = match tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await
     {
         Ok(result) => result.context("wigolo: ошибка процесса")?,
-        Err(_) => anyhow::bail!("wigolo: таймаут 20 с"),
+        Err(_) => anyhow::bail!("wigolo: таймаут 15 с"),
     };
     let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1195,8 +1204,32 @@ async fn wigolo_search_cli(cfg: &Config, query: &str) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+async fn wigolo_daemon_reachable(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return false;
+    }
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 async fn wigolo_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Result<Vec<String>> {
-    if !cfg.wigolo_url.trim().is_empty() {
+    // Never block on a dead loopback port: probe quickly before POSTing.
+    if !cfg.wigolo_url.trim().is_empty() && wigolo_daemon_reachable(&cfg.wigolo_url).await {
         match wigolo_search_http(client, &cfg.wigolo_url, query).await {
             Ok(lines) if !lines.is_empty() => return Ok(lines),
             Ok(_) => {}
@@ -1370,16 +1403,500 @@ fn has_version(query: &str) -> bool {
         .is_match(query)
 }
 
+fn github_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn looks_like_github_query(query: &str) -> bool {
+    let lower = query.to_lowercase().replace('ё', "е");
+    const HINTS: &[&str] = &[
+        "github",
+        "гитхаб",
+        "релиз",
+        "release notes",
+        "changelog",
+        "change log",
+        "change-log",
+        "что нового",
+        "обнов",
+        "сборк",
+        "форк",
+        "верси",
+        "version",
+    ];
+    if HINTS.iter().any(|hint| lower.contains(hint)) {
+        return true;
+    }
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    VERSION
+        .get_or_init(|| Regex::new(r"\b(?:\d{1,3}\.\d{1,3}(?:\.\d{1,3})?|0\d{2})\b").unwrap())
+        .is_match(query)
+}
+
+fn github_explicit(query: &str) -> bool {
+    let lower = query.to_lowercase().replace('ё', "е");
+    [
+        "github",
+        "гитхаб",
+        "репозитор",
+        "changelog",
+        "change log",
+        "change-log",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+}
+
+fn github_version_tokens(query: &str) -> Vec<String> {
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    let regex = VERSION.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^\d])v?(\d{1,3}(?:\.\d{1,3}){1,3})(?:[^\d]|$)").unwrap()
+    });
+    let mut versions: Vec<String> = regex
+        .captures_iter(query)
+        .map(|capture| capture[1].to_string())
+        .collect();
+    // Spoken/Cyrillic "ноль семь три" or "073" should still match v0.7.3.
+    for token in query.split(|ch: char| !ch.is_alphanumeric()) {
+        if token.len() == 3
+            && token.starts_with('0')
+            && token.chars().all(|ch| ch.is_ascii_digit())
+            && !versions.iter().any(|known| version_digits(known) == token)
+        {
+            versions.push(token.to_string());
+        }
+    }
+    versions
+}
+
+fn version_digits(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_ascii_digit()).collect()
+}
+
+fn release_matches_version(release: &Value, versions: &[String]) -> bool {
+    if versions.is_empty() {
+        return false;
+    }
+    let haystack = format!(
+        "{} {}",
+        release["tag_name"].as_str().unwrap_or(""),
+        release["name"].as_str().unwrap_or("")
+    )
+    .to_lowercase();
+    let haystack_digits = version_digits(&haystack);
+    versions.iter().any(|version| {
+        let lower = version.to_lowercase();
+        let digits = version_digits(&lower);
+        haystack.contains(&lower)
+            || (!digits.is_empty() && digits.len() >= 2 && haystack_digits.contains(&digits))
+    })
+}
+
+fn clean_release_body(body: &str) -> String {
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    static COMMENTS: OnceLock<Regex> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| Regex::new(r"!\[[^\]]*\]\([^)]*\)").unwrap());
+    let comments = COMMENTS.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let stripped = comments.replace_all(body, "");
+    let stripped = image.replace_all(&stripped, "");
+    let mut lines = Vec::new();
+    let mut blank_run = 0;
+    for line in stripped.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        lines.push(trimmed);
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn github_terms(query: &str) -> (Vec<String>, Vec<String>) {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "about", "what", "which", "when", "where", "who", "how",
+        "why", "is", "are", "was", "were", "from", "this", "that", "please", "tell", "show",
+        "find", "latest", "new", "current", "now",
+    ];
+    const PREFIX_STOP: &[&str] = &[
+        "obnov", "sbork", "fork", "versi", "rasskazh", "naidi", "pokazh", "podskazh", "uznai",
+        "sdelai", "pomogi", "what", "kako", "kakie", "chto", "gde", "kogda", "pochemu", "zachem",
+        "pro", "dlya", "cherez", "posle", "perv", "otvet", "kratko", "korotko", "podrob", "punkt",
+        "spisk", "uchti", "tolko", "imenno", "nuzhno", "mozhno", "davai", "pozhalu", "seichas",
+        "teper", "prosto", "snachala", "potom", "eshche", "eshe", "vot", "tam", "tut", "tak",
+        "vse", "vsyo",
+    ];
+    const BROAD: &[&str] = &[
+        "gta",
+        "gta5",
+        "gta6",
+        "pc",
+        "windows",
+        "linux",
+        "android",
+        "ios",
+        "mod",
+        "mods",
+        "game",
+        "games",
+        "port",
+        "ports",
+        "launcher",
+        "changelog",
+        "change",
+        "log",
+        "logs",
+        "release",
+        "releases",
+        "notes",
+        "note",
+        "patch",
+        "patches",
+        "update",
+        "updated",
+        "updates",
+        "version",
+        "versions",
+        "github",
+        "repo",
+        "build",
+        "builds",
+        "hotfix",
+        "fix",
+        "fixes",
+        "driver",
+        "drivers",
+        "beta",
+        "alpha",
+        "download",
+        "install",
+        "guide",
+        "news",
+        "fps",
+        "dlss",
+        "new",
+    ];
+    let prefix_stop = |token: &str| PREFIX_STOP.iter().any(|prefix| token.starts_with(prefix));
+    let normalized = query.to_lowercase().replace('ё', "е");
+    let mut all = Vec::new();
+    let mut notable = Vec::new();
+    for raw in normalized.split(|ch: char| !ch.is_alphanumeric() && ch != '.') {
+        let token = raw.trim_matches('.');
+        if token.chars().count() < 2 {
+            continue;
+        }
+        if token.contains('.') && token.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+            continue;
+        }
+        if STOP.contains(&token)
+            || prefix_stop(token)
+            || BROAD.contains(&token)
+            || token.chars().all(|ch| ch.is_ascii_digit())
+        {
+            continue;
+        }
+        let latin = pc_control::transliterate_ru(token);
+        let latin = latin.trim().trim_matches('.').to_string();
+        if latin.chars().count() < 2
+            || STOP.contains(&latin.as_str())
+            || prefix_stop(&latin)
+            || BROAD.contains(&latin.as_str())
+            || latin.chars().all(|ch| ch.is_ascii_digit())
+        {
+            continue;
+        }
+        if !all.contains(&latin) {
+            all.push(latin.clone());
+        }
+        if token.chars().count() >= 3
+            && !BROAD.contains(&token)
+            && !BROAD.contains(&latin.as_str())
+            && !notable.contains(&latin)
+        {
+            notable.push(latin);
+        }
+    }
+    (all, notable)
+}
+
+async fn github_json(
+    client: &reqwest::Client,
+    cfg: &Config,
+    url: &str,
+    ttl: Duration,
+) -> Option<Value> {
+    if let Ok(cache) = github_cache().lock()
+        && let Some((at, value)) = cache.get(url)
+        && at.elapsed() < ttl
+    {
+        return Some(value.clone());
+    }
+    let mut request = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(Duration::from_secs(5));
+    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
+        && !token.trim().is_empty()
+    {
+        request = request.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", token.trim()),
+        );
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        if cfg.debug {
+            eprintln!("github: HTTP {} for {url}", response.status());
+        }
+        return None;
+    }
+    let value: Value = response.json().await.ok()?;
+    if let Ok(mut cache) = github_cache().lock() {
+        cache.insert(url.to_string(), (Instant::now(), value.clone()));
+    }
+    Some(value)
+}
+
+fn github_search_url(query: &str, sort: Option<&str>, per_page: u8) -> String {
+    let mut url = format!(
+        "https://api.github.com/search/repositories?q={}&per_page={per_page}",
+        urlencoding::encode(query)
+    );
+    if let Some(sort) = sort {
+        url.push_str("&sort=");
+        url.push_str(sort);
+        url.push_str("&order=desc");
+    }
+    url
+}
+
+fn format_github_release(repo: &str, release: &Value) -> String {
+    let tag = release["tag_name"].as_str().unwrap_or("").trim();
+    let name = release["name"].as_str().unwrap_or("").trim();
+    let url = release["html_url"].as_str().unwrap_or("").trim();
+    let published: String = release["published_at"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect();
+    let body = clean_release_body(release["body"].as_str().unwrap_or(""));
+    let label = if name.is_empty() {
+        tag.to_string()
+    } else if tag.is_empty() || name.to_lowercase().contains(&tag.to_lowercase()) {
+        name.to_string()
+    } else {
+        format!("{name} ({tag})")
+    };
+    let suffix = if published.is_empty() {
+        String::new()
+    } else {
+        format!(" ({published})")
+    };
+    let mut out = format!("GitHub Release · {repo} · {label}{suffix} - {url}\n");
+    let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !flat.is_empty() {
+        out.push_str("   ");
+        out.push_str(&truncate(&flat, 240));
+        out.push('\n');
+    }
+    let chunk: String = body.chars().take(2200).collect();
+    for line in chunk.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// GitHub-aware research helper for release/changelog/version queries.
+/// Searches repositories, follows the best matching release notes (by version
+/// when present) and returns prompt-ready lines with authoritative bodies.
+async fn github_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Option<Vec<String>> {
+    if !looks_like_github_query(query) {
+        return None;
+    }
+    let (all, notable) = github_terms(query);
+    if all.is_empty() {
+        return None;
+    }
+    let full_query = all.join(" ");
+    let full_url = github_search_url(&full_query, None, 5);
+    let fallback_url = (!notable.is_empty() && notable.join(" ") != full_query)
+        .then(|| github_search_url(&format!("{} in:name", notable.join(" ")), Some("stars"), 3));
+    let (full_result, fallback_result) = tokio::join!(
+        github_json(client, cfg, &full_url, Duration::from_secs(300)),
+        async {
+            match fallback_url.as_deref() {
+                Some(url) => github_json(client, cfg, url, Duration::from_secs(300)).await,
+                None => None,
+            }
+        }
+    );
+    struct Repo {
+        score: u64,
+        full_name: String,
+        description: String,
+        html_url: String,
+    }
+    let mut repos: Vec<Repo> = Vec::new();
+    let mut seen = HashSet::new();
+    for value in [fallback_result, full_result].into_iter().flatten() {
+        let Some(items) = value["items"].as_array() else {
+            continue;
+        };
+        for item in items {
+            let full_name = item["full_name"].as_str().unwrap_or("").trim().to_string();
+            if full_name.is_empty() || !seen.insert(full_name.clone()) {
+                continue;
+            }
+            let stars = item["stargazers_count"].as_u64().unwrap_or(0);
+            let repo_name = full_name.split('/').nth(1).unwrap_or("").to_lowercase();
+            let name_match = notable.iter().any(|token| {
+                repo_name == *token
+                    || repo_name.starts_with(&format!("{token}-"))
+                    || repo_name.ends_with(&format!("-{token}"))
+                    || repo_name.contains(token)
+            });
+            let score = (name_match as u64) * 1_000_000 + stars.min(1_000_000);
+            repos.push(Repo {
+                score,
+                full_name,
+                description: item["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                html_url: item["html_url"].as_str().unwrap_or("").trim().to_string(),
+            });
+        }
+    }
+    if repos.is_empty() {
+        return None;
+    }
+    repos.sort_by_key(|repo| std::cmp::Reverse(repo.score));
+    repos.truncate(3);
+
+    // Fetch releases for the two best repos in parallel.
+    let release_urls: Vec<String> = repos
+        .iter()
+        .take(2)
+        .map(|repo| {
+            format!(
+                "https://api.github.com/repos/{}/releases?per_page=10",
+                repo.full_name
+            )
+        })
+        .collect();
+    let releases_future = join_all(
+        release_urls
+            .iter()
+            .map(|url| github_json(client, cfg, url, Duration::from_secs(600))),
+    );
+    let release_values = tokio::time::timeout(Duration::from_secs(10), releases_future)
+        .await
+        .unwrap_or_default();
+
+    let versions = github_version_tokens(query);
+    let mut matching = Vec::new();
+    let mut latest = Vec::new();
+    for (repo, value) in repos.iter().take(2).zip(release_values) {
+        let Some(items) = value.and_then(|value| value.as_array().cloned()) else {
+            continue;
+        };
+        if items.is_empty() {
+            continue;
+        }
+        if let Some(release) = items
+            .iter()
+            .find(|release| release_matches_version(release, &versions))
+        {
+            matching.push(format_github_release(&repo.full_name, release));
+        } else if let Some(release) = items.first() {
+            latest.push(format_github_release(&repo.full_name, release));
+        }
+    }
+    let mut entries = if !matching.is_empty() {
+        matching
+    } else if !versions.is_empty() {
+        // A specific version was requested but no release matched it; do not
+        // substitute a different (latest) release as if it were the answer.
+        return None;
+    } else {
+        latest
+    };
+    if entries.is_empty() && versions.is_empty() {
+        for repo in repos.iter().take(3) {
+            let description = repo
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut line = format!("{} - {}", repo.full_name, repo.html_url);
+            if !description.is_empty() {
+                line.push_str("\n   ");
+                line.push_str(&truncate(&description, 220));
+            }
+            entries.push(line);
+        }
+    }
+    entries.truncate(3);
+    let has_release = entries.iter().any(|entry| entry.contains("GitHub Release"));
+    let mut numbered: Vec<String> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| format!("{}. {}", index + 1, entry))
+        .collect();
+    if has_release {
+        numbered.push(
+            "Примечание: полный текст GitHub Release уже передан выше — не вызывай fetch_page или open_url для этого URL."
+                .to_string(),
+        );
+    }
+    Some(numbered)
+}
+
+#[cfg(test)]
 async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Result<String> {
+    web_search_with_context(client, cfg, query, "").await
+}
+
+async fn web_search_with_context(
+    client: &reqwest::Client,
+    cfg: &Config,
+    query: &str,
+    user_query: &str,
+) -> Result<String> {
     if query.trim().is_empty() {
         anyhow::bail!("empty query");
     }
 
     let normalized = normalize_query(query);
     let query = normalized.as_str();
+    let github_query = if user_query.trim().is_empty() {
+        query.to_string()
+    } else {
+        format!("{} {}", query, user_query.trim())
+    };
 
+    let cache_key = if user_query.trim().is_empty() {
+        query.to_string()
+    } else {
+        format!("{query} || {}", user_query.trim())
+    };
     if let Ok(cache) = cache().lock() {
-        if let Some((at, value)) = cache.get(query) {
+        if let Some((at, value)) = cache.get(&cache_key) {
             if at.elapsed() < Duration::from_secs(300) {
                 return Ok(value.clone());
             }
@@ -1389,26 +1906,64 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
     let search_mode = cfg.app_settings.services.search_mode.as_str();
     let cache_and_return = |result: String| -> Result<String> {
         if let Ok(mut cache) = cache().lock() {
-            cache.insert(query.to_string(), (Instant::now(), result.clone()));
+            cache.insert(cache_key.clone(), (Instant::now(), result.clone()));
         }
         Ok(result)
     };
 
+    let github_needed = looks_like_github_query(&github_query);
+    let mut github_lines: Vec<String> = Vec::new();
+
     // Wigolo runs on the user's machine, fans out to many engines in parallel
     // and needs no API key. It is the preferred backend in auto/wigolo modes.
+    // For version/changelog/GitHub queries, authoritative GitHub release notes
+    // are fetched first and short-circuit the slower search engines.
     if matches!(search_mode, "auto" | "wigolo") {
-        match tokio::time::timeout(Duration::from_secs(18), wigolo_search(client, cfg, query)).await
-        {
-            Ok(Ok(found)) if !found.is_empty() => {
-                return cache_and_return(found.join("\n"));
+        if github_needed {
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                github_search(client, cfg, &github_query),
+            )
+            .await
+            {
+                Ok(Some(found)) => {
+                    let has_release = found.iter().any(|line| line.contains("GitHub Release"));
+                    let strict_version = !github_version_tokens(&github_query).is_empty();
+                    if has_release && (strict_version || github_explicit(&github_query)) {
+                        return cache_and_return(found.join("\n"));
+                    }
+                    github_lines = found;
+                }
+                Ok(None) => {}
+                Err(_) => eprintln!("github: таймаут, продолжаю без GitHub"),
             }
-            Ok(Ok(_)) => {}
+        }
+        let mut found_wigolo = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(12), wigolo_search(client, cfg, query)).await
+        {
+            Ok(Ok(found)) => found_wigolo = found,
             Ok(Err(err)) => {
                 if cfg.debug {
                     eprintln!("wigolo: {err}");
                 }
             }
-            Err(_) => eprintln!("wigolo: таймаут 18 с, переключаюсь на резервный поиск"),
+            Err(_) => eprintln!("wigolo: таймаут, переключаюсь на резервный поиск"),
+        }
+        if !github_lines.is_empty() || !found_wigolo.is_empty() {
+            let mut combined = github_lines.clone();
+            combined.extend(found_wigolo);
+            return cache_and_return(combined.join("\n"));
+        }
+    }
+
+    if github_needed && github_lines.is_empty() {
+        if let Ok(Some(found)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            github_search(client, cfg, &github_query),
+        )
+        .await
+        {
+            github_lines = found;
         }
     }
 
@@ -1457,7 +2012,7 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
     .iter()
     .any(|word| lower.contains(word));
 
-    let mut lines = Vec::new();
+    let mut lines = github_lines;
 
     // News queries go to Google News first, everything else races the two
     // general engines and takes whichever returns useful results first.
@@ -1489,16 +2044,17 @@ async fn web_search(client: &reqwest::Client, cfg: &Config, query: &str) -> Resu
     }
 
     // Wikipedia only for encyclopedic questions: for game patches it happily
-    // returns things like "Корсаков (город)".
+    // returns things like "Корсаков (город)", so keep the strict relevance
+    // filter here instead of falling back to unrelated articles.
     if lines.is_empty() && !skip_wiki && !newsy {
         if let Ok(Ok(found)) =
             tokio::time::timeout(Duration::from_secs(3), wikipedia_search(client, query)).await
         {
-            lines.extend(filter_or_keep(query, found));
+            lines.extend(filter_relevant(query, &found));
         }
     }
 
-    lines.truncate(5);
+    lines.truncate(8);
 
     if lines.is_empty() {
         return Ok("Поиск не дал релевантных результатов.".to_string());
@@ -3723,10 +4279,12 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_powershell_command, extract_sources, filter_or_keep, html_to_text,
-        local_playlist_track_with, playlist_hints_from_context, resolve_playlist_name_from,
-        service_tool_allowed, strip_clixml, tavily_lines, validate_http_url, web_search,
-        wigolo_lines, wigolo_search_cli, wigolo_search_http,
+        encode_powershell_command, extract_sources, filter_or_keep, format_github_release,
+        github_explicit, github_search, github_terms, github_version_tokens, html_to_text,
+        local_playlist_track_with, looks_like_github_query, playlist_hints_from_context,
+        release_matches_version, resolve_playlist_name_from, service_tool_allowed, strip_clixml,
+        tavily_lines, validate_http_url, version_digits, web_search, wigolo_lines,
+        wigolo_search_cli, wigolo_search_http,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -3874,6 +4432,84 @@ mod tests {
         assert!(!output.contains("не дал"), "search failed: {output}");
         let sources = extract_sources(&output);
         assert!(!sources.is_empty(), "no sources extracted from: {output}");
+    }
+
+    #[test]
+    fn github_query_terms_focus_on_project_and_version() {
+        let query = "Что обновилось в форке 0.7.3 водка GTA 6?";
+        assert!(looks_like_github_query(query));
+        let (all, notable) = github_terms(query);
+        assert!(all.contains(&"vodka".to_string()), "all={all:?}");
+        assert_eq!(notable, vec!["vodka".to_string()]);
+        let (_, notable_rewritten) = github_terms(
+            "Vodka GTA 6 0.7.3 update changelog Что обновилось в сборке 0.7.3 водка GTA 6? Ответь кратко по пунктам.",
+        );
+        assert_eq!(notable_rewritten, vec!["vodka".to_string()]);
+        assert_eq!(github_version_tokens(query), vec!["0.7.3".to_string()]);
+        assert!(looks_like_github_query(
+            "Что обновилось в сборке 073 водка?"
+        ));
+        assert!(github_version_tokens("сборка 073").contains(&"073".to_string()));
+        assert_eq!(version_digits("v0.7.3"), "073");
+        assert!(!looks_like_github_query("Какая сегодня погода в Москве?"));
+        assert!(!looks_like_github_query("Dota 2 patch notes"));
+        assert!(github_explicit("Vodka GTA 6 changelog"));
+    }
+
+    #[test]
+    fn github_release_matches_version_and_formats_sources() {
+        let release = json!({
+            "tag_name": "v0.7.3",
+            "name": "VODKA v0.7.3",
+            "html_url": "https://github.com/skuza-oss/vodka/releases/tag/v0.7.3",
+            "published_at": "2026-12-14T10:00:00Z",
+            "body": "## Fixes\n- Fixed RTX 40 shader\n- Improved frame pacing\n![screen](https://example.com/a.png)"
+        });
+        assert!(release_matches_version(&release, &["0.7.3".to_string()]));
+        assert!(release_matches_version(&release, &["073".to_string()]));
+        assert!(!release_matches_version(&release, &["0.7.2".to_string()]));
+        let entry = format!("1. {}", format_github_release("skuza-oss/vodka", &release));
+        assert!(entry.contains("GitHub Release · skuza-oss/vodka · VODKA v0.7.3"));
+        assert!(entry.contains("Fixed RTX 40 shader"));
+        assert!(!entry.contains("![screen]"));
+        let sources = extract_sources(&entry);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].url,
+            "https://github.com/skuza-oss/vodka/releases/tag/v0.7.3"
+        );
+        assert!(sources[0].snippet.contains("Fixes"));
+    }
+
+    #[tokio::test]
+    #[ignore = "live GitHub API: resolves skuza-oss/vodka v0.7.3 release notes"]
+    async fn github_search_live_smoke() {
+        let cfg = crate::config::Config::from_env().unwrap();
+        let client = reqwest::Client::new();
+        let lines = github_search(&client, &cfg, "Что обновилось в сборке 0.7.3 водка GTA 6?")
+            .await
+            .expect("github search failed");
+        let text = lines.join("\n");
+        assert!(text.contains("skuza-oss/vodka"), "unexpected: {text}");
+        assert!(text.contains("v0.7.3"), "unexpected: {text}");
+        assert!(text.contains("RTX 40"), "release body missing: {text}");
+        let sources = extract_sources(&text);
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.url.contains("skuza-oss/vodka/releases/tag/v0.7.3")),
+            "sources={sources:?}"
+        );
+        // The model often rewrites the query like this; the fallback repo
+        // search must still rank the official skuza-oss/vodka release first.
+        let rewritten = github_search(&client, &cfg, "Vodka GTA 6 build 0.7.3 changelog")
+            .await
+            .expect("rewritten github search failed");
+        let rewritten_text = rewritten.join("\n");
+        assert!(
+            rewritten_text.contains("GitHub Release · skuza-oss/vodka · VODKA v0.7.3"),
+            "unexpected: {rewritten_text}"
+        );
     }
 
     #[test]
