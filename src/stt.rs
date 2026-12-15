@@ -504,21 +504,6 @@ fn builtin_fixes() -> &'static [(Regex, &'static str)] {
                 "RTX",
             ),
             (Regex::new(r"(?i)\bбитк[её]рт\b").unwrap(), "биткоин"),
-            (Regex::new(r"(?i)\bgta\s+ve\b").unwrap(), "GTA VI"),
-            // "Сборки-порты" is a general phrase for unofficial PC ports; do
-            // not normalize it into "сборки ПК" (hardware builds).
-            (
-                Regex::new(r"(?i)\bсборк[а-я]*[\s-]+порт[а-я]*\b").unwrap(),
-                "сборки-порты",
-            ),
-            (
-                Regex::new(
-                    r"(?i)\bгта\s*6\b|\bгата\s*6\b|\bgta\s*6\b|\bgta\s+шесть\b|\bджетей\s+шесть\b|\bджет[-\s]?эй\s+шесть\b|\bджетэй\s+шесть\b",
-                )
-                .unwrap(),
-                "GTA 6",
-            ),
-            (Regex::new(r"(?i)\bгода\s+6\b").unwrap(), "GTA VI"),
         ]
     })
 }
@@ -559,8 +544,8 @@ fn apply_alias_rules(text: &str, rules: &[AliasFix]) -> String {
             .to_string();
     };
 
-    // Unconditional rules first so normalized context words (CNF, Larp, ...)
-    // are visible to rules that use `requires_any`.
+    // Unconditional rules first so normalized context words are visible to
+    // rules that use `requires_any`.
     for rule in rules.iter().filter(|rule| rule.requires_any.is_empty()) {
         apply(&mut out, rule);
     }
@@ -800,19 +785,12 @@ mod tests {
             "на RTX пять тысяч девяносто"
         );
         assert_eq!(apply_builtin_fixes("винда и RTX 5090"), "винда и RTX 5090");
-        assert_eq!(
-            apply_builtin_fixes("какие сборки порты для гта 6"),
-            "какие сборки-порты для GTA 6"
-        );
     }
 
     #[test]
-    fn personal_names_are_not_built_in() {
-        assert_eq!(
-            apply_builtin_fixes("Бэдгерд и Роллс Ройс"),
-            "Бэдгерд и Роллс Ройс"
-        );
-        assert_eq!(apply_builtin_fixes("гонсулат"), "гонсулат");
+    fn personal_aliases_are_not_built_in() {
+        assert_eq!(apply_builtin_fixes("Тестовое Имя"), "Тестовое Имя");
+        assert_eq!(apply_builtin_fixes("абракадабра"), "абракадабра");
     }
 
     #[test]

@@ -2642,7 +2642,7 @@ mod tests {
         assert!(is_filler_command("ну"));
         assert!(!is_filler_command("Да."));
         assert!(!is_filler_command("Дальше"));
-        assert!(!is_filler_command("Открой папку GTA 6"));
+        assert!(!is_filler_command("Открой папку Проект"));
     }
 
     #[test]

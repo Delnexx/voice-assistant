@@ -218,7 +218,7 @@ pub fn schema() -> Value {
                         "brief": {"type": "string", "description": "The user's request, mood, genre, or occasion"},
                         "mode": {"type": "string", "enum": ["auto", "artist", "mood"], "description": "artist when one or more artists are named; mood/auto for a curated brief without named artists"},
                         "artist": {"type": "string", "description": "Artist name when a single artist is named (kept for compatibility; may be comma/и separated)"},
-                        "artists": {"type": "array", "items": {"type": "string"}, "description": "One or more exact Spotify artist names for an artist-only set or mix, e.g. ['Badcurt','MORGENSHTERN']; REQUIRED with mode=artist when several artists are named"},
+                        "artists": {"type": "array", "items": {"type": "string"}, "description": "One or more exact Spotify artist names for an artist-only set or mix, e.g. ['Artist One','Artist Two']; REQUIRED with mode=artist when several artists are named"},
                         "candidates": {"type": "array", "items": {"type": "string"}, "description": "Only for mood/auto sets without named artists: 10-20 real tracks 'Artist - Title' that fit the brief; ignored when artists are given"},
                         "count": {"type": "integer", "description": "Number of tracks, 3-50; default 12"},
                         "shuffle": {"type": "boolean", "description": "Shuffle the resulting set; default true"},
@@ -1587,9 +1587,6 @@ fn github_terms(query: &str) -> (Vec<String>, Vec<String>) {
         "vse", "vsyo",
     ];
     const BROAD: &[&str] = &[
-        "gta",
-        "gta5",
-        "gta6",
         "pc",
         "windows",
         "linux",
@@ -4761,79 +4758,74 @@ mod tests {
 
     #[test]
     fn github_query_terms_focus_on_project_and_version() {
-        let query = "Что обновилось в форке 0.7.3 водка GTA 6?";
+        let query = "Что обновилось в форке 0.7.3 widget?";
         assert!(looks_like_github_query(query));
         let (all, notable) = github_terms(query);
-        assert!(all.contains(&"vodka".to_string()), "all={all:?}");
-        assert_eq!(notable, vec!["vodka".to_string()]);
+        assert!(all.contains(&"widget".to_string()), "all={all:?}");
+        assert_eq!(notable, vec!["widget".to_string()]);
         let (_, notable_rewritten) = github_terms(
-            "Vodka GTA 6 0.7.3 update changelog Что обновилось в сборке 0.7.3 водка GTA 6? Ответь кратко по пунктам.",
+            "Widget 0.7.3 update changelog Что обновилось в сборке 0.7.3 widget? Ответь кратко по пунктам.",
         );
-        assert_eq!(notable_rewritten, vec!["vodka".to_string()]);
+        assert_eq!(notable_rewritten, vec!["widget".to_string()]);
         assert_eq!(github_version_tokens(query), vec!["0.7.3".to_string()]);
         assert!(looks_like_github_query(
-            "Что обновилось в сборке 073 водка?"
+            "Что обновилось в сборке 073 widget?"
         ));
         assert!(github_version_tokens("сборка 073").contains(&"073".to_string()));
         assert_eq!(version_digits("v0.7.3"), "073");
         assert!(!looks_like_github_query("Какая сегодня погода в Москве?"));
         assert!(!looks_like_github_query("Dota 2 patch notes"));
-        assert!(github_explicit("Vodka GTA 6 changelog"));
+        assert!(github_explicit("Widget changelog"));
     }
 
     #[test]
     fn github_release_matches_version_and_formats_sources() {
         let release = json!({
             "tag_name": "v0.7.3",
-            "name": "VODKA v0.7.3",
-            "html_url": "https://github.com/skuza-oss/vodka/releases/tag/v0.7.3",
+            "name": "Widget v0.7.3",
+            "html_url": "https://github.com/example-org/widget/releases/tag/v0.7.3",
             "published_at": "2026-12-14T10:00:00Z",
             "body": "## Fixes\n- Fixed RTX 40 shader\n- Improved frame pacing\n![screen](https://example.com/a.png)"
         });
         assert!(release_matches_version(&release, &["0.7.3".to_string()]));
         assert!(release_matches_version(&release, &["073".to_string()]));
         assert!(!release_matches_version(&release, &["0.7.2".to_string()]));
-        let entry = format!("1. {}", format_github_release("skuza-oss/vodka", &release));
-        assert!(entry.contains("GitHub Release · skuza-oss/vodka · VODKA v0.7.3"));
+        let entry = format!(
+            "1. {}",
+            format_github_release("example-org/widget", &release)
+        );
+        assert!(entry.contains("GitHub Release · example-org/widget · Widget v0.7.3"));
         assert!(entry.contains("Fixed RTX 40 shader"));
         assert!(!entry.contains("![screen]"));
         let sources = extract_sources(&entry);
         assert_eq!(sources.len(), 1);
         assert_eq!(
             sources[0].url,
-            "https://github.com/skuza-oss/vodka/releases/tag/v0.7.3"
+            "https://github.com/example-org/widget/releases/tag/v0.7.3"
         );
         assert!(sources[0].snippet.contains("Fixes"));
     }
 
     #[tokio::test]
-    #[ignore = "live GitHub API: resolves skuza-oss/vodka v0.7.3 release notes"]
+    #[ignore = "live GitHub API: resolves ripgrep 14.1.0 release notes"]
     async fn github_search_live_smoke() {
         let cfg = crate::config::Config::from_env().unwrap();
         let client = reqwest::Client::new();
-        let lines = github_search(&client, &cfg, "Что обновилось в сборке 0.7.3 водка GTA 6?")
+        let lines = github_search(&client, &cfg, "Что обновилось в сборке 14.1.0 ripgrep?")
             .await
             .expect("github search failed");
         let text = lines.join("\n");
-        assert!(text.contains("skuza-oss/vodka"), "unexpected: {text}");
-        assert!(text.contains("v0.7.3"), "unexpected: {text}");
-        assert!(text.contains("RTX 40"), "release body missing: {text}");
+        assert!(
+            text.to_lowercase().contains("ripgrep"),
+            "unexpected: {text}"
+        );
+        assert!(text.contains("14.1.0"), "unexpected: {text}");
         let sources = extract_sources(&text);
         assert!(
             sources
                 .iter()
-                .any(|source| source.url.contains("skuza-oss/vodka/releases/tag/v0.7.3")),
+                .any(|source| source.url.to_lowercase().contains("ripgrep")),
             "sources={sources:?}"
-        );
-        // The model often rewrites the query like this; the fallback repo
-        // search must still rank the official skuza-oss/vodka release first.
-        let rewritten = github_search(&client, &cfg, "Vodka GTA 6 build 0.7.3 changelog")
-            .await
-            .expect("rewritten github search failed");
-        let rewritten_text = rewritten.join("\n");
-        assert!(
-            rewritten_text.contains("GitHub Release · skuza-oss/vodka · VODKA v0.7.3"),
-            "unexpected: {rewritten_text}"
         );
     }
 
@@ -4970,17 +4962,13 @@ mod tests {
     #[test]
     fn resolves_transliterated_playlist_names() {
         let known = vec![
-            "badCurt".to_string(),
+            "Sample Mix".to_string(),
             "Road Trip".to_string(),
             "Local Mix".to_string(),
         ];
         assert_eq!(
-            resolve_playlist_name_from("Бэдкёрт", &known).as_deref(),
-            Some("badCurt")
-        );
-        assert_eq!(
-            resolve_playlist_name_from("Бэдкёрд", &known).as_deref(),
-            Some("badCurt")
+            resolve_playlist_name_from("Sample Mix", &known).as_deref(),
+            Some("Sample Mix")
         );
         assert_eq!(
             resolve_playlist_name_from("роуд трип", &known).as_deref(),
@@ -4991,9 +4979,9 @@ mod tests {
 
     #[test]
     fn parses_playlist_hints_from_user_context() {
-        let text = "Мои плейлисты: badCurt, Road Trip\nЛокальный плейлист — Local Mix";
+        let text = "Мои плейлисты: Sample Mix, Road Trip\nЛокальный плейлист — Local Mix";
         let hints = playlist_hints_from_context(text);
-        assert!(hints.contains(&"badCurt".to_string()));
+        assert!(hints.contains(&"Sample Mix".to_string()));
         assert!(hints.contains(&"Road Trip".to_string()));
         assert!(hints.contains(&"Local Mix".to_string()));
     }
@@ -5173,29 +5161,29 @@ mod tests {
     #[test]
     fn play_set_collects_multiple_artists_from_array_or_joined_string() {
         assert_eq!(
-            split_artist_names("Badcurt и MORGENSHTERN"),
-            vec!["Badcurt", "MORGENSHTERN"]
+            split_artist_names("Artist One и Artist Two"),
+            vec!["Artist One", "Artist Two"]
         );
         assert_eq!(
-            split_artist_names("Badcurt, MORGENSHTERN & Face"),
-            vec!["Badcurt", "MORGENSHTERN", "Face"]
+            split_artist_names("Artist One, Artist Two & Artist Three"),
+            vec!["Artist One", "Artist Two", "Artist Three"]
         );
 
         let args = json!({
             "brief": "микс",
             "mode": "artist",
-            "artists": ["Badcurt", "MORGENSHTERN", "badcurt"],
-            "candidates": ["SadSvit - Небо"],
+            "artists": ["Artist One", "Artist Two", "artist one"],
+            "candidates": ["Artist Three - Track Title"],
         });
         assert_eq!(
             play_set_artists(&args),
-            vec!["Badcurt".to_string(), "MORGENSHTERN".to_string()]
+            vec!["Artist One".to_string(), "Artist Two".to_string()]
         );
 
-        let single = json!({"brief": "сет", "artist": "Badcurt и MORGENSHTERN"});
+        let single = json!({"brief": "сет", "artist": "Artist One и Artist Two"});
         assert_eq!(
             play_set_artists(&single),
-            vec!["Badcurt".to_string(), "MORGENSHTERN".to_string()]
+            vec!["Artist One".to_string(), "Artist Two".to_string()]
         );
     }
 

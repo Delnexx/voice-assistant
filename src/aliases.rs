@@ -60,7 +60,7 @@ mod tests {
             r#"{
                 "asr_replacements": [
                     {"pattern": "x", "replacement": "y"},
-                    {"pattern": "port", "replacement": "P", "requires_any": ["CNF"]}
+                    {"pattern": "port", "replacement": "P", "requires_any": ["CONTEXT"]}
                 ],
                 "local_playlists": [
                     {"playlist": "local", "aliases": ["mine", "loc"]}
@@ -73,7 +73,7 @@ mod tests {
         assert_eq!(config.asr_replacements.len(), 2);
         assert_eq!(config.asr_replacements[0].replacement, "y");
         assert!(config.asr_replacements[0].requires_any.is_empty());
-        assert_eq!(config.asr_replacements[1].requires_any, ["CNF"]);
+        assert_eq!(config.asr_replacements[1].requires_any, ["CONTEXT"]);
         assert_eq!(config.local_playlists[0].playlist, "local");
         assert_eq!(config.local_playlists[0].aliases, ["mine", "loc"]);
     }

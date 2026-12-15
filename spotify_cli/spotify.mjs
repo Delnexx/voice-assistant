@@ -327,7 +327,7 @@ function significantWords(q) {
     .filter(w => w && !STOP_WORDS.has(w));
 }
 
-// Название без уточнений: «Cristal & МОЁТ (feat. …) - Remix» → «Cristal & МОЁТ»
+// Название без уточнений: «Track Name (feat. …) - Remix» → «Track Name»
 function baseTitle(name) {
   return String(name || '')
     .replace(/[([][^)\]]*[)\]]/g, ' ')
@@ -390,7 +390,7 @@ function hasWord(word, text) {
 
 function trackScore(q, t) {
   let score = matchScoreParts(q, trackParts(t)) - versionPenalty(t, q);
-  // «the weeknd холод», «моргенштерн айс»: исполнитель назван первым — это сильный признак
+  // «sample artist chill», «artist track»: исполнитель назван первым — это сильный признак
   const first = significantWords(q)[0];
   if (hasWord(first, t.artists?.[0]?.name ?? '')) score += 0.35;
   return score;
@@ -428,11 +428,11 @@ const TRANSLIT = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e'
   ф: 'f', х: 'h', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya' };
 const translit = (s) => s.toLowerCase().replace(/[а-яё]/g, (ch) => TRANSLIT[ch] ?? ch);
 
-// «alive» ≈ «live», «моргенштерн» ≈ «morgenshtern» при опечатках
+// «alive» ≈ «live» и транслитерация имён при опечатках
 function fuzzyWord(w, token) {
   if (token === w) return true;
   // вхождение слова в более длинное — только если длины близки («live»⊂«alive»),
-  // иначе «кристалл» цепляется за исполнителя «кристаллносец»
+  // иначе короткое слово цепляется за длинное имя исполнителя
   if (token.includes(w) && (w.length < 4 ? token.length <= w.length + 2 : token.length <= w.length + 3)) {
     return true;
   }
@@ -488,7 +488,7 @@ async function resolveArtist(q) {
     for (const a of data?.artists?.items ?? []) {
       const na = norm(a.name);
       const base = na === nc ? 3 : na.includes(nc) ? 2 : nc.includes(na) ? 1 : 0;
-      // при равном совпадении выбираем имя, ближайшее по длине (MORGENSHTERN, а не «Никита Моргенштерн»)
+      // при равном совпадении выбираем имя, ближайшее по длине (короткое имя, а не длинное)
       if (base > bestBase || (base === bestBase && base && Math.abs(na.length - nc.length) < bestLen)) {
         best = a;
         bestBase = base;
@@ -578,14 +578,12 @@ async function smartPick(q, { forceAlbum = false, different = false } = {}) {
   }
 
   // Подменять найденный трек артистом можно, только если артист назван ПЕРВЫМ:
-  // «the weeknd холод» → The Weeknd, но «кристалл майот» остаётся оригиналом
-  // Cristal & МОЁТ (MAYOT здесь — совпадение поиска по артистам, а не ведущий).
+  // «sample artist chill» → Sample Artist, но «sample phrase» остаётся оригиналом.
   const firstWord = significantWords(q)[0];
   const namedIsLead = Boolean(named && firstWord && hasWord(firstWord, named.name));
   if (namedIsLead && bestTrack && !artists(bestTrack.item).toLowerCase().includes(named.name.toLowerCase())) {
     // Подменяем трек, только если исполнитель закрывает слово запроса, которое
-    // найденный трек вообще не покрывает: «the weeknd холод» → The Weeknd,
-    // но «кристалл майот» не превращается в «Малый Кристалл».
+    // найденный трек вообще не покрывает.
     const missing = significantWords(q).filter((w) => !hasWord(w, trackText(bestTrack.item)));
     const adds = missing.filter((w) => hasWord(w, named.name));
     if (adds.length) {
@@ -849,8 +847,8 @@ async function artistCatalog(artistName, wanted, brief = '', era = 'any', yearMa
 
   // Track search in pages of 10 is fast and does not hit the strict
   // /albums/{id}/tracks rate limit. Every result is checked against the
-  // resolved artist id/name, so lookalike artists ("MORGENSHTERN" by someone
-  // else, "Badshah" for "Badcurt") are discarded.
+  // resolved artist id/name, so lookalike artists with similar names are
+  // discarded.
   const pagesNeeded = Math.min(5, Math.max(1, Math.ceil(wanted / 7)));
   const offsets = Array.from({ length: pagesNeeded }, (_, index) => index * 10);
   const wantsVersion = /live|remix|rmx|bonus|instrumental|karaoke|sped\s*up|slowed/i.test(brief);
@@ -1447,7 +1445,7 @@ const commands = {
   },
 
   async playlist() {
-    if (!arg) die('Укажи плейлист: sp playlist "badCurt"');
+    if (!arg) die('Укажи плейлист: sp playlist "<name>"');
     const [mine, found] = await Promise.all([
       api('/me/playlists?limit=50').catch(() => null),
       searchPlaylists(arg, 10).catch(() => []),
@@ -1475,7 +1473,7 @@ const commands = {
     const trackQuery = arg.trim();
     const playlistQuery = String(opts.playlist || '').trim();
     if (!trackQuery || !playlistQuery) {
-      die('sp playlist-track "RN" --playlist "badCurt"');
+      die('sp playlist-track "<track>" --playlist "<playlist>"');
     }
 
     const [mine, found] = await Promise.all([
@@ -1545,12 +1543,12 @@ const commands = {
 
 const help = `Spotify CLI
 
-  sp play "Morgenshtern Новый мерин"
-  sp play "альбом Morgenshtern Dead Sea Live"
+  sp play "Sample Artist Sample Track"
+  sp play "альбом Sample Artist Sample Album"
   sp play "запрос" --album      (всегда играть альбом)
   sp play "запрос" --index 2
-  sp play-uri spotify:track:2V3cQLaxZh254KI2L2YeyW
-  sp play-uri spotify:album:5dABmDwage8L9rZ4SFpMVM
+  sp play-uri spotify:track:<id>
+  sp play-uri spotify:album:<id>
   sp search "запрос"
   sp pick "запрос"              (какой результат выберется, без запуска)
   sp pause | resume | next | prev
@@ -1563,7 +1561,7 @@ const help = `Spotify CLI
   sp queue "запрос" | sp queue spotify:track:<id>
   sp queue-list
   sp playlists
-  sp playlist "badCurt"
+  sp playlist "My Playlist"
   sp devices [--json]
   sp transfer pc | phone | "имя"
   sp whoami
