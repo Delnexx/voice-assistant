@@ -19,6 +19,7 @@ __pycache__/
 *.log
 /aliases.json
 /user_context.txt
+/spotify_cli/test_pick.local.mjs
 /pc_map.json
 data/
 *.db
