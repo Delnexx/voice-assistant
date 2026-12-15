@@ -177,7 +177,7 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   `web_search` searches GitHub repositories alongside Wigolo with short
   parallel deadlines (5 s GitHub + 7 s Wigolo instead of 8 s + 12 s
   sequentially), using the model's query plus the original user request so
-  project names like "водка"/vodka are preserved, fetches the matching release
+  project names like "widget"/"виджет" are preserved, fetches the matching release
   notes (`GITHUB_TOKEN`/`GH_TOKEN` optional for higher rate limits), and
   returns the official release body first. Failed GitHub lookups are not
   retried a second time in the same search.

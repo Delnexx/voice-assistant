@@ -5,7 +5,7 @@ Request:  {"text": "...", "out": "C:\\path\\file.wav"}
 Reply:    {"ok": true, "path": "..."} or {"ok": false, "error": "..."}
 
 Silero v5_ru cannot read digits or Latin letters at all: apply_tts raises
-ValueError on "7.42", "2026", "The Weeknd". Normalise everything to spoken
+ValueError on "7.42", "2026", "Sample Artist". Normalise everything to spoken
 Russian before synthesis, and use a native English voice for fully English
 sentences when that model is available.
 """

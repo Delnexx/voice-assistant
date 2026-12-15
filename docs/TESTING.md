@@ -48,7 +48,7 @@ there are no long gaps.
 
 ```powershell
 .\target\release\jarvis-rs.exe --ask "Собери подборку спокойного синтпопа"
-.\target\release\jarvis-rs.exe --ask "Какие сейчас топовые сборки-порты для GTA 6?"
+.\target\release\jarvis-rs.exe --ask "Какие сейчас свежие релизы Rust?"
 ```
 
 Check tool calls, web search and the answer style.

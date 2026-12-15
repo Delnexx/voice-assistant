@@ -50,13 +50,13 @@ node spotify.mjs login --client-id <CLIENT_ID>
 ## 3. Использовать
 
 ```powershell
-node spotify.mjs search "Morgenshtern Новый мерин"
-node spotify.mjs pick   "Morgenshtern Dead Sea"              # что выберется, без запуска
-node spotify.mjs play   "Morgenshtern Новый мерин"
+node spotify.mjs search "Sample Artist Sample Track"
+node spotify.mjs pick   "Sample Artist Sample Album"         # что выберется, без запуска
+node spotify.mjs play   "Sample Artist Sample Track"
 node spotify.mjs play   "запрос" --index 2
-node spotify.mjs play   "альбом Morgenshtern Dead Sea Live"   # нечёткий поиск, альбом
+node spotify.mjs play   "альбом Sample Artist Sample Album"   # нечёткий поиск, альбом
 node spotify.mjs play   "запрос" --album                        # всегда альбомом
-node spotify.mjs play   "the weeknd" --different                 # другой трек, не прошлый
+node spotify.mjs play   "sample artist" --different             # другой трек, не прошлый
 node spotify.mjs play-uri spotify:album:5dABmDwage8L9rZ4SFpMVM
 node spotify.mjs pause
 node spotify.mjs resume
@@ -69,7 +69,7 @@ node spotify.mjs whoami
 Или короче, через обёртку:
 
 ```powershell
-.\sp.cmd play "Morgenshtern Новый мерин"
+.\sp.cmd play "Sample Artist Sample Track"
 ```
 
 ## Как это работает
@@ -83,7 +83,7 @@ node spotify.mjs whoami
   Запуск — `PUT /me/player/play` с `context_uri` + `offset`.
   Именно такой способ оказался рабочим: вариант с `uris: [...]` этот десктопный клиент
   молча игнорирует (отвечает `204`, но не играет).
-- Если исполнитель явно назван, а Spotify его не вернул в выдаче (бывает с «the weeknd холод»),
+- Если исполнитель явно назван, а Spotify его не вернул в выдаче (бывает с «sample artist track»),
   CLI находит артиста отдельно и берёт его популярный трек — но только когда найденный трек
   не покрывает слово запроса, которое закрывает этот артист. `/artists/{id}/top-tracks` отдаёт
   `403`, поэтому популярный трек берётся из `search?q=artist:<имя>`.
@@ -92,8 +92,7 @@ node spotify.mjs whoami
   исполнителя берётся его следующий по популярности трек. Поэтому повторное
   «ещё другую» не возвращает тот же трек.
 - `node test_pick.mjs` проверяет выбор результата на 9 кейсах без запуска воспроизведения
-  (в т.ч. «DT Live в моргенштерн» → альбом `Dead Sea Live` и «кристалл майот» → оригинал
-  `Cristal & МОЁТ`, а не ремикс).
+  (транслитерация, опечатки, альбомы и приоритет оригинала над ремиксом).
 - Если клиент «спит» и API не может его разбудить — fallback: локальное открытие
   `spotify:track:<id>` (это гарантированно стартует воспроизведение).
 - Команды `pause/resume/next/prev` отвечают `200` с plain-text токеном без JSON —
