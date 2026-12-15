@@ -17,6 +17,7 @@ use rodio::source::{SineWave, Source};
 use serde_json::Value;
 
 use crate::config::{self, Config, SpeechMode};
+use crate::logs;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -282,6 +283,7 @@ impl Tts {
         let first_audio: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let turn_stats: Arc<Mutex<TtsTurnStats>> = Arc::new(Mutex::new(TtsTurnStats::default()));
         let debug = cfg.debug;
+        let tts_log_path = logs::tts_log_path(&cfg);
         let _ = store_tts_volume(cfg.tts_volume);
         if let Ok(mut slot) = TTS_CONTROL_TX.lock() {
             *slot = Some(tx.clone());
@@ -305,6 +307,7 @@ impl Tts {
                     first_audio,
                     turn_stats,
                     debug,
+                    tts_log_path,
                 )
             })
         };
@@ -505,6 +508,15 @@ fn synth_loop(
                             cfg.tts_api_model
                         );
                     }
+                    logs::write_tts(
+                        &cfg,
+                        &format!(
+                            "warmup mode=api provider={} model={} duration_ms={}",
+                            cfg.tts_api_provider,
+                            cfg.tts_api_model,
+                            warmup_started.elapsed().as_millis()
+                        ),
+                    );
                     continue;
                 }
                 if engine == "supertonic" {
@@ -532,13 +544,17 @@ fn synth_loop(
                     }
                     index += 1;
                 }
+                let warmup_ms = warmup_started.elapsed().as_millis();
                 if cfg.debug {
                     eprintln!(
-                        "[{}] [tts] warmup engine={engine} tts_warmup_ms={}ms",
-                        config::log_timestamp(),
-                        warmup_started.elapsed().as_millis()
+                        "[{}] [tts] warmup engine={engine} tts_warmup_ms={warmup_ms}ms",
+                        config::log_timestamp()
                     );
                 }
+                logs::write_tts(
+                    &cfg,
+                    &format!("warmup mode=local engine={engine} duration_ms={warmup_ms}"),
+                );
             }
             Cmd::Beep {
                 generation: utterance,
@@ -601,6 +617,17 @@ fn synth_loop(
                                 text.chars().count()
                             );
                         }
+                        logs::write_tts(
+                            &cfg,
+                            &format!(
+                                "synth sentence={} engine={} synth_ms={} chars={} generation={}",
+                                index + 1,
+                                output.engine,
+                                synth_ms,
+                                text.chars().count(),
+                                utterance
+                            ),
+                        );
                         if utterance_is_stale(utterance, &generation, flag.load(Ordering::SeqCst)) {
                             let _ = std::fs::remove_file(&output.path);
                         } else if let Err(err) = play_tx.send(Play::File {
@@ -613,7 +640,19 @@ fn synth_loop(
                             }
                         }
                     }
-                    Err(err) => eprintln!("tts error: {err}"),
+                    Err(err) => {
+                        eprintln!("tts error: {err}");
+                        logs::write_tts(
+                            &cfg,
+                            &format!(
+                                "synth sentence={} engine={} result=error generation={} error={:?}",
+                                index + 1,
+                                engine,
+                                utterance,
+                                err.to_string().lines().next().unwrap_or("error")
+                            ),
+                        );
+                    }
                 }
                 index += 1;
             }
@@ -693,6 +732,7 @@ fn playback_loop(
     first_audio: Arc<Mutex<Option<Instant>>>,
     turn_stats: Arc<Mutex<TtsTurnStats>>,
     debug: bool,
+    tts_log_path: PathBuf,
 ) {
     let mut sink = None;
     let _ = ensure_output_sink(&mut sink);
@@ -715,6 +755,7 @@ fn playback_loop(
                 if ensure_output_sink(&mut sink) {
                     OUTPUT_STREAM_INVALID.store(false, Ordering::SeqCst);
                     eprintln!("[{}] [tts] output device reopened", config::log_timestamp());
+                    logs::append_tts_at(&tts_log_path, "output device reopened");
                 }
             }
             Play::File {
@@ -758,15 +799,21 @@ fn playback_loop(
                                 path.display()
                             );
                         }
+                        logs::append_tts_at(
+                            &tts_log_path,
+                            &format!("play_start generation={utterance}"),
+                        );
                         if let Ok(mut slot) = current.lock() {
                             *slot = Some(player.clone());
                         }
+                        let mut completed = true;
                         while !player.empty() {
                             if utterance_is_stale(
                                 utterance,
                                 &generation,
                                 flag.load(Ordering::SeqCst),
                             ) {
+                                completed = false;
                                 break;
                             }
                             let target = volume();
@@ -776,6 +823,14 @@ fn playback_loop(
                             }
                             thread::sleep(Duration::from_millis(20));
                         }
+                        logs::append_tts_at(
+                            &tts_log_path,
+                            &format!(
+                                "play_end generation={utterance} playback_ms={} interrupted={}",
+                                started_at.elapsed().as_millis(),
+                                !completed
+                            ),
+                        );
                         drop(player);
                         crate::audio::set_output_level(0.0);
                         if let Ok(mut slot) = current.lock() {

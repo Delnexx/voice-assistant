@@ -160,12 +160,13 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   `cargo test --release wigolo_http_search_parses_daemon_response` and the
   ignored live checks `cargo test --release wigolo_cli_live_search_smoke -- --ignored`.
 - **GitHub-aware research:** for version/changelog/release/fork/GitHub queries
-  `web_search` also searches GitHub repositories (using the model's query plus
-  the original user request so project names like "водка"/vodka are preserved),
-  fetches the matching release notes (`GITHUB_TOKEN`/`GH_TOKEN` optional for
-  higher rate limits), and returns the official release body first. An
-  authoritative matching GitHub release short-circuits slower auxiliary
-  engines, so changelog requests resolve in ~1.4 s instead of timing out.
+  `web_search` searches GitHub repositories alongside Wigolo with short
+  parallel deadlines (5 s GitHub + 7 s Wigolo instead of 8 s + 12 s
+  sequentially), using the model's query plus the original user request so
+  project names like "водка"/vodka are preserved, fetches the matching release
+  notes (`GITHUB_TOKEN`/`GH_TOKEN` optional for higher rate limits), and
+  returns the official release body first. Failed GitHub lookups are not
+  retried a second time in the same search.
   Search snippets include provider publication dates when available and the
   prompt instructs the model to prefer the newest/authoritative source instead
   of citing a stale version as the latest. Ignored live check:
@@ -178,11 +179,18 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   the UI immediately. Every assistant answer with reasoning shows a
   collapsible «Размышления» block (persisted in chat history); tool/search
   steps are recorded for every tool, not just web search. The dialogue shows
-  the active phase, tool summary and elapsed seconds (with a slow-response hint
-  after 12 s), renders the answer token-by-token while TTS is still working,
-  shows source cards with snippets under the final answer, and appends clear
-  system error bubbles when a turn fails. Replacing a stalled turn no longer
-  adds an empty «Ответ прерван.» bubble.
+  the active phase and tool summary, renders the answer token-by-token while
+  TTS is still working, shows source cards with snippets under the final
+  answer, and appends clear system error bubbles when a turn fails. Every
+  assistant answer stores LLM-only stage timings in chat history and shows a
+  «Тайминги модели» panel: each LLM round lists wait/TTFT, generation time,
+  total round time, first-sentence latency and durations of tools requested in
+  that round; STT and TTS timings are intentionally excluded from chat. The
+  live elapsed counter is shown only during the thinking phase, not while
+  speaking. STT/TTS diagnostics can be enabled separately in Settings →
+  `Система и ПК` → `Логи STT и TTS` (or `JARVIS_LOG_STT`/`JARVIS_LOG_TTS`) and
+  are written to `data/logs/stt.log` and `data/logs/tts.log`. Replacing a
+  stalled turn no longer adds an empty «Ответ прерван.» bubble.
 - Voice scenarios stored in settings run directly before the LLM: a trigger
   phrase executes an ordered chain of actions (open app/site, set volume,
   switch output device, close/minimize windows, run command).
@@ -193,8 +201,10 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 ### Windows media and Spotify
 
 - **WASAPI ducking** — `AudioDuckGuard` lowers every active render session
-  except JARVIS's own during a turn, then restores the exact original volumes.
-  Controlled by `AUDIO_DUCK_ENABLED` and `AUDIO_DUCK_LEVEL`.
+  except JARVIS's own only while the STT worker is transcribing a closed voice
+  segment, then restores the exact original volumes. LLM thinking, tool calls,
+  TTS playback and reminders leave other media at full volume. Controlled by
+  `AUDIO_DUCK_ENABLED` and `AUDIO_DUCK_LEVEL`.
 - **SMTC media control** — read the current track and control play/pause,
   next/previous through the Windows Global System Media Transport Controls API.
 - **Spotify CLI + universal resolver** — the local OAuth CLI
@@ -286,18 +296,26 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 - Tables: `memories`, `notes`, `reminders`.
 - The 12 most recent memories are injected into the system prompt each turn.
 - Voice mode polls due reminders once per second; due reminders are claimed
-  atomically so they fire exactly once. Reminders are spoken with ducking
-  active and the wake listener paused.
+  atomically so they fire exactly once. Reminders are spoken while the wake
+  listener is paused (audio ducking stays scoped to STT only).
 
 ### Web, files, and shell
 
 - `web_search` - optional Tavily search (5 s timeout, 6 results) when
   `TAVILY_API_KEY` is set, then Bright Data SERP (5 s timeout, cooldown on
   auth/server errors), then DuckDuckGo and Bing in parallel, Google News for
-  news queries, and Wikipedia for encyclopedic queries. Results are cached for
+  news queries (2 s), and Wikipedia for encyclopedic queries (2 s). GitHub and
+  Wigolo run concurrently in auto/wigolo modes. Results are cached for
   5 minutes; Tavily and Bright Data return up to six entries, fallback lists
   are capped at five. Search keys can be entered in **Settings -> API keys**;
   they are stored locally with Windows DPAPI and override `.env` values.
+- Independent read/open tool calls requested in one LLM round (`open_url`,
+  `fetch_page`, `get_weather`, `get_time`, `system_info`, `read_file`,
+  `list_dir`) execute concurrently while stateful tools stay sequential.
+  `open_url` probes every HTTP/HTTPS URL before launching the browser: 404/410
+  and 5xx responses return an error without opening a tab, auth/rate-limit
+  responses open with a warning, and network failures are reported instead of
+  claiming success. Verification applies to all sites, not only GitHub.
 - `fetch_page` — HTTP/HTTPS only, 10 s timeout, 512 KiB download cap, strips
   scripts/styles/comments, returns up to ~6,000 characters.
 - `get_weather` — Open-Meteo geocoding and current conditions; `get_time` —
@@ -396,7 +414,7 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `write_file` | Create or replace a text file under `JARVIS_TOOL_ROOT`. |
 | `list_dir` | List a directory under `JARVIS_TOOL_ROOT`. |
 | `run_command` | Run a shell command with a 30 s timeout. |
-| `open_url` | Open an HTTP/HTTPS URL via `ShellExecuteW` in the default browser or a named browser (`browser="brave"`, `"chrome"`, `"msedge"`, etc.). Never launches `explorer.exe`. |
+| `open_url` | Probe an HTTP/HTTPS URL (reject 404/410/5xx and network errors) then open it via `ShellExecuteW` in the default browser or a named browser (`browser="brave"`, `"chrome"`, `"msedge"`, etc.). Never launches `explorer.exe`. |
 | `memory` | Save, search, list, or delete durable user memories. |
 | `notes` | Add, list, complete, or delete voice notes. |
 | `timers` | Set timers/reminders, list them, or cancel by id. |
@@ -783,6 +801,8 @@ everything else gets `/v1/chat/completions`. Anthropic uses native
 | `WAKE_MIN_RMS` | `0.01` | Speech gate, clamped to 0.0005–0.05. |
 | `JARVIS_DEBUG` | `0` | Verbose timestamped pipeline diagnostics (VAD, STT, LLM rounds, tools, TTS, MCP) and wake debug logs. |
 | `WAKE_DEBUG` | `0` | Backwards-compatible wake-only alias used when `JARVIS_DEBUG` is unset. |
+| `JARVIS_LOG_STT` | `0` | Write STT stage timings (VAD/speech/tail, STT engine/ms, aliases/errors) to `data/logs/stt.log`; also toggled in Settings → Система и ПК. |
+| `JARVIS_LOG_TTS` | `0` | Write TTS stage timings (warmup, synthesis/ms, playback) to `data/logs/tts.log`; also toggled in Settings → Система и ПК. |
 
 ### TTS
 
@@ -827,7 +847,7 @@ sentences when available.
 | `JARVIS_OUTPUT_DEVICE` | empty | Preferred output device id, restored on desktop start. |
 | `ISLAND_MODE` | `always` | `always`, `active`, or `hidden`; persisted by the desktop UI. |
 | `SIDEBAR_COLLAPSED` | `0` | Initial sidebar state; persisted by the desktop UI. |
-| `AUDIO_DUCK_ENABLED` | `1` | Duck other sessions during a turn. |
+| `AUDIO_DUCK_ENABLED` | `1` | Duck other sessions only while the STT worker transcribes a voice segment (not during LLM thinking/tools/TTS). |
 | `AUDIO_DUCK_LEVEL` | `0.25` | Multiplier applied to original session volume, clamped to 0–1. |
 | `JARVIS_APPS` | `apps.json` | App alias file. |
 | `JARVIS_DB_PATH` | `data/jarvis.db` | SQLite database. |
@@ -943,7 +963,7 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 199 tests). Eight
+`cargo test --release` runs the unit suite (currently 207 tests). Eight
 `#[ignore]` tests require live hardware/network and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;

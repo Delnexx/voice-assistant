@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use jarvis_rs::config::{LlmProvider, Settings};
+use jarvis_rs::engine::LlmTiming;
 use jarvis_rs::models::{self, ModelStatus};
 use jarvis_rs::pc_control::PcSummary;
 use jarvis_rs::tools::SourceLink;
@@ -53,6 +54,9 @@ struct TranscriptEntry {
     /// Model reasoning/thinking text captured from streaming deltas.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     reasoning: String,
+    /// LLM-only stage timings shown in chat (no STT/TTS metrics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    llm_timing: Option<LlmTiming>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -171,6 +175,8 @@ struct Snapshot {
     pending_trace: Vec<String>,
     #[serde(skip)]
     pending_phases: Vec<String>,
+    #[serde(skip)]
+    pending_llm_timing: Option<LlmTiming>,
 }
 
 impl Snapshot {
@@ -187,6 +193,7 @@ impl Snapshot {
             pending_sources: Vec::new(),
             pending_trace: Vec::new(),
             pending_phases: Vec::new(),
+            pending_llm_timing: None,
         }
     }
 }
@@ -384,6 +391,7 @@ fn push_transcript(
     attachments: Vec<String>,
     trace: Vec<String>,
     reasoning: String,
+    llm_timing: Option<LlmTiming>,
 ) {
     if text.trim().is_empty() && attachments.is_empty() {
         return;
@@ -396,6 +404,7 @@ fn push_transcript(
         attachments,
         trace,
         reasoning,
+        llm_timing,
     });
     if snapshot.transcript.len() > 500 {
         snapshot.transcript.remove(0);
@@ -549,6 +558,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
             snapshot.pending_sources.clear();
             snapshot.pending_trace.clear();
             snapshot.pending_phases.clear();
+            snapshot.pending_llm_timing = None;
             push_transcript(
                 snapshot,
                 "user",
@@ -557,7 +567,12 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
                 attachments.clone(),
                 Vec::new(),
                 String::new(),
+                None,
             );
+        }
+        EngineEvent::TurnPerf(metrics) => {
+            let timing = metrics.llm_timing();
+            snapshot.pending_llm_timing = (!timing.rounds.is_empty()).then_some(timing);
         }
         EngineEvent::AssistantReply {
             text, reasoning, ..
@@ -565,6 +580,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
             let sources = std::mem::take(&mut snapshot.pending_sources);
             let trace = std::mem::take(&mut snapshot.pending_trace);
             let _ = std::mem::take(&mut snapshot.pending_phases);
+            let llm_timing = snapshot.pending_llm_timing.take();
             push_transcript(
                 snapshot,
                 "assistant",
@@ -573,6 +589,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
                 Vec::new(),
                 trace,
                 reasoning.clone(),
+                llm_timing,
             );
         }
         EngineEvent::Status { label, detail } => {
@@ -620,6 +637,7 @@ fn apply_event(snapshot: &mut Snapshot, event: &EngineEvent) {
             snapshot.pending_sources.clear();
             snapshot.pending_trace.clear();
             snapshot.pending_phases.clear();
+            snapshot.pending_llm_timing = None;
         }
         _ => {}
     }
@@ -1953,6 +1971,7 @@ fn load_chat_session(
         snapshot.pending_sources.clear();
         snapshot.pending_trace.clear();
         snapshot.pending_phases.clear();
+        snapshot.pending_llm_timing = None;
     }
     *state
         .active_session
@@ -1974,6 +1993,7 @@ fn new_chat(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String
         snapshot.pending_sources.clear();
         snapshot.pending_trace.clear();
         snapshot.pending_phases.clear();
+        snapshot.pending_llm_timing = None;
     }
     *state
         .active_session
@@ -2017,6 +2037,7 @@ fn delete_chat_session(
             snapshot.pending_sources.clear();
             snapshot.pending_trace.clear();
             snapshot.pending_phases.clear();
+            snapshot.pending_llm_timing = None;
         }
         let _ = app.emit(TRANSCRIPT_EVENT, Vec::<TranscriptEntry>::new());
         let _ = state.commands.send(EngineCommand::ResetConversation);

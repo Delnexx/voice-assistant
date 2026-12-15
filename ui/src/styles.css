@@ -2712,6 +2712,111 @@ select.field-input option {
   scrollbar-width: thin;
 }
 
+.answer-llm-timing {
+  width: 100%;
+  margin-top: 4px;
+  border-radius: 16px;
+  border: 1px solid rgba(125, 232, 255, 0.1);
+  border-top-color: rgba(125, 232, 255, 0.16);
+  background: linear-gradient(160deg, rgba(125, 232, 255, 0.045), rgba(255, 255, 255, 0.015));
+  padding: 10px 12px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.answer-llm-timing summary {
+  cursor: pointer;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.answer-llm-timing summary:hover {
+  color: #d1d5db;
+}
+
+.llm-timing-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 8px;
+  color: var(--text-secondary);
+}
+
+.llm-timing-summary strong {
+  font-weight: 500;
+  color: #e5e7eb;
+  font-variant-numeric: tabular-nums;
+}
+
+.llm-timing-rounds {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.llm-timing-round {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 8px;
+}
+
+.llm-timing-round-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.llm-timing-round-title {
+  margin-right: 4px;
+  font-weight: 600;
+  color: #e5e7eb;
+}
+
+.llm-timing-chip {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.04);
+  padding: 2px 7px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.llm-timing-chip.is-total {
+  border-color: rgba(125, 232, 255, 0.18);
+  background: rgba(125, 232, 255, 0.07);
+  color: #dffaff;
+}
+
+.llm-timing-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0 0 0 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  list-style: none;
+}
+
+.llm-timing-tools li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
 .live-status {
   display: flex;
   flex-wrap: wrap;

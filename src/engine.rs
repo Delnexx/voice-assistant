@@ -45,6 +45,36 @@ pub enum TranscriptSource {
     Text,
 }
 
+/// LLM-only timing breakdown persisted with an assistant chat entry. STT/TTS
+/// timings stay in logs and are intentionally not part of chat metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LlmToolTiming {
+    pub name: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LlmRoundTiming {
+    pub round: usize,
+    /// Time to first streamed token/tool call (model wait before output).
+    pub wait_ms: u64,
+    /// Time spent generating after the first token.
+    pub generation_ms: u64,
+    pub total_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_sentence_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<LlmToolTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LlmTiming {
+    pub total_ms: u64,
+    pub tools_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<LlmRoundTiming>,
+}
+
 /// Structured latency profile for one assistant turn. Frontends can log or
 /// render this without re-deriving timings from the console output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -55,7 +85,6 @@ pub struct TurnMetrics {
     pub stt_engine: String,
     pub stt_ms: u64,
     pub aliases_ms: u64,
-    pub duck_ms: u64,
     pub prompt_memory_ms: u64,
     pub llm_rounds: Vec<LlmRoundMetrics>,
     pub tools: Vec<ToolCallMetrics>,
@@ -99,10 +128,10 @@ impl TurnMetrics {
                 self.aliases_ms
             ));
         }
-        if self.duck_ms > 0 || self.prompt_memory_ms > 0 {
+        if self.prompt_memory_ms > 0 {
             line.push_str(&format!(
-                " | setup duck={}ms prompt_memory={}ms",
-                self.duck_ms, self.prompt_memory_ms
+                " | setup prompt_memory={}ms",
+                self.prompt_memory_ms
             ));
         }
         if !self.llm_rounds.is_empty() {
@@ -159,6 +188,44 @@ impl TurnMetrics {
             }
         }
         line
+    }
+
+    /// Build the LLM-only stage breakdown shown in chat.
+    pub fn llm_timing(&self) -> LlmTiming {
+        let mut total_ms = 0u64;
+        let mut tools_ms = 0u64;
+        let rounds = self
+            .llm_rounds
+            .iter()
+            .map(|round| {
+                total_ms = total_ms.saturating_add(round.total_ms);
+                let tools = self
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.round == round.round)
+                    .map(|tool| {
+                        tools_ms = tools_ms.saturating_add(tool.duration_ms);
+                        LlmToolTiming {
+                            name: tool.name.clone(),
+                            duration_ms: tool.duration_ms,
+                        }
+                    })
+                    .collect();
+                LlmRoundTiming {
+                    round: round.round,
+                    wait_ms: round.ttft_ms,
+                    generation_ms: round.total_ms.saturating_sub(round.ttft_ms),
+                    total_ms: round.total_ms,
+                    first_sentence_ms: round.first_sentence_ms,
+                    tools,
+                }
+            })
+            .collect();
+        LlmTiming {
+            total_ms,
+            tools_ms,
+            rounds,
+        }
     }
 }
 
@@ -390,9 +457,7 @@ struct ActiveTurn {
     partial: String,
     spoke_any: bool,
     wake: Option<WakeMetrics>,
-    duck_ms: u64,
     prompt_memory_ms: u64,
-    _duck: Option<windows_media::AudioDuckGuard>,
     barge_signals: Option<mpsc::UnboundedSender<TurnSignal>>,
     barge: Option<BargeGuard>,
     barge_handover: bool,
@@ -573,7 +638,6 @@ pub struct JarvisEngine {
     queued_reminders: VecDeque<ReminderJob>,
     listen_after_turn: bool,
     realtime_barge_pending: bool,
-    reminder_duck: Option<windows_media::AudioDuckGuard>,
     reminder_task: Option<JoinHandle<()>>,
     media_task: Option<JoinHandle<()>>,
     audio_route_epoch: u64,
@@ -617,7 +681,6 @@ impl JarvisEngine {
             queued_reminders: VecDeque::new(),
             listen_after_turn: false,
             realtime_barge_pending: false,
-            reminder_duck: None,
             reminder_task: None,
             media_task: None,
             audio_route_epoch: audio::output_route_epoch(),
@@ -1127,13 +1190,8 @@ impl JarvisEngine {
         let task_history = self.history.clone();
 
         let speak = turn.speak && !self.control.muted;
-        let duck_started = Instant::now();
-        let duck = if speak {
-            acquire_duck(&self.cfg).await
-        } else {
-            None
-        };
-        let duck_ms = duck_started.elapsed().as_millis() as u64;
+        // Audio ducking is scoped to the STT worker in `wake.rs`; thinking,
+        // tool execution and TTS playback leave other media at full volume.
         self.tts.reset_turn_stats();
         let generation = self.tts.generation();
 
@@ -1289,9 +1347,7 @@ impl JarvisEngine {
                 partial: String::new(),
                 spoke_any: false,
                 wake: turn.wake,
-                duck_ms,
                 prompt_memory_ms,
-                _duck: duck,
                 barge_signals,
                 barge: None,
                 barge_handover: false,
@@ -1366,6 +1422,39 @@ impl JarvisEngine {
         let aliases_ms = wake.as_ref().map(|w| w.aliases_ms).unwrap_or_default();
         let first_audio_ms = first_audio_from_turn.map(|d| d.as_millis() as u64);
         let voice_e2e_ms = voice_e2e_ms(turn.origin, vad_tail_ms, stt_ms, first_audio_ms);
+        if crate::logs::tts_enabled()
+            && (tts_stats.engine.is_some() || tts_stats.synth_first_ms.is_some())
+        {
+            let utterances = if tts_stats.utterances.is_empty() {
+                "-".to_string()
+            } else {
+                tts_stats
+                    .utterances
+                    .iter()
+                    .map(|utterance| format!("{}/{}ms", utterance.engine, utterance.synth_ms))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            crate::logs::write_tts(
+                &self.cfg,
+                &format!(
+                    "turn engine={} synth_first_ms={} utterance_synth_ms=[{}] first_audio={}ms playback_lag={}ms turn_total={}ms",
+                    tts_stats.engine.as_deref().unwrap_or("-"),
+                    tts_stats
+                        .synth_first_ms
+                        .map(|value| format!("{value}ms"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    utterances,
+                    first_audio_ms
+                        .map(|value| format!("{value}ms"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    tts_playback_lag
+                        .map(|duration| format!("{}ms", duration.as_millis()))
+                        .unwrap_or_else(|| "-".to_string()),
+                    total.as_millis()
+                ),
+            );
+        }
 
         self.emit(EngineEvent::TurnPerf(TurnMetrics {
             origin,
@@ -1374,7 +1463,6 @@ impl JarvisEngine {
             stt_engine,
             stt_ms,
             aliases_ms,
-            duck_ms: turn.duck_ms,
             prompt_memory_ms: turn.prompt_memory_ms,
             llm_rounds: llm_metrics.rounds,
             tools: llm_metrics.tools,
@@ -1601,7 +1689,6 @@ impl JarvisEngine {
         if let Some(wake) = &self.wake {
             wake.pause();
         }
-        self.reminder_duck = acquire_duck(&self.cfg).await;
         self.tts.reset_turn_stats();
         self.set_state(AssistantState::Speaking);
         self.tts.say(&format!("Напоминание: {}", job.label));
@@ -1610,7 +1697,6 @@ impl JarvisEngine {
 
     async fn finish_reminder(&mut self) -> NextWork {
         self.tts.reset();
-        self.reminder_duck = None;
         if let Some(wake) = &self.wake
             && !self.control.muted
         {
@@ -1875,7 +1961,6 @@ impl JarvisEngine {
         if let Some(rx) = active_rx {
             drop(rx);
         }
-        self.reminder_duck = None;
     }
 }
 
@@ -2061,17 +2146,6 @@ fn spawn_media_poll(events: broadcast::Sender<EngineEvent>) -> JoinHandle<()> {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     })
-}
-
-async fn acquire_duck(cfg: &Config) -> Option<windows_media::AudioDuckGuard> {
-    if !cfg.audio_duck_enabled {
-        return None;
-    }
-    let level = cfg.audio_duck_level;
-    tokio::task::spawn_blocking(move || windows_media::AudioDuckGuard::acquire(level))
-        .await
-        .ok()
-        .flatten()
 }
 
 fn interrupted_text(partial: &str) -> String {
@@ -2610,7 +2684,6 @@ mod tests {
             stt_engine: "gigaam".to_string(),
             stt_ms: 420,
             aliases_ms: 2,
-            duck_ms: 3,
             prompt_memory_ms: 1,
             llm_rounds: vec![
                 llm::LlmRoundMetrics {
@@ -2629,6 +2702,7 @@ mod tests {
             tools: vec![llm::ToolCallMetrics {
                 name: "see_screen".to_string(),
                 duration_ms: 850,
+                round: 1,
                 capture_ms: Some(120),
                 vision_http_ms: Some(700),
             }],
@@ -2672,6 +2746,55 @@ mod tests {
         assert_eq!(value["data"]["origin"], "text");
         assert_eq!(value["data"]["total_ms"], 120);
         assert!(value["data"]["tts_engine"].is_null());
+    }
+
+    #[test]
+    fn llm_timing_groups_rounds_and_tools() {
+        let metrics = TurnMetrics {
+            llm_rounds: vec![
+                llm::LlmRoundMetrics {
+                    round: 1,
+                    ttft_ms: 300,
+                    first_sentence_ms: None,
+                    total_ms: 700,
+                },
+                llm::LlmRoundMetrics {
+                    round: 2,
+                    ttft_ms: 210,
+                    first_sentence_ms: Some(420),
+                    total_ms: 900,
+                },
+            ],
+            tools: vec![
+                llm::ToolCallMetrics {
+                    name: "open_url".to_string(),
+                    duration_ms: 150,
+                    round: 1,
+                    capture_ms: None,
+                    vision_http_ms: None,
+                },
+                llm::ToolCallMetrics {
+                    name: "fetch_page".to_string(),
+                    duration_ms: 250,
+                    round: 2,
+                    capture_ms: None,
+                    vision_http_ms: None,
+                },
+            ],
+            ..TurnMetrics::default()
+        };
+        let timing = metrics.llm_timing();
+        assert_eq!(timing.total_ms, 1_600);
+        assert_eq!(timing.tools_ms, 400);
+        assert_eq!(timing.rounds.len(), 2);
+        assert_eq!(timing.rounds[0].wait_ms, 300);
+        assert_eq!(timing.rounds[0].generation_ms, 400);
+        assert_eq!(timing.rounds[0].tools.len(), 1);
+        assert_eq!(timing.rounds[0].tools[0].name, "open_url");
+        assert_eq!(timing.rounds[0].tools[0].duration_ms, 150);
+        assert_eq!(timing.rounds[1].generation_ms, 690);
+        assert_eq!(timing.rounds[1].first_sentence_ms, Some(420));
+        assert_eq!(timing.rounds[1].tools[0].name, "fetch_page");
     }
 
     #[test]

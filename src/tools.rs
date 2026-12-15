@@ -396,7 +396,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_url",
-                "description": "Open an http/https URL in the default browser or in a specific browser requested by the user. Use ONLY when the user explicitly asks to open a site or page. If the user says 'в браузере Brave/Chrome/Firefox/Edge', pass the browser parameter and do NOT call open_app for the browser first. Never use open_url to search, verify facts, show source links, or look up/play music — use web_search/fetch_page for research and play_music/mcp__spotify__play for music.",
+                "description": "Open an http/https URL in the default browser or in a specific browser requested by the user. Use ONLY when the user explicitly asks to open a site or page. Pass the exact URL from the user's message or verified search/tool results; never construct a GitHub repository URL or page slug from a spoken name. If the URL is unknown, search first. Every URL is checked before launch; a returned error means the page was not opened and must be reported honestly. If the user names a browser ('в браузере Brave/Chrome/Firefox/Edge'), pass the browser parameter and do NOT call open_app for the browser first. Never use open_url to search, verify facts, show source links, or look up/play music — use web_search/fetch_page for research and play_music/mcp__spotify__play for music.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -631,7 +631,7 @@ pub async fn execute_timed(
         return ToolExecOutcome {
             output: format!("Ошибка инструмента {name}: возможность отключена в настройках."),
             sources: Vec::new(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: started.elapsed().as_millis().max(1) as u64,
             capture_ms: None,
             vision_http_ms: None,
         };
@@ -645,7 +645,7 @@ pub async fn execute_timed(
         return ToolExecOutcome {
             output,
             sources: Vec::new(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: started.elapsed().as_millis().max(1) as u64,
             capture_ms: None,
             vision_http_ms: None,
         };
@@ -666,7 +666,7 @@ pub async fn execute_timed(
         return ToolExecOutcome {
             output,
             sources: Vec::new(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: started.elapsed().as_millis().max(1) as u64,
             capture_ms,
             vision_http_ms,
         };
@@ -806,6 +806,7 @@ pub async fn execute_timed(
         }
         "open_url" => {
             open_url(
+                client,
                 cfg,
                 args["url"].as_str().unwrap_or(""),
                 args["browser"].as_str().unwrap_or(""),
@@ -848,7 +849,7 @@ pub async fn execute_timed(
     ToolExecOutcome {
         output,
         sources,
-        duration_ms: started.elapsed().as_millis() as u64,
+        duration_ms: started.elapsed().as_millis().max(1) as u64,
         capture_ms: None,
         vision_http_ms: None,
     }
@@ -1990,41 +1991,56 @@ async fn web_search_with_context(
 
     let github_needed = looks_like_github_query(&github_query);
     let mut github_lines: Vec<String> = Vec::new();
+    let mut github_attempted = false;
 
     // Wigolo runs on the user's machine, fans out to many engines in parallel
-    // and needs no API key. It is the preferred backend in auto/wigolo modes.
-    // For version/changelog/GitHub queries, authoritative GitHub release notes
-    // are fetched first and short-circuit the slower search engines.
+    // and needs no API key. For version/changelog/GitHub queries, run the
+    // authoritative GitHub lookup alongside Wigolo with short per-backend
+    // deadlines instead of waiting 8 s + 12 s sequentially.
     if matches!(search_mode, "auto" | "wigolo") {
+        let mut found_wigolo: Vec<String> = Vec::new();
         if github_needed {
-            match tokio::time::timeout(
-                Duration::from_secs(8),
-                github_search(client, cfg, &github_query),
-            )
-            .await
-            {
+            github_attempted = true;
+            let (github_result, wigolo_result) = tokio::join!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    github_search(client, cfg, &github_query),
+                ),
+                tokio::time::timeout(Duration::from_secs(7), wigolo_search(client, cfg, query))
+            );
+            match github_result {
                 Ok(Some(found)) => {
                     let has_release = found.iter().any(|line| line.contains("GitHub Release"));
                     let strict_version = !github_version_tokens(&github_query).is_empty();
-                    if has_release && (strict_version || github_explicit(&github_query)) {
-                        return cache_and_return(found.join("\n"));
-                    }
                     github_lines = found;
+                    if has_release && (strict_version || github_explicit(&github_query)) {
+                        return cache_and_return(github_lines.join("\n"));
+                    }
                 }
                 Ok(None) => {}
                 Err(_) => eprintln!("github: таймаут, продолжаю без GitHub"),
             }
-        }
-        let mut found_wigolo = Vec::new();
-        match tokio::time::timeout(Duration::from_secs(12), wigolo_search(client, cfg, query)).await
-        {
-            Ok(Ok(found)) => found_wigolo = found,
-            Ok(Err(err)) => {
-                if cfg.debug {
-                    eprintln!("wigolo: {err}");
+            match wigolo_result {
+                Ok(Ok(found)) => found_wigolo = found,
+                Ok(Err(err)) => {
+                    if cfg.debug {
+                        eprintln!("wigolo: {err}");
+                    }
                 }
+                Err(_) => eprintln!("wigolo: таймаут, переключаюсь на резервный поиск"),
             }
-            Err(_) => eprintln!("wigolo: таймаут, переключаюсь на резервный поиск"),
+        } else {
+            match tokio::time::timeout(Duration::from_secs(7), wigolo_search(client, cfg, query))
+                .await
+            {
+                Ok(Ok(found)) => found_wigolo = found,
+                Ok(Err(err)) => {
+                    if cfg.debug {
+                        eprintln!("wigolo: {err}");
+                    }
+                }
+                Err(_) => eprintln!("wigolo: таймаут, переключаюсь на резервный поиск"),
+            }
         }
         if !github_lines.is_empty() || !found_wigolo.is_empty() {
             let mut combined = github_lines.clone();
@@ -2033,9 +2049,9 @@ async fn web_search_with_context(
         }
     }
 
-    if github_needed && github_lines.is_empty() {
+    if github_needed && !github_attempted && github_lines.is_empty() {
         if let Ok(Some(found)) = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(6),
             github_search(client, cfg, &github_query),
         )
         .await
@@ -2095,7 +2111,7 @@ async fn web_search_with_context(
     // general engines and takes whichever returns useful results first.
     if newsy {
         if let Ok(Ok(found)) =
-            tokio::time::timeout(Duration::from_secs(3), gnews_search(client, query)).await
+            tokio::time::timeout(Duration::from_secs(2), gnews_search(client, query)).await
         {
             lines.extend(found);
         }
@@ -2114,7 +2130,7 @@ async fn web_search_with_context(
 
     if lines.is_empty() && !newsy {
         if let Ok(Ok(found)) =
-            tokio::time::timeout(Duration::from_secs(3), gnews_search(client, query)).await
+            tokio::time::timeout(Duration::from_secs(2), gnews_search(client, query)).await
         {
             lines.extend(found);
         }
@@ -2125,7 +2141,7 @@ async fn web_search_with_context(
     // filter here instead of falling back to unrelated articles.
     if lines.is_empty() && !skip_wiki && !newsy {
         if let Ok(Ok(found)) =
-            tokio::time::timeout(Duration::from_secs(3), wikipedia_search(client, query)).await
+            tokio::time::timeout(Duration::from_secs(2), wikipedia_search(client, query)).await
         {
             lines.extend(filter_relevant(query, &found));
         }
@@ -4241,18 +4257,70 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str, shell: &str) -> Res
     Ok(truncate(&text, 4000))
 }
 
-async fn open_url(cfg: &Config, url: &str, browser: &str) -> Result<String> {
+/// Classify the result of a generic HTTP probe before launching a browser.
+/// 404/410 and 5xx pages are rejected; auth/rate-limit/other 4xx responses
+/// still launch with a warning because the browser may pass a challenge that
+/// a direct API-style probe cannot.
+fn classify_url_check_status(status: u16) -> std::result::Result<Option<String>, String> {
+    match status {
+        404 | 410 => Err(format!("страница не найдена (HTTP {status})")),
+        500..=599 => Err(format!("сервер временно недоступен (HTTP {status})")),
+        401 | 403 | 429 => Ok(Some(format!(
+            "проверка вернула HTTP {status}; возможно, требуется вход или доступ ограничен"
+        ))),
+        200..=399 => Ok(None),
+        _ => Ok(Some(format!("проверка вернула HTTP {status}"))),
+    }
+}
+
+async fn verify_url_before_open(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<Option<String>> {
+    let response = client
+        .get(url.clone())
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(
+            reqwest::header::ACCEPT_LANGUAGE,
+            "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        )
+        .timeout(Duration::from_secs(7))
+        .send()
+        .await
+        .map_err(|err| anyhow::anyhow!("не удалось проверить ссылку {url}: {err}"))?;
+    classify_url_check_status(response.status().as_u16())
+        .map_err(|reason| anyhow::anyhow!("{reason}: {url}"))
+}
+
+async fn open_url(
+    client: &reqwest::Client,
+    cfg: &Config,
+    url: &str,
+    browser: &str,
+) -> Result<String> {
     let url = url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|err| anyhow::anyhow!("некорректная ссылка: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         anyhow::bail!("разрешены только http/https ссылки");
     }
+    let warning = verify_url_before_open(client, &parsed).await?;
     let browser = browser.trim();
-    if browser.is_empty() {
-        pc_control::open_external_url(url).await?;
-        return Ok(format!("Открыл {url}"));
-    }
-    let configured = configured_apps(cfg)?;
-    pc_control::open_external_url_in_browser(browser, url, configured).await
+    let opened = if browser.is_empty() {
+        pc_control::open_external_url(parsed.as_str()).await?;
+        format!("Открыл {url}")
+    } else {
+        let configured = configured_apps(cfg)?;
+        pc_control::open_external_url_in_browser(browser, parsed.as_str(), configured).await?
+    };
+    Ok(match warning {
+        Some(warning) => format!("{opened} ({warning})"),
+        None => opened,
+    })
 }
 
 /// Open an HTTP(S) URL in the user's default browser via ShellExecuteW. Shared
@@ -4455,12 +4523,13 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        dated_snippet, encode_powershell_command, extract_sources, filter_or_keep,
-        format_github_release, github_explicit, github_search, github_terms, github_version_tokens,
-        html_to_text, local_playlist_track_with, looks_like_github_query,
+        classify_url_check_status, dated_snippet, encode_powershell_command, extract_sources,
+        filter_or_keep, format_github_release, github_explicit, github_search, github_terms,
+        github_version_tokens, html_to_text, local_playlist_track_with, looks_like_github_query,
         playlist_hints_from_context, release_matches_version, resolve_playlist_name_from,
-        service_tool_allowed, strip_clixml, tavily_lines, validate_http_url, version_digits,
-        web_search, wigolo_lines, wigolo_search_cli, wigolo_search_http,
+        service_tool_allowed, strip_clixml, tavily_lines, validate_http_url,
+        verify_url_before_open, version_digits, web_search, wigolo_lines, wigolo_search_cli,
+        wigolo_search_http,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -4950,6 +5019,79 @@ mod tests {
         assert!(validate_http_url("file:///C:/x").is_err());
         assert!(validate_http_url("javascript:alert(1)").is_err());
         assert!(validate_http_url("not a url").is_err());
+    }
+
+    #[test]
+    fn classifies_url_probe_statuses_for_every_site() {
+        assert!(classify_url_check_status(200).unwrap().is_none());
+        assert!(classify_url_check_status(301).unwrap().is_none());
+        assert!(classify_url_check_status(404).unwrap_err().contains("404"));
+        assert!(classify_url_check_status(410).unwrap_err().contains("410"));
+        assert!(classify_url_check_status(503).unwrap_err().contains("503"));
+        assert!(
+            classify_url_check_status(403)
+                .unwrap()
+                .unwrap()
+                .contains("403")
+        );
+        assert!(
+            classify_url_check_status(429)
+                .unwrap()
+                .unwrap()
+                .contains("429")
+        );
+    }
+
+    #[tokio::test]
+    async fn url_probe_checks_actual_http_status_for_any_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 2048];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let status = if request.starts_with("GET /missing ") {
+                    "404 Not Found"
+                } else if request.starts_with("GET /forbidden ") {
+                    "403 Forbidden"
+                } else if request.starts_with("GET /down ") {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let probe = |path: &str| {
+            let url = reqwest::Url::parse(&format!("http://{addr}{path}")).unwrap();
+            let client = client.clone();
+            async move { verify_url_before_open(&client, &url).await }
+        };
+
+        assert!(probe("/ok").await.unwrap().is_none());
+        assert!(
+            probe("/missing")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("404")
+        );
+        assert!(probe("/forbidden").await.unwrap().unwrap().contains("403"));
+        assert!(
+            probe("/down")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("503")
+        );
+        server.await.unwrap();
     }
 
     #[test]

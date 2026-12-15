@@ -76,6 +76,8 @@ export interface SystemSettings {
   start_minimized: boolean;
   close_to_tray: boolean;
   hotkey: string;
+  log_stt: boolean;
+  log_tts: boolean;
 }
 
 export interface ScenarioAction {
@@ -134,6 +136,26 @@ export interface AudioOutput {
   is_default: boolean;
 }
 
+export interface LlmToolTiming {
+  name: string;
+  duration_ms: number;
+}
+
+export interface LlmRoundTiming {
+  round: number;
+  wait_ms: number;
+  generation_ms: number;
+  total_ms: number;
+  first_sentence_ms?: number | null;
+  tools?: LlmToolTiming[];
+}
+
+export interface LlmTiming {
+  total_ms: number;
+  tools_ms: number;
+  rounds?: LlmRoundTiming[];
+}
+
 export interface TranscriptEntry {
   role: string;
   text: string;
@@ -142,6 +164,7 @@ export interface TranscriptEntry {
   attachments?: string[];
   trace?: string[];
   reasoning?: string;
+  llm_timing?: LlmTiming;
 }
 
 export interface SourceLink {
@@ -330,6 +353,8 @@ export const fallbackSettings: JarvisSettings = {
     start_minimized: false,
     close_to_tray: true,
     hotkey: "Ctrl+Shift+Space",
+    log_stt: false,
+    log_tts: false,
   },
   scenarios: [],
   barge_mode: "classic",
