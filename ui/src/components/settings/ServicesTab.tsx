@@ -18,24 +18,25 @@ import {
   type ReminderItem,
 } from "../../lib/ipc";
 import { Icon } from "../Icon";
+import { useI18n, type Translate } from "../../lib/i18n";
 
-function humanServiceName(name: string): string {
+function humanServiceName(name: string, t: Translate): string {
   const key = name.toLowerCase().replace(/[\s_-]+/g, "");
   if (key.includes("spotify")) return "Spotify";
-  if (key.includes("filesystem") || key.includes("files")) return "Файлы";
+  if (key.includes("filesystem") || key.includes("files")) return t("Files", "Файлы");
   if (key.includes("github")) return "GitHub";
   if (key.includes("browser") || key.includes("puppeteer") || key.includes("playwright")) {
-    return "Браузер";
+    return t("Browser", "Браузер");
   }
-  if (key.includes("sqlite") || key.includes("database")) return "Заметки";
-  if (key.includes("fetch") || key.includes("web")) return "Интернет";
-  if (key.includes("server") || key === "mcp") return "Сервис";
+  if (key.includes("sqlite") || key.includes("database")) return t("Notes", "Заметки");
+  if (key.includes("fetch") || key.includes("web")) return t("Web", "Интернет");
+  if (key.includes("server") || key === "mcp") return t("Service", "Сервис");
   const clean = name
     .replace(/\bmcp\b/gi, "")
     .replace(/[_-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!clean) return "Сервис";
+  if (!clean) return t("Service", "Сервис");
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
@@ -71,6 +72,7 @@ export default function ServicesTab({
   onSave: (settings: JarvisSettings) => Promise<void>;
   onNotice: (message: string) => void;
 }) {
+  const { t } = useI18n();
   const [services, setServices] = useState<ConnectedService[]>([]);
   const [loading, setLoading] = useState(true);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -99,7 +101,7 @@ export default function ServicesTab({
     try {
       setServices(await listConnectedServices());
     } catch {
-      onNotice("Не удалось загрузить подключённые сервисы.");
+      onNotice(t("Failed to load connected services.", "Не удалось загрузить подключённые сервисы."));
     }
   };
 
@@ -109,7 +111,7 @@ export default function ServicesTab({
       .then((next) => {
         if (active) setServices(next);
       })
-      .catch(() => onNotice("Не удалось загрузить подключённые сервисы."))
+      .catch(() => onNotice(t("Failed to load connected services.", "Не удалось загрузить подключённые сервисы.")))
       .finally(() => {
         if (active) setLoading(false);
       });
@@ -172,7 +174,7 @@ export default function ServicesTab({
 
   const saveMcpService = async () => {
     if (!mcpName.trim() || !mcpCommand.trim()) {
-      onNotice("Заполните имя и команду запуска MCP-сервера.");
+      onNotice(t("Enter the MCP server name and launch command.", "Заполните имя и команду запуска MCP-сервера."));
       return;
     }
     const formEntryId = mcpFormEntryId;
@@ -193,12 +195,17 @@ export default function ServicesTab({
       }
       setMcpFormOpen(false);
       setMcpFormEntryId(null);
-      onNotice("MCP-сервер добавлен. Перезапустите JARVIS, чтобы подключить его.");
+      onNotice(
+        t(
+          "MCP server added. Restart JARVIS to connect it.",
+          "MCP-сервер добавлен. Перезапустите JARVIS, чтобы подключить его.",
+        ),
+      );
     } catch (error) {
       onNotice(
         typeof error === "string" && error.trim()
           ? error
-          : "Не удалось сохранить MCP-сервер.",
+          : t("Failed to save the MCP server.", "Не удалось сохранить MCP-сервер."),
       );
     } finally {
       setMcpSaving(false);
@@ -222,12 +229,17 @@ export default function ServicesTab({
       });
       await refreshServices();
       setMcpAddedIds((current) => new Set(current).add(entry.id));
-      onNotice("MCP-сервер добавлен. Перезапустите JARVIS, чтобы подключить его.");
+      onNotice(
+        t(
+          "MCP server added. Restart JARVIS to connect it.",
+          "MCP-сервер добавлен. Перезапустите JARVIS, чтобы подключить его.",
+        ),
+      );
     } catch (error) {
       onNotice(
         typeof error === "string" && error.trim()
           ? error
-          : "Не удалось сохранить MCP-сервер.",
+          : t("Failed to save the MCP server.", "Не удалось сохранить MCP-сервер."),
       );
     } finally {
       setMcpAddingId(null);
@@ -235,13 +247,27 @@ export default function ServicesTab({
   };
 
   const deleteMcpService = async (name: string) => {
-    if (!window.confirm(`Удалить MCP-сервер «${name}» из mcp.json?`)) return;
+    if (
+      !window.confirm(
+        t(
+          "Delete MCP server \"{name}\" from mcp.json?",
+          "Удалить MCP-сервер «{name}» из mcp.json?",
+          { name },
+        ),
+      )
+    )
+      return;
     try {
       await removeMcpService(name);
       await refreshServices();
-      onNotice("MCP-сервер удалён. Перезапустите JARVIS, чтобы применить изменения.");
+      onNotice(
+        t(
+          "MCP server removed. Restart JARVIS to apply the changes.",
+          "MCP-сервер удалён. Перезапустите JARVIS, чтобы применить изменения.",
+        ),
+      );
     } catch {
-      onNotice("Не удалось удалить MCP-сервер.");
+      onNotice(t("Failed to delete the MCP server.", "Не удалось удалить MCP-сервер."));
     }
   };
 
@@ -265,7 +291,7 @@ export default function ServicesTab({
       setMcpError(
         typeof error === "string" && error.trim()
           ? error
-          : "Не удалось выполнить поиск MCP-серверов.",
+          : t("Failed to search MCP servers.", "Не удалось выполнить поиск MCP-серверов."),
       );
     } finally {
       setMcpSearching(false);
@@ -282,14 +308,19 @@ export default function ServicesTab({
     );
     try {
       await setServiceEnabled(name, enabled);
-      onNotice("Готово. Изменение применится после перезапуска JARVIS.");
+      onNotice(
+        t(
+          "Done. The change will take effect after restarting JARVIS.",
+          "Готово. Изменение применится после перезапуска JARVIS.",
+        ),
+      );
     } catch {
       setServices((current) =>
         current.map((service) =>
           service.name === name ? { ...service, enabled: !enabled } : service,
         ),
       );
-      onNotice("Не удалось изменить сервис.");
+      onNotice(t("Failed to update the service.", "Не удалось изменить сервис."));
     }
   };
 
@@ -298,7 +329,7 @@ export default function ServicesTab({
     try {
       setMemories(await listMemories());
     } catch {
-      onNotice("Не удалось загрузить память.");
+      onNotice(t("Failed to load memory.", "Не удалось загрузить память."));
     } finally {
       setMemoryLoading(false);
     }
@@ -315,18 +346,25 @@ export default function ServicesTab({
       await deleteMemory(id);
       setMemories((current) => current.filter((item) => item.id !== id));
     } catch {
-      onNotice("Не удалось удалить запись памяти.");
+      onNotice(t("Failed to delete the memory entry.", "Не удалось удалить запись памяти."));
     }
   };
 
   const wipeMemories = async () => {
-    if (!window.confirm("Очистить всю сохранённую память JARVIS?")) return;
+    if (!window.confirm(t("Clear all saved JARVIS memory?", "Очистить всю сохранённую память JARVIS?")))
+      return;
     try {
       const removed = await clearMemories();
       setMemories([]);
-      onNotice(`Память очищена: удалено записей — ${removed}.`);
+      onNotice(
+        t(
+          "Memory cleared: {count} entries removed.",
+          "Память очищена: удалено записей — {count}.",
+          { count: removed },
+        ),
+      );
     } catch {
-      onNotice("Не удалось очистить память.");
+      onNotice(t("Failed to clear memory.", "Не удалось очистить память."));
     }
   };
 
@@ -347,7 +385,7 @@ export default function ServicesTab({
       await deleteReminder(id);
       setReminders((current) => current.filter((item) => item.id !== id));
     } catch {
-      onNotice("Не удалось удалить напоминание.");
+      onNotice(t("Failed to delete the reminder.", "Не удалось удалить напоминание."));
     }
   };
 
@@ -355,7 +393,7 @@ export default function ServicesTab({
     <div className="mcp-form-panel">
       <div className="mcp-form-grid">
         <label className="field">
-          <span className="field-label">Имя сервера</span>
+          <span className="field-label">{t("Server name", "Имя сервера")}</span>
           <input
             className="field-input"
             value={mcpName}
@@ -365,7 +403,7 @@ export default function ServicesTab({
           />
         </label>
         <label className="field">
-          <span className="field-label">Команда запуска</span>
+          <span className="field-label">{t("Launch command", "Команда запуска")}</span>
           <input
             className="field-input"
             value={mcpCommand}
@@ -376,7 +414,7 @@ export default function ServicesTab({
         </label>
       </div>
       <label className="field">
-        <span className="field-label">Аргументы (по одному на строку)</span>
+        <span className="field-label">{t("Arguments (one per line)", "Аргументы (по одному на строку)")}</span>
         <textarea
           className="field-input field-textarea mcp-textarea"
           value={mcpArgs}
@@ -387,7 +425,10 @@ export default function ServicesTab({
       </label>
       <label className="field">
         <span className="field-label">
-          Переменные окружения (KEY=VALUE, по одной на строку)
+          {t(
+            "Environment variables (KEY=VALUE, one per line)",
+            "Переменные окружения (KEY=VALUE, по одной на строку)",
+          )}
         </span>
         <textarea
           className="field-input field-textarea mcp-textarea"
@@ -405,14 +446,14 @@ export default function ServicesTab({
           onClick={() => void saveMcpService()}
         >
           <Icon name="check" className="h-4 w-4" />
-          {mcpSaving ? "Сохраняю..." : "Сохранить MCP-сервер"}
+          {mcpSaving ? t("Saving...", "Сохраняю...") : t("Save MCP server", "Сохранить MCP-сервер")}
         </button>
         <button
           type="button"
           className="btn-secondary"
           onClick={cancelMcpForm}
         >
-          Отмена
+          {t("Cancel", "Отмена")}
         </button>
       </div>
     </div>
@@ -428,18 +469,19 @@ export default function ServicesTab({
                 <Icon name="image" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Зрение экрана</h2>
+                <h2 className="card-title">{t("Screen vision", "Зрение экрана")}</h2>
                 <p className="card-desc">
-                  JARVIS делает скриншот активного окна или всего экрана в нативном
-                  разрешении и отвечает на вопросы «Что у меня на экране?», «Помоги с
-                  ошибкой в этом окне».
+                  {t(
+                    "JARVIS takes a screenshot of the active window or the entire screen at native resolution and answers questions like \"What's on my screen?\" or \"Help me fix the error in this window.\"",
+                    "JARVIS делает скриншот активного окна или всего экрана в нативном разрешении и отвечает на вопросы «Что у меня на экране?», «Помоги с ошибкой в этом окне».",
+                  )}
                 </p>
               </div>
             </div>
             <Toggle
               checked={settings.services.vision}
               onChange={(vision) => saveServices({ vision })}
-              label="Зрение экрана"
+              label={t("Screen vision", "Зрение экрана")}
             />
           </div>
         </section>
@@ -451,23 +493,25 @@ export default function ServicesTab({
                 <Icon name="spark" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Память ассистента</h2>
+                <h2 className="card-title">{t("Assistant memory", "Память ассистента")}</h2>
                 <p className="card-desc">
-                  Долгосрочный контекст: город для погоды, имя, любимый браузер и
-                  привычки. Факты автоматически попадают в системный промпт.
+                  {t(
+                    "Long-term context: city for weather, name, favorite browser, and habits. Facts are added to the system prompt automatically.",
+                    "Долгосрочный контекст: город для погоды, имя, любимый браузер и привычки. Факты автоматически попадают в системный промпт.",
+                  )}
                 </p>
               </div>
             </div>
             <Toggle
               checked={settings.services.memory}
               onChange={(memory) => saveServices({ memory })}
-              label="Память ассистента"
+              label={t("Assistant memory", "Память ассистента")}
             />
           </div>
           <div className="feature-actions">
             <button type="button" className="btn-secondary" onClick={toggleMemoryPanel}>
               <Icon name="history" className="h-4 w-4" />
-              {memoryOpen ? "Скрыть память" : "Посмотреть память"}
+              {memoryOpen ? t("Hide memory", "Скрыть память") : t("View memory", "Посмотреть память")}
             </button>
             <button
               type="button"
@@ -475,15 +519,18 @@ export default function ServicesTab({
               onClick={() => void wipeMemories()}
             >
               <Icon name="trash" className="h-4 w-4" />
-              Очистить память
+              {t("Clear memory", "Очистить память")}
             </button>
           </div>
           {memoryOpen && (
             <div className="feature-panel scrollbar-soft">
-              {memoryLoading && <p className="history-empty">Загрузка...</p>}
+              {memoryLoading && <p className="history-empty">{t("Loading...", "Загрузка...")}</p>}
               {!memoryLoading && memories.length === 0 && (
                 <p className="history-empty">
-                  Память пока пуста. Скажите, например: «Запомни, что я живу в Москве».
+                  {t(
+                    "Memory is empty. Try saying, for example: \"Remember that I live in Moscow.\"",
+                    "Память пока пуста. Скажите, например: «Запомни, что я живу в Москве».",
+                  )}
                 </p>
               )}
               {memories.map((item) => (
@@ -494,8 +541,8 @@ export default function ServicesTab({
                     type="button"
                     className="icon-button"
                     onClick={() => void removeMemory(item.id)}
-                    aria-label="Удалить запись памяти"
-                    title="Удалить"
+                    aria-label={t("Delete memory entry", "Удалить запись памяти")}
+                    title={t("Delete", "Удалить")}
                   >
                     <Icon name="trash" className="h-4 w-4" />
                   </button>
@@ -512,23 +559,24 @@ export default function ServicesTab({
                 <Icon name="service" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Поиск в интернете и погода</h2>
+                <h2 className="card-title">{t("Web search and weather", "Поиск в интернете и погода")}</h2>
                 <p className="card-desc">
-                  Свежие факты, новости и погода. Локальный движок Wigolo и встроенный
-                  DuckDuckGo работают без ключей, Tavily подключается при наличии
-                  API-ключа.
+                  {t(
+                    "Fresh facts, news, and weather. The local Wigolo engine and built-in DuckDuckGo work without keys; Tavily is used when an API key is available.",
+                    "Свежие факты, новости и погода. Локальный движок Wigolo и встроенный DuckDuckGo работают без ключей, Tavily подключается при наличии API-ключа.",
+                  )}
                 </p>
               </div>
             </div>
             <Toggle
               checked={settings.services.web_search}
               onChange={(web_search) => saveServices({ web_search })}
-              label="Поиск в интернете и погода"
+              label={t("Web search and weather", "Поиск в интернете и погода")}
             />
           </div>
           <div className="sound-form">
             <label className="field">
-              <span className="field-label">Источник поиска</span>
+              <span className="field-label">{t("Search source", "Источник поиска")}</span>
               <select
                 className="field-input"
                 value={settings.services.search_mode}
@@ -538,24 +586,26 @@ export default function ServicesTab({
                   })
                 }
               >
-                <option value="auto">Авто: Wigolo → Tavily → DuckDuckGo</option>
-                <option value="wigolo">Wigolo — локальный движок без ключей</option>
-                <option value="duckduckgo">Встроенный DuckDuckGo (без ключей)</option>
-                <option value="tavily">Сначала Tavily</option>
+                <option value="auto">{t("Auto: Wigolo → Tavily → DuckDuckGo", "Авто: Wigolo → Tavily → DuckDuckGo")}</option>
+                <option value="wigolo">{t("Wigolo — local engine, no keys required", "Wigolo — локальный движок без ключей")}</option>
+                <option value="duckduckgo">{t("Built-in DuckDuckGo (no keys required)", "Встроенный DuckDuckGo (без ключей)")}</option>
+                <option value="tavily">{t("Tavily first", "Сначала Tavily")}</option>
               </select>
             </label>
             <div className="toggle-row">
               <div className="toggle-row-copy">
-                <span className="toggle-row-title">Чтение ссылок из буфера обмена</span>
+                <span className="toggle-row-title">{t("Read links from clipboard", "Чтение ссылок из буфера обмена")}</span>
                 <span className="field-hint">
-                  Разрешает инструменту clipboard читать и записывать текст, когда вы об
-                  этом просите.
+                  {t(
+                    "Allows the clipboard tool to read and write text when you ask it to.",
+                    "Разрешает инструменту clipboard читать и записывать текст, когда вы об этом просите.",
+                  )}
                 </span>
               </div>
               <Toggle
                 checked={settings.services.clipboard}
                 onChange={(clipboard) => saveServices({ clipboard })}
-                label="Чтение буфера обмена"
+                label={t("Clipboard access", "Чтение буфера обмена")}
               />
             </div>
           </div>
@@ -568,30 +618,32 @@ export default function ServicesTab({
                 <Icon name="volume" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Таймеры, напоминания и медиа</h2>
+                <h2 className="card-title">{t("Timers, reminders, and media", "Таймеры, напоминания и медиа")}</h2>
                 <p className="card-desc">
-                  Таймеры и напоминания голосом, управление треками через Windows Media
-                  Controls, Spotify и громкостью ПК.
+                  {t(
+                    "Voice-controlled timers and reminders, track control via Windows Media Controls and Spotify, and PC volume.",
+                    "Таймеры и напоминания голосом, управление треками через Windows Media Controls, Spotify и громкостью ПК.",
+                  )}
                 </p>
               </div>
             </div>
             <Toggle
               checked={settings.services.media}
               onChange={(media) => saveServices({ media })}
-              label="Таймеры, напоминания и медиа"
+              label={t("Timers, reminders, and media", "Таймеры, напоминания и медиа")}
             />
           </div>
           <div className="feature-actions">
             <button type="button" className="btn-secondary" onClick={toggleRemindersPanel}>
               <Icon name="bell" className="h-4 w-4" />
-              {remindersOpen ? "Скрыть напоминания" : "Активные напоминания"}
+              {remindersOpen ? t("Hide reminders", "Скрыть напоминания") : t("Active reminders", "Активные напоминания")}
             </button>
           </div>
           {remindersOpen && (
             <div className="feature-panel scrollbar-soft">
-              {remindersLoading && <p className="history-empty">Загрузка...</p>}
+              {remindersLoading && <p className="history-empty">{t("Loading...", "Загрузка...")}</p>}
               {!remindersLoading && reminders.length === 0 && (
-                <p className="history-empty">Активных напоминаний и таймеров нет.</p>
+                <p className="history-empty">{t("No active reminders or timers.", "Активных напоминаний и таймеров нет.")}</p>
               )}
               {reminders.map((item) => (
                 <div key={item.id} className="memory-row">
@@ -601,8 +653,8 @@ export default function ServicesTab({
                     type="button"
                     className="icon-button"
                     onClick={() => void removeReminder(item.id)}
-                    aria-label="Удалить напоминание"
-                    title="Удалить"
+                    aria-label={t("Delete reminder", "Удалить напоминание")}
+                    title={t("Delete", "Удалить")}
                   >
                     <Icon name="trash" className="h-4 w-4" />
                   </button>
@@ -619,17 +671,19 @@ export default function ServicesTab({
                 <Icon name="keyboard" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Выполнение команд (Shell / PowerShell)</h2>
+                <h2 className="card-title">{t("Command execution (Shell / PowerShell)", "Выполнение команд (Shell / PowerShell)")}</h2>
                 <p className="card-desc">
-                  Запуск команд и сборок по голосовой просьбе или из сценариев. Выберите,
-                  насколько строго спрашивать подтверждение.
+                  {t(
+                    "Run commands and builds by voice request or from scenarios. Choose how strictly to require confirmation.",
+                    "Запуск команд и сборок по голосовой просьбе или из сценариев. Выберите, насколько строго спрашивать подтверждение.",
+                  )}
                 </p>
               </div>
             </div>
             <Toggle
               checked={settings.services.shell}
               onChange={(shell) => saveServices({ shell })}
-              label="Выполнение команд"
+              label={t("Command execution", "Выполнение команд")}
             />
           </div>
           <div className="shell-mode-grid">
@@ -637,13 +691,19 @@ export default function ServicesTab({
               [
                 {
                   id: "confirm" as const,
-                  title: "Всегда спрашивать подтверждение",
-                  hint: "Перед каждой командой появляется окно с текстом команды — можно разрешить или отклонить.",
+                  title: t("Always ask for confirmation", "Всегда спрашивать подтверждение"),
+                  hint: t(
+                    "A dialog with the command text appears before each command, so you can allow or decline it.",
+                    "Перед каждой командой появляется окно с текстом команды — можно разрешить или отклонить.",
+                  ),
                 },
                 {
                   id: "safe" as const,
-                  title: "Только безопасные",
-                  hint: "Команды запускаются без вопросов, но опасные операции (удаление, реестр, отключение служб) блокируются.",
+                  title: t("Safe commands only", "Только безопасные"),
+                  hint: t(
+                    "Commands run without prompting, but dangerous operations (deletion, registry edits, disabling services) are blocked.",
+                    "Команды запускаются без вопросов, но опасные операции (удаление, реестр, отключение служб) блокируются.",
+                  ),
                 },
               ] as const
             ).map((mode) => (
@@ -675,9 +735,12 @@ export default function ServicesTab({
               <Icon name="service" className="h-[18px] w-[18px]" />
             </span>
             <div>
-              <h2 className="card-title">MCP-сервисы</h2>
+              <h2 className="card-title">{t("MCP services", "MCP-сервисы")}</h2>
               <p className="card-desc">
-                Локальные серверы из mcp.json и поиск плагинов по каталогу MCP / GitHub
+                {t(
+                  "Local servers from mcp.json and plugin search across the MCP / GitHub catalog",
+                  "Локальные серверы из mcp.json и поиск плагинов по каталогу MCP / GitHub",
+                )}
               </p>
             </div>
           </div>
@@ -688,7 +751,7 @@ export default function ServicesTab({
               onClick={() => openMcpForm()}
             >
               <Icon name="plus" className="h-4 w-4" />
-              Добавить локально
+              {t("Add locally", "Добавить локально")}
             </button>
           </div>
         </div>
@@ -706,8 +769,11 @@ export default function ServicesTab({
             className="field-input"
             value={mcpQuery}
             onChange={(event) => setMcpQuery(event.target.value)}
-            placeholder="Найти MCP-сервер: GitHub, браузер, база данных, поиск..."
-            aria-label="Поиск MCP-серверов"
+            placeholder={t(
+              "Find an MCP server: GitHub, browser, database, search...",
+              "Найти MCP-сервер: GitHub, браузер, база данных, поиск...",
+            )}
+            aria-label={t("Search MCP servers", "Поиск MCP-серверов")}
           />
           <button
             type="submit"
@@ -715,23 +781,23 @@ export default function ServicesTab({
             disabled={mcpSearching || !mcpQuery.trim()}
           >
             <Icon name="spark" className="h-4 w-4" />
-            {mcpSearching ? "Ищу..." : "Найти"}
+            {mcpSearching ? t("Searching...", "Ищу...") : t("Search", "Найти")}
           </button>
         </form>
 
         <div className="mcp-connected-section">
           <div className="mcp-connected-head">
-            <span className="field-label">Подключённые MCP-сервисы</span>
+            <span className="field-label">{t("Connected MCP services", "Подключённые MCP-сервисы")}</span>
             {!loading && (
               <span className="mcp-connected-count">{services.length}</span>
             )}
           </div>
           {loading ? (
-            <p className="history-empty">Загрузка...</p>
+            <p className="history-empty">{t("Loading...", "Загрузка...")}</p>
           ) : services.length === 0 ? (
             <div className="empty-state">
               <Icon name="service" className="h-6 w-6 text-[#9ca3af]" />
-              <p>Подключённых MCP-сервисов пока нет. JARVIS работает и без них.</p>
+              <p>{t("No MCP services connected yet. JARVIS works without them.", "Подключённых MCP-сервисов пока нет. JARVIS работает и без них.")}</p>
             </div>
           ) : (
             <div className="services-list">
@@ -742,10 +808,10 @@ export default function ServicesTab({
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-[13.5px] text-[#f3f4f6]">
-                      {humanServiceName(service.name)}
+                      {humanServiceName(service.name, t)}
                     </span>
                     <span className="mt-0.5 block text-[12px] text-[#9ca3af]">
-                      {service.enabled ? "Подключён" : "Отключён"}
+                      {service.enabled ? t("Connected", "Подключён") : t("Disabled", "Отключён")}
                       {service.command ? ` · ${service.command}` : ""}
                     </span>
                     {service.args && service.args.length > 0 && (
@@ -758,15 +824,19 @@ export default function ServicesTab({
                     type="button"
                     className="icon-button"
                     onClick={() => void deleteMcpService(service.name)}
-                    aria-label={`Удалить ${humanServiceName(service.name)}`}
-                    title="Удалить из mcp.json"
+                    aria-label={t("Delete {name}", "Удалить {name}", {
+                      name: humanServiceName(service.name, t),
+                    })}
+                    title={t("Remove from mcp.json", "Удалить из mcp.json")}
                   >
                     <Icon name="trash" className="h-4 w-4" />
                   </button>
                   <Toggle
                     checked={service.enabled}
                     onChange={(enabled) => void toggleMcpService(service.name, enabled)}
-                    label={`Переключить ${humanServiceName(service.name)}`}
+                    label={t("Toggle {name}", "Переключить {name}", {
+                      name: humanServiceName(service.name, t),
+                    })}
                   />
                 </div>
               ))}
@@ -775,9 +845,10 @@ export default function ServicesTab({
         </div>
 
         <p className="card-footnote">
-          Изменения MCP-сервисов вступают в силу после перезапуска JARVIS. Поиск
-          использует GitHub API и каталог mcpservers.org; для установки заполните
-          команду и переменные окружения.
+          {t(
+            "MCP service changes take effect after JARVIS restarts. Search uses the GitHub API and the mcpservers.org catalog; to install, fill in the command and environment variables.",
+            "Изменения MCP-сервисов вступают в силу после перезапуска JARVIS. Поиск использует GitHub API и каталог mcpservers.org; для установки заполните команду и переменные окружения.",
+          )}
         </p>
       </section>
 
@@ -786,34 +857,42 @@ export default function ServicesTab({
           className="mcp-modal-overlay"
           role="dialog"
           aria-modal="true"
-          aria-label="Найденные MCP-сервисы"
+          aria-label={t("Found MCP services", "Найденные MCP-сервисы")}
         >
           <button
             type="button"
             className="mcp-modal-backdrop"
-            aria-label="Закрыть окно поиска MCP"
+            aria-label={t("Close MCP search window", "Закрыть окно поиска MCP")}
             onClick={closeMcpModal}
           />
           <div className="mcp-modal-panel glass-card">
             <div className="mcp-modal-head">
               <div>
-                <h2 className="card-title">Найденные MCP-сервисы</h2>
+                <h2 className="card-title">{t("Found MCP services", "Найденные MCP-сервисы")}</h2>
                 <p className="card-desc">
                   {mcpFormOpen
-                    ? "Настройка добавления MCP-сервера"
+                    ? t("Configure MCP server", "Настройка добавления MCP-сервера")
                     : mcpSearching
-                      ? `Ищу по запросу «${mcpQuery.trim()}»…`
+                      ? t('Searching for "{query}"…', "Ищу по запросу «{query}»…", {
+                          query: mcpQuery.trim(),
+                        })
                       : mcpError
-                        ? `По запросу «${mcpQuery.trim()}»`
-                        : `По запросу «${mcpQuery.trim()}» · найдено: ${mcpResults.length}`}
+                        ? t('Results for "{query}"', "По запросу «{query}»", {
+                            query: mcpQuery.trim(),
+                          })
+                        : t(
+                            'Results for "{query}" · found: {count}',
+                            "По запросу «{query}» · найдено: {count}",
+                            { query: mcpQuery.trim(), count: mcpResults.length },
+                          )}
                 </p>
               </div>
               <button
                 type="button"
                 className="icon-button"
                 onClick={closeMcpModal}
-                aria-label="Закрыть результаты поиска"
-                title="Закрыть"
+                aria-label={t("Close search results", "Закрыть результаты поиска")}
+                title={t("Close", "Закрыть")}
               >
                 <Icon name="close" className="h-4 w-4" />
               </button>
@@ -828,22 +907,25 @@ export default function ServicesTab({
                     onClick={cancelMcpForm}
                   >
                     <Icon name="chevronLeft" className="h-4 w-4" />
-                    Назад к найденным MCP
+                    {t("Back to found MCP", "Назад к найденным MCP")}
                   </button>
                   {mcpFormPanel}
                 </>
               ) : mcpSearching ? (
                 <div className="mcp-modal-state">
                   <span className="search-spinner" />
-                  <span>Ищу MCP-серверы в GitHub и каталоге mcpservers.org…</span>
+                  <span>{t("Searching for MCP servers on GitHub and mcpservers.org…", "Ищу MCP-серверы в GitHub и каталоге mcpservers.org…")}</span>
                 </div>
               ) : mcpError ? (
                 <p className="mcp-error">{mcpError}</p>
               ) : mcpResults.length === 0 ? (
                 <p className="history-empty">
                   {mcpSearched
-                    ? "Ничего не найдено. Попробуйте другое название или добавьте сервер локально."
-                    : "Введите запрос для поиска MCP-серверов."}
+                    ? t(
+                        "Nothing found. Try a different name or add the server locally.",
+                        "Ничего не найдено. Попробуйте другое название или добавьте сервер локально.",
+                      )
+                    : t("Enter a query to search MCP servers.", "Введите запрос для поиска MCP-серверов.")}
                 </p>
               ) : (
                 <div className="mcp-catalog-list">
@@ -875,17 +957,19 @@ export default function ServicesTab({
                               className="btn-secondary"
                               onClick={() => void openSource(entry.url).catch(() => {})}
                             >
-                              Репозиторий
+                              {t("Repository", "Репозиторий")}
                             </button>
                             {added ? (
                               <button
                                 type="button"
                                 className="mcp-added-button"
                                 disabled
-                                aria-label={`${entry.name}: уже добавлено`}
+                                aria-label={t("{name}: already added", "{name}: уже добавлено", {
+                                  name: entry.name,
+                                })}
                               >
                                 <Icon name="check" className="h-4 w-4" />
-                                Добавлено
+                                {t("Added", "Добавлено")}
                               </button>
                             ) : (
                               <button
@@ -894,7 +978,7 @@ export default function ServicesTab({
                                 disabled={adding}
                                 onClick={() => void addCatalogEntry(entry)}
                               >
-                                {adding ? "Добавляю..." : "Добавить"}
+                                {adding ? t("Adding...", "Добавляю...") : t("Add", "Добавить")}
                               </button>
                             )}
                           </div>
@@ -909,7 +993,7 @@ export default function ServicesTab({
                             </span>
                           ) : (
                             <span className="api-key-badge is-env">
-                              настроить вручную
+                              {t("configure manually", "настроить вручную")}
                             </span>
                           )}
                           {entry.installNote && (
@@ -937,11 +1021,13 @@ export default function ServicesTab({
             {!mcpFormOpen && !mcpSearching && mcpResults.length > 0 && (
               <div className="mcp-modal-footer">
                 <span className="field-hint">
-                  Окно останется открытым после добавления — у сервиса появится
-                  зелёная отметка «Добавлено».
+                  {t(
+                    "The window stays open after adding — the service gets a green \"Added\" badge.",
+                    "Окно останется открытым после добавления — у сервиса появится зелёная отметка «Добавлено».",
+                  )}
                 </span>
                 <button type="button" className="btn-secondary" onClick={closeMcpModal}>
-                  Закрыть
+                  {t("Close", "Закрыть")}
                 </button>
               </div>
             )}

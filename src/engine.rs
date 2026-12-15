@@ -2324,32 +2324,45 @@ pub fn system_message_for(cfg: &Config) -> Value {
     build_system_message(&cfg.app_settings)
 }
 
-fn personality_section(personality: &PersonalitySettings) -> Option<String> {
+fn is_russian_language(language: &str) -> bool {
+    crate::config::normalize_language(language) == "ru-RU"
+}
+
+fn personality_section(personality: &PersonalitySettings, russian: bool) -> Option<String> {
     let mut sections = Vec::new();
     match personality.preset.as_str() {
-        "concise" => sections.push(
+        "concise" => sections.push(if russian {
             "### СТИЛЬ ОТВЕТОВ\nКраткий ассистент: отвечай по делу, без вступлений и повторов. Сначала главное, затем детали только по запросу."
-                .to_string(),
-        ),
-        "jarvis" => sections.push(
+        } else {
+            "### RESPONSE STYLE\nConcise assistant: get to the point with no preambles or repetition. Lead with the answer, then add details only when asked."
+        }.to_string()),
+        "jarvis" => sections.push(if russian {
             "### СТИЛЬ ОТВЕТОВ\nТы — JARVIS: собранный, вежливый и уверенный помощник в духе Тони Старка. Говори с лёгкой сдержанной иронией, обращайся уважительно, решения предлагай чётко и по существу."
-                .to_string(),
-        ),
-        "friendly" => sections.push(
+        } else {
+            "### RESPONSE STYLE\nYou are JARVIS: a composed, polite, confident assistant in the spirit of Tony Stark. Speak with light, restrained wit, stay respectful, and give clear, practical answers."
+        }.to_string()),
+        "friendly" => sections.push(if russian {
             "### СТИЛЬ ОТВЕТОВ\nДружелюбный и тёплый ассистент: поддерживай собеседника, объясняй простыми словами, допускается лёгкий неформальный тон."
-                .to_string(),
-        ),
+        } else {
+            "### RESPONSE STYLE\nFriendly and warm assistant: be supportive, explain things in plain words, and keep a lightly informal tone."
+        }.to_string()),
         "custom" if !personality.custom_prompt.trim().is_empty() => sections.push(format!(
-            "### СТИЛЬ И ХАРАКТЕР\n{}",
+            "{}\n{}",
+            if russian {
+                "### СТИЛЬ И ХАРАКТЕР"
+            } else {
+                "### STYLE & PERSONALITY"
+            },
             personality.custom_prompt.trim()
         )),
         _ => {}
     }
     if personality.voice_concise {
-        sections.push(
+        sections.push(if russian {
             "### КРАТКОСТЬ В ГОЛОСЕ\nПри голосовых ответах отвечай максимально кратко: 1–3 коротких предложения, без длинных перечислений и простыней."
-                .to_string(),
-        );
+        } else {
+            "### VOICE CONCISENESS\nFor spoken replies, be as brief as possible: one to three short sentences, no long lists or walls of text."
+        }.to_string());
     }
     if sections.is_empty() {
         None
@@ -2361,15 +2374,26 @@ fn personality_section(personality: &PersonalitySettings) -> Option<String> {
 fn build_system_message(settings: &Settings) -> Value {
     let now = chrono::Local::now();
     let stamp = now.format("%d.%m.%Y, %H:%M").to_string();
-    let path = crate::config::resolve_runtime_path("system_prompt.txt");
-    let prompt =
-        std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string());
+    let russian = is_russian_language(&settings.language);
+    let prompt_name = if russian {
+        "system_prompt.txt"
+    } else {
+        "system_prompt_en.txt"
+    };
+    let path = crate::config::resolve_runtime_path(prompt_name);
+    let prompt = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        if russian {
+            DEFAULT_SYSTEM_PROMPT_RU.to_string()
+        } else {
+            DEFAULT_SYSTEM_PROMPT_EN.to_string()
+        }
+    });
 
     let context_path = crate::config::resolve_runtime_path("user_context.txt");
     let context = std::fs::read_to_string(&context_path).unwrap_or_default();
-    let mut prompt = with_user_context(prompt, &context);
+    let mut prompt = with_user_context(prompt, &context, russian);
 
-    if let Some(section) = personality_section(&settings.personality) {
+    if let Some(section) = personality_section(&settings.personality, russian) {
         prompt.push_str("\n\n");
         prompt.push_str(&section);
     }
@@ -2378,7 +2402,7 @@ fn build_system_message(settings: &Settings) -> Value {
     prompt.push_str(crate::pc_control::environment_passport());
 
     if settings.services.memory
-        && let Some(section) = memory_prompt_section()
+        && let Some(section) = memory_prompt_section(russian)
     {
         prompt.push_str("\n\n");
         prompt.push_str(&section);
@@ -2388,25 +2412,34 @@ fn build_system_message(settings: &Settings) -> Value {
     json!({"role": "system", "content": prompt})
 }
 
-const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../system_prompt.txt");
+const DEFAULT_SYSTEM_PROMPT_EN: &str = include_str!("../system_prompt_en.txt");
+const DEFAULT_SYSTEM_PROMPT_RU: &str = include_str!("../system_prompt.txt");
 
-fn with_user_context(mut prompt: String, context: &str) -> String {
+fn with_user_context(mut prompt: String, context: &str, russian: bool) -> String {
     let context = context.trim_start_matches('\u{feff}').trim();
     if context.is_empty() {
         return prompt;
     }
-    prompt.push_str("\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n");
+    prompt.push_str(if russian {
+        "\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n"
+    } else {
+        "\n\n### USER CONTEXT\n"
+    });
     prompt.push_str(context);
     prompt
 }
 
-fn memory_prompt_section() -> Option<String> {
+fn memory_prompt_section(russian: bool) -> Option<String> {
     let store = memory::global()?;
     let items = store.list_memories(12).ok()?;
     if items.is_empty() {
         return None;
     }
-    let mut section = String::from("### ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ\n");
+    let mut section = String::from(if russian {
+        "### ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ\n"
+    } else {
+        "### USER MEMORY\n"
+    });
     for item in items {
         let content = item.content.replace(['\n', '\r'], " ");
         let category = item.category.replace(['\n', '\r'], " ");
@@ -2521,14 +2554,23 @@ mod tests {
             preset: "jarvis".to_string(),
             ..Default::default()
         };
-        assert!(personality_section(&jarvis).unwrap().contains("JARVIS"));
+        assert!(
+            personality_section(&jarvis, false)
+                .unwrap()
+                .contains("JARVIS")
+        );
+        assert!(
+            personality_section(&jarvis, true)
+                .unwrap()
+                .contains("JARVIS")
+        );
 
         let custom = PersonalitySettings {
             preset: "custom".to_string(),
             custom_prompt: "Будь краток и точен.".to_string(),
             voice_concise: true,
         };
-        let section = personality_section(&custom).unwrap();
+        let section = personality_section(&custom, true).unwrap();
         assert!(section.contains("Будь краток и точен."));
         assert!(section.contains("КРАТКОСТЬ В ГОЛОСЕ"));
     }
@@ -2913,11 +2955,15 @@ mod tests {
 
     #[test]
     fn appends_optional_user_context() {
-        let prompt = with_user_context("base".to_string(), "  мои правила  ");
+        let prompt = with_user_context("base".to_string(), "  мои правила  ", true);
         assert!(prompt.starts_with("base\n\n### ПОЛЬЗОВАТЕЛЬСКИЙ КОНТЕКСТ\n"));
         assert!(prompt.ends_with("мои правила"));
+        let prompt_en = with_user_context("base".to_string(), "  my rules  ", false);
+        assert!(prompt_en.starts_with("base\n\n### USER CONTEXT\n"));
+        assert!(prompt_en.ends_with("my rules"));
 
-        assert_eq!(with_user_context("base".to_string(), "  \n"), "base");
+        assert_eq!(with_user_context("base".to_string(), "  \n", true), "base");
+        assert_eq!(with_user_context("base".to_string(), "  \n", false), "base");
     }
 
     #[test]

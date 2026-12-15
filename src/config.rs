@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,43 @@ use serde::{Deserialize, Serialize};
 /// from a tool call site that has no `&Config`, so it reads this instead of
 /// touching `std::env` itself.
 static ACTIVE: OnceLock<Config> = OnceLock::new();
+
+/// Live interface/assistant language used by helpers that have no `&Config`
+/// handle (tool results, trace labels, notifications).
+static RUNTIME_LANGUAGE: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn runtime_language_slot() -> &'static RwLock<String> {
+    RUNTIME_LANGUAGE.get_or_init(|| RwLock::new(DEFAULT_LANGUAGE.to_string()))
+}
+
+pub fn set_runtime_language(language: &str) {
+    if let Ok(mut guard) = runtime_language_slot().write() {
+        *guard = normalize_language(language);
+    }
+}
+
+pub fn language_is_russian() -> bool {
+    match RUNTIME_LANGUAGE.get() {
+        Some(lock) => lock
+            .read()
+            .map(|guard| guard.as_str() == "ru-RU")
+            .unwrap_or(false),
+        None => {
+            let raw = std::env::var("JARVIS_LANGUAGE").unwrap_or_default();
+            normalize_language(&raw) == "ru-RU"
+        }
+    }
+}
+
+/// Pick a localized string: Russian first when `ru-RU` is active, English
+/// otherwise (English is the default).
+pub fn tr(ru: &str, en: &str) -> String {
+    if language_is_russian() {
+        ru.to_string()
+    } else {
+        en.to_string()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -349,6 +386,8 @@ pub struct Scenario {
 pub struct Settings {
     /// 0 for legacy files without the newer sections; normalized saves write 1.
     pub schema_version: u32,
+    /// Interface and assistant language: `en-US` (default) or `ru-RU`.
+    pub language: String,
     pub llm: LlmSettings,
     pub stt: SttSettings,
     pub tts: TtsSettings,
@@ -367,6 +406,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             schema_version: 0,
+            language: DEFAULT_LANGUAGE.to_string(),
             llm: LlmSettings::default(),
             stt: SttSettings::default(),
             tts: TtsSettings::default(),
@@ -456,6 +496,7 @@ impl Settings {
 
     pub fn normalized(mut self) -> Self {
         self.schema_version = 1;
+        self.language = normalize_language(&self.language);
         self.llm.base_url = self.llm.base_url.trim().to_string();
         self.llm.model = self.llm.model.trim().to_string();
         self.stt.local_model = match self.stt.local_model.trim().to_lowercase().as_str() {
@@ -627,6 +668,7 @@ impl Settings {
         system.log_tts = cfg.log_tts;
         Self {
             schema_version: 1,
+            language: normalize_language(&cfg.language),
             llm: LlmSettings {
                 provider: cfg.llm_provider,
                 base_url: cfg.base_url.clone(),
@@ -757,6 +799,20 @@ fn parse_speech_mode(raw: Option<&str>) -> SpeechMode {
     }
 }
 
+/// Default interface/assistant language. English (American) is canonical;
+/// Russian remains a selectable locale.
+pub const DEFAULT_LANGUAGE: &str = "en-US";
+
+/// Normalize a language tag to one of the supported locales.
+pub fn normalize_language(raw: &str) -> String {
+    let value = raw.trim().to_lowercase().replace('_', "-");
+    if value == "ru" || value == "ru-ru" || value.starts_with("ru-") {
+        "ru-RU".to_string()
+    } else {
+        DEFAULT_LANGUAGE.to_string()
+    }
+}
+
 fn parse_island_mode(raw: Option<&str>) -> IslandMode {
     match raw.map(str::trim).map(str::to_lowercase).as_deref() {
         Some("active") => IslandMode::Active,
@@ -857,6 +913,7 @@ pub fn infer_llm_provider(base_url: &str) -> LlmProvider {
 
 #[derive(Clone)]
 pub struct Config {
+    pub language: String,
     pub api_key: String,
     pub llm_provider: LlmProvider,
     pub base_url: String,
@@ -1015,7 +1072,11 @@ impl Config {
 
         let settings_path_for_load = settings_path.clone();
         let db_path_for_settings = db_path.clone();
+        let language = normalize_language(
+            &std::env::var("JARVIS_LANGUAGE").unwrap_or_else(|_| DEFAULT_LANGUAGE.to_string()),
+        );
         let mut cfg = Config {
+            language,
             api_key,
             llm_provider,
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -1236,6 +1297,7 @@ impl Config {
         // Keep the store path consistent with the effective database path.
         cfg.settings_path = Settings::path(&db_path_for_settings);
         crate::logs::configure(cfg.log_stt, cfg.log_tts);
+        set_runtime_language(&cfg.language);
         Ok(cfg)
     }
 
@@ -1346,6 +1408,8 @@ impl Config {
         self.preferred_output_device = settings.preferred_output_device.clone();
         self.island_mode = settings.island_mode;
         self.sidebar_collapsed = settings.sidebar_collapsed;
+        self.language = settings.language.clone();
+        set_runtime_language(&self.language);
 
         self.refresh_model_paths();
         self.refresh_provider_keys();
@@ -1493,6 +1557,7 @@ impl Config {
     /// `<set>`/`<unset>`; raw keys and tokens never reach stdout.
     pub fn config_report(&self) -> Vec<String> {
         let stored_tavily = crate::secrets::get(&self.db_path, crate::secrets::TAVILY_API_KEY);
+        let language_line = format!("JARVIS_LANGUAGE={}", self.language);
         let stored_brightdata =
             crate::secrets::get(&self.db_path, crate::secrets::BRIGHTDATA_API_KEY);
         let tavily = self.tavily_api_key.as_deref().or(stored_tavily.as_deref());
@@ -1512,6 +1577,7 @@ impl Config {
         let custom_stt_key = self.provider_key("custom", KeyUse::Stt);
         let custom_tts_key = self.provider_key("custom", KeyUse::Tts);
         vec![
+            language_line,
             format!("JARVIS_MODEL={}", self.model),
             format!("LLM_PROVIDER={}", self.llm_provider.as_str()),
             format!("LLM_URL={}", self.base_url),
@@ -2670,5 +2736,24 @@ mod tests {
         assert_eq!(bytes[2], b':');
         assert_eq!(bytes[5], b':');
         assert_eq!(bytes[8], b'.');
+    }
+
+    #[test]
+    fn language_setting_normalizes_and_defaults_to_american_english() {
+        assert_eq!(normalize_language("en-US"), "en-US");
+        assert_eq!(normalize_language("english"), "en-US");
+        assert_eq!(normalize_language("ru-RU"), "ru-RU");
+        assert_eq!(normalize_language("ru"), "ru-RU");
+        assert_eq!(normalize_language("RU_ru"), "ru-RU");
+        assert_eq!(normalize_language("de-DE"), "en-US");
+
+        let settings = Settings::default();
+        assert_eq!(settings.language, "en-US");
+        let normalized = Settings {
+            language: "ru".to_string(),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(normalized.language, "ru-RU");
     }
 }

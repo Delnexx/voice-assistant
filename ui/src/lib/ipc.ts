@@ -94,6 +94,7 @@ export interface Scenario {
 }
 
 export interface JarvisSettings {
+  language: "en-US" | "ru-RU";
   llm: LlmSettings;
   stt: SttSettings;
   tts: TtsSettings;
@@ -269,6 +270,18 @@ export interface ApiKeyStatus {
   description: string;
 }
 
+export interface SpotifyCliStatus {
+  script_path: string;
+  script_source: "bundled" | "override" | "legacy" | "missing";
+  client_id_configured: boolean;
+  client_id_source: "env" | "config" | "none";
+  authorized: boolean;
+  has_refresh_token: boolean;
+  scopes: string[];
+  missing_scopes: string[];
+  needs_login: boolean;
+}
+
 export interface ModelStatus {
   id: string;
   group: "stt" | "tts";
@@ -300,6 +313,7 @@ export interface DownloadProgress {
 }
 
 export const fallbackSettings: JarvisSettings = {
+  language: "en-US",
   llm: {
     provider: "opencode",
     base_url: "https://opencode.ai/inference/go",
@@ -625,6 +639,18 @@ export async function listApiKeys(): Promise<ApiKeyStatus[]> {
 
 export async function setApiKey(id: string, value: string): Promise<void> {
   await invoke("set_api_key", { id, value });
+}
+
+export async function getSpotifyCliStatus(): Promise<SpotifyCliStatus> {
+  return invoke<SpotifyCliStatus>("get_spotify_cli_status");
+}
+
+export async function setSpotifyClientId(clientId: string): Promise<SpotifyCliStatus> {
+  return invoke<SpotifyCliStatus>("set_spotify_client_id", { clientId });
+}
+
+export async function loginSpotifyCli(): Promise<SpotifyCliStatus> {
+  return invoke<SpotifyCliStatus>("login_spotify_cli");
 }
 
 export async function getSettings(): Promise<JarvisSettings> {
