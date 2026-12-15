@@ -34,6 +34,7 @@ import {
   type InitialState,
   type IslandMode,
   type JarvisSettings,
+  type LlmTiming,
   type SourceLink,
   type ToolActivity,
   type TranscriptEntry,
@@ -92,6 +93,57 @@ function humanizeError(raw: string): string {
 
 function readSidebarState(settingsValue: boolean): boolean {
   return settingsValue;
+}
+
+function buildLlmTimingFromPerf(data: unknown): LlmTiming | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const perf = data as {
+    llm_rounds?: Array<{
+      round?: unknown;
+      ttft_ms?: unknown;
+      total_ms?: unknown;
+      first_sentence_ms?: unknown;
+    }>;
+    tools?: Array<{
+      name?: unknown;
+      duration_ms?: unknown;
+      round?: unknown;
+    }>;
+  };
+  const rawRounds = Array.isArray(perf.llm_rounds) ? perf.llm_rounds : [];
+  const rawTools = Array.isArray(perf.tools) ? perf.tools : [];
+  const tools = rawTools
+    .map((tool) => ({
+      name: String(tool.name ?? ""),
+      duration_ms: Math.max(0, Number(tool.duration_ms) || 0),
+      round: Math.max(1, Number(tool.round) || 1),
+    }))
+    .filter((tool) => tool.name.length > 0);
+  const rounds = rawRounds.map((item) => {
+    const round = Math.max(1, Number(item.round) || 1);
+    const wait_ms = Math.max(0, Number(item.ttft_ms) || 0);
+    const total_ms = Math.max(0, Number(item.total_ms) || 0);
+    const firstSentence =
+      item.first_sentence_ms === null || item.first_sentence_ms === undefined
+        ? undefined
+        : Math.max(0, Number(item.first_sentence_ms) || 0);
+    return {
+      round,
+      wait_ms,
+      generation_ms: Math.max(0, total_ms - wait_ms),
+      total_ms,
+      first_sentence_ms: firstSentence,
+      tools: tools
+        .filter((tool) => tool.round === round)
+        .map(({ name, duration_ms }) => ({ name, duration_ms })),
+    };
+  });
+  if (rounds.length === 0 && tools.length === 0) return undefined;
+  return {
+    total_ms: rounds.reduce((sum, round) => sum + round.total_ms, 0),
+    tools_ms: tools.reduce((sum, tool) => sum + tool.duration_ms, 0),
+    rounds,
+  };
 }
 
 function sourceCountLabel(count: number): string {
@@ -270,6 +322,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const pendingSourcesRef = useRef<SourceLink[]>([]);
   const pendingTraceRef = useRef<string[]>([]);
   const pendingPhasesRef = useRef<string[]>([]);
+  const pendingLlmTimingRef = useRef<LlmTiming | undefined>(undefined);
   const sawDeltasRef = useRef(false);
   const busyRef = useRef(false);
   const outputTimer = useRef<number | undefined>(undefined);
@@ -477,6 +530,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       pendingSourcesRef.current = [];
       pendingTraceRef.current = [];
       pendingPhasesRef.current = [];
+      pendingLlmTimingRef.current = undefined;
       sawDeltasRef.current = false;
       busyRef.current = false;
       setTranscript(next);
@@ -522,6 +576,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           setLiveReasoning("");
           pendingTraceRef.current = [];
           pendingPhasesRef.current = [];
+          pendingLlmTimingRef.current = undefined;
           sawDeltasRef.current = false;
         }
         if (next === "thinking") {
@@ -547,6 +602,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           pendingSourcesRef.current = [];
           pendingTraceRef.current = [];
           pendingPhasesRef.current = [];
+          pendingLlmTimingRef.current = undefined;
           sawDeltasRef.current = false;
           busyRef.current = true;
           setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
@@ -611,9 +667,11 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         const sources = pendingSourcesRef.current;
         const trace = pendingTraceRef.current;
         const finalTrace = trace;
+        const llmTiming = pendingLlmTimingRef.current;
         pendingSourcesRef.current = [];
         pendingTraceRef.current = [];
         pendingPhasesRef.current = [];
+        pendingLlmTimingRef.current = undefined;
         sawDeltasRef.current = false;
         busyRef.current = false;
         setActivity(null);
@@ -632,9 +690,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
               sources: sources.length > 0 ? sources : undefined,
               trace: finalTrace.length > 0 ? finalTrace : undefined,
               reasoning: data.reasoning?.trim() ? data.reasoning : undefined,
+              llm_timing: llmTiming,
             },
           ]);
         }
+      } else if (event.type === "turn_perf") {
+        pendingLlmTimingRef.current = buildLlmTimingFromPerf(event.data);
       } else if (event.type === "tool_started") {
         const data = event.data as { name?: string; detail?: string };
         const detail = data.detail?.trim() || undefined;
@@ -735,6 +796,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         pendingSourcesRef.current = [];
         pendingTraceRef.current = [];
         pendingPhasesRef.current = [];
+        pendingLlmTimingRef.current = undefined;
         sawDeltasRef.current = false;
         if (duringTurn) {
           setTranscript((current) => [
@@ -894,6 +956,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     pendingSourcesRef.current = [];
     pendingTraceRef.current = [];
     pendingPhasesRef.current = [];
+    pendingLlmTimingRef.current = undefined;
     sawDeltasRef.current = false;
     busyRef.current = true;
     setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
@@ -918,6 +981,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     pendingSourcesRef.current = [];
     pendingTraceRef.current = [];
     pendingPhasesRef.current = [];
+    pendingLlmTimingRef.current = undefined;
     sawDeltasRef.current = false;
     busyRef.current = false;
     setActivity(null);

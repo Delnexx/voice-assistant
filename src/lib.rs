@@ -9,6 +9,7 @@ pub mod config;
 pub mod confirm;
 pub mod engine;
 pub mod llm;
+pub mod logs;
 pub mod mcp;
 pub mod mcp_catalog;
 pub mod memory;

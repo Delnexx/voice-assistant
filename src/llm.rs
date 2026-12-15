@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,6 +30,9 @@ pub struct LlmRoundMetrics {
 pub struct ToolCallMetrics {
     pub name: String,
     pub duration_ms: u64,
+    /// 1-based LLM round that requested this tool call.
+    #[serde(default)]
+    pub round: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,6 +367,19 @@ fn looks_like_negative_result_claim(lower: &str, tokens: &[&str]) -> bool {
         "такого приложения не нашлось",
         "open_app его не наш",
         "open_app не наш",
+        "не найден",
+        "не найдена",
+        "не найдено",
+        "не найдены",
+        "не найдётся",
+        "страница недоступна",
+        "сервер недоступен",
+        "недоступн",
+        "not found",
+        "http 404",
+        "http 500",
+        "http 502",
+        "http 503",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -996,7 +1012,6 @@ pub async fn run_turn_with_metrics(
     let mut corrective_used = false;
     let mut open_app_failed = false;
     let mut tool_error_seen = false;
-    let mut tool_succeeded = false;
 
     // Let the model pick and chain tools. Only the final safety round forbids
     // calls so the turn always ends with a spoken answer.
@@ -1037,13 +1052,11 @@ pub async fn run_turn_with_metrics(
         // Gate the first answer to an action request and any follow-up after a
         // failed action, so a model cannot claim success it never achieved.
         let gate_claims = action_request
-            && (round == 0
-                || corrective_pending
-                || open_app_failed
-                || (tool_error_seen && !tool_succeeded));
+            && (round == 0 || corrective_pending || open_app_failed || tool_error_seen);
         // After a real tool error an honest "not found / access denied" answer
-        // is backed by that result. Keep guarding false success claims only.
-        let allow_negative_claims = open_app_failed || (tool_error_seen && !tool_succeeded);
+        // is backed by that result. Keep guarding false success claims only,
+        // including mixed batches where some calls succeeded and others failed.
+        let allow_negative_claims = open_app_failed || tool_error_seen;
         let streamed = stream_once(
             client,
             cfg,
@@ -1151,45 +1164,24 @@ pub async fn run_turn_with_metrics(
             "tool_calls": calls_json
         }));
 
-        for call in &calls {
-            if interrupted.load(Ordering::Relaxed) {
-                return (Err(anyhow::anyhow!("interrupted")), metrics);
-            }
-            let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
-            let blocked_browser_for_playback = playback_command
-                && matches!(call.name.as_str(), "web_search" | "fetch_page" | "open_url");
-            let blocked_mcp_bypass = mcp_only_turn && !call.name.starts_with("mcp__");
-            let blocked_open_app_fallback = open_app_failed
-                && matches!(call.name.as_str(), "open_app" | "run_command" | "open_url");
-            let result = if blocked_open_app_fallback {
-                "open_app уже завершился ошибкой в этом ходе. Не подменяй запрошенное приложение другим, не ищи обходные пути через run_command/open_url и не утверждай, что запуск выполнен. Сообщи ошибку open_app и попроси уточнить путь или название.".to_string()
-            } else if blocked_mcp_bypass {
-                "Пользователь явно попросил использовать MCP. Не обходи отказ или ограничение MCP другими инструментами (read_file, list_dir, run_command, open_url, web_search и т.п.). Сообщи пользователю результат или ограничение именно MCP-инструмента.".to_string()
-            } else if blocked_browser_for_playback {
-                "Не используй web_search, fetch_page или open_url для команд включения музыки и управления воспроизведением. Сразу вызови play_music или mcp__spotify__play (или spotify_control для паузы/переключения) с названием из просьбы пользователя; если трек не нашёлся — уточни у пользователя.".to_string()
-            } else if call.name == "web_search" && search_results_count >= 1 {
-                // Avoid spending another full model round + search timeout when
-                // results are already available in this turn.
-                "Поиск уже выполнен в этом ходе и дал достаточно источников. Используй уже полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string()
-            } else if seen.insert(key) {
-                (callbacks.on_tool_started)(
-                    &call.name,
-                    &tool_started_detail(&call.name, &call.args),
-                );
-                let call_args = if call.name == "web_search" || is_music_play_tool(&call.name) {
-                    with_user_query_arg(&call.args, &user_request)
-                } else {
-                    call.args.clone()
-                };
-                let outcome = match cancellable(
-                    interrupted,
-                    tools::execute_timed(client, cfg, &call.name, &call_args),
-                )
-                .await
-                {
-                    Some(outcome) => outcome,
-                    None => return (Err(anyhow::anyhow!("interrupted")), metrics),
-                };
+        macro_rules! push_tool_result {
+            ($call:expr, $result:expr) => {{
+                let call = $call;
+                let result: String = $result;
+                let preview = result.lines().next().unwrap_or("");
+                tool_notes.push(format!("{} -> {}", call.name, truncate(preview, 120)));
+                history.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result
+                }));
+            }};
+        }
+
+        macro_rules! finish_tool_call {
+            ($call:expr, $outcome:expr) => {{
+                let call = $call;
+                let outcome = $outcome;
                 let preview = outcome.output.lines().next().unwrap_or("");
                 let summary = match (outcome.capture_ms, outcome.vision_http_ms) {
                     (Some(cap), Some(http)) => format!(
@@ -1223,6 +1215,7 @@ pub async fn run_turn_with_metrics(
                 metrics.tools.push(ToolCallMetrics {
                     name: call.name.clone(),
                     duration_ms: outcome.duration_ms,
+                    round: round + 1,
                     capture_ms: outcome.capture_ms,
                     vision_http_ms: outcome.vision_http_ms,
                 });
@@ -1234,32 +1227,137 @@ pub async fn run_turn_with_metrics(
                     if call.name == "open_app" {
                         open_app_failed = true;
                     }
-                } else {
-                    tool_succeeded = true;
                 }
-                if !outcome.output.starts_with("Ошибка инструмента")
-                    && call_starts_media(&call.name, &call.args)
-                {
+                if !failed && call_starts_media(&call.name, &call.args) {
                     metrics.started_media = true;
                 }
                 if call.name == "web_search"
                     && !outcome.output.starts_with("Поиск не дал")
-                    && !outcome.output.starts_with("Ошибка инструмента")
+                    && !failed
                 {
                     search_results_count =
                         search_results_count.saturating_add(outcome.sources.len().max(1));
                 }
-                outcome.output
+                tool_notes.push(format!("{} -> {}", call.name, truncate(preview, 120)));
+                history.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": outcome.output
+                }));
+            }};
+        }
+
+        let mut index = 0;
+        while index < calls.len() {
+            if interrupted.load(Ordering::Relaxed) {
+                return (Err(anyhow::anyhow!("interrupted")), metrics);
+            }
+            let call = &calls[index];
+            let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
+            let blocked_browser_for_playback = playback_command
+                && matches!(call.name.as_str(), "web_search" | "fetch_page" | "open_url");
+            let blocked_mcp_bypass = mcp_only_turn && !call.name.starts_with("mcp__");
+            let blocked_open_app_fallback = open_app_failed
+                && matches!(call.name.as_str(), "open_app" | "run_command" | "open_url");
+            let immediate = if blocked_open_app_fallback {
+                Some("open_app уже завершился ошибкой в этом ходе. Не подменяй запрошенное приложение другим, не ищи обходные пути через run_command/open_url и не утверждай, что запуск выполнен. Сообщи ошибку open_app и попроси уточнить путь или название.".to_string())
+            } else if blocked_mcp_bypass {
+                Some("Пользователь явно попросил использовать MCP. Не обходи отказ или ограничение MCP другими инструментами (read_file, list_dir, run_command, open_url, web_search и т.п.). Сообщи пользователю результат или ограничение именно MCP-инструмента.".to_string())
+            } else if blocked_browser_for_playback {
+                Some("Не используй web_search, fetch_page или open_url для команд включения музыки и управления воспроизведением. Сразу вызови play_music или mcp__spotify__play (или spotify_control для паузы/переключения) с названием из просьбы пользователя; если трек не нашёлся — уточни у пользователя.".to_string())
+            } else if call.name == "web_search" && search_results_count >= 1 {
+                // Avoid spending another full model round + search timeout when
+                // results are already available in this turn.
+                Some("Поиск уже выполнен в этом ходе и дал достаточно источников. Используй уже полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string())
+            } else if !seen.insert(key) {
+                Some("Этот запрос уже выполнялся в текущем ходе. Используй уже полученные данные и ответь пользователю.".to_string())
             } else {
-                "Этот запрос уже выполнялся в текущем ходе. Используй уже полученные данные и ответь пользователю.".to_string()
+                None
             };
-            let preview = result.lines().next().unwrap_or("");
-            tool_notes.push(format!("{} -> {}", call.name, truncate(preview, 120)));
-            history.push(json!({
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": result
-            }));
+            if let Some(result) = immediate {
+                push_tool_result!(call, result);
+                index += 1;
+                continue;
+            }
+
+            let call_args = if call.name == "web_search" || is_music_play_tool(&call.name) {
+                with_user_query_arg(&call.args, &user_request)
+            } else {
+                call.args.clone()
+            };
+
+            if is_parallel_safe_tool(&call.name) {
+                // Execute consecutive independent calls together (for example
+                // three open_url calls with URL verification). Side-effecting
+                // and stateful tools continue to run sequentially in order.
+                let mut batch: Vec<(usize, &Call, String)> = Vec::new();
+                let mut cursor = index;
+                while cursor < calls.len() {
+                    let next = &calls[cursor];
+                    if !is_parallel_safe_tool(&next.name) {
+                        break;
+                    }
+                    if playback_command && matches!(next.name.as_str(), "fetch_page" | "open_url") {
+                        break;
+                    }
+                    if mcp_only_turn && !next.name.starts_with("mcp__") {
+                        break;
+                    }
+                    if open_app_failed
+                        && matches!(next.name.as_str(), "open_app" | "run_command" | "open_url")
+                    {
+                        break;
+                    }
+                    if cursor > index {
+                        let next_key = format!("{}:{}", next.name, next.args.trim().to_lowercase());
+                        if seen.contains(&next_key) {
+                            break;
+                        }
+                        seen.insert(next_key);
+                    }
+                    let args = if cursor == index {
+                        call_args.clone()
+                    } else {
+                        next.args.clone()
+                    };
+                    batch.push((cursor, next, args));
+                    cursor += 1;
+                }
+
+                for (_, call, args) in &batch {
+                    (callbacks.on_tool_started)(&call.name, &tool_started_detail(&call.name, args));
+                }
+                let outcomes = join_all(batch.iter().map(|(_, call, args)| {
+                    let name = call.name.clone();
+                    let args = args.clone();
+                    async move {
+                        cancellable(interrupted, tools::execute_timed(client, cfg, &name, &args))
+                            .await
+                    }
+                }))
+                .await;
+                if outcomes.iter().any(Option::is_none) {
+                    return (Err(anyhow::anyhow!("interrupted")), metrics);
+                }
+                for ((_, call, _), outcome) in batch.iter().zip(outcomes.into_iter().flatten()) {
+                    finish_tool_call!(call, outcome);
+                }
+                index = cursor;
+                continue;
+            }
+
+            (callbacks.on_tool_started)(&call.name, &tool_started_detail(&call.name, &call_args));
+            let outcome = match cancellable(
+                interrupted,
+                tools::execute_timed(client, cfg, &call.name, &call_args),
+            )
+            .await
+            {
+                Some(outcome) => outcome,
+                None => return (Err(anyhow::anyhow!("interrupted")), metrics),
+            };
+            finish_tool_call!(call, outcome);
+            index += 1;
         }
     }
 
@@ -1272,6 +1370,21 @@ fn round_mode(round: usize) -> ToolMode {
     } else {
         ToolMode::Auto
     }
+}
+
+/// Read-only/opening tools that do not mutate JARVIS or shared interactive
+/// state can run concurrently; stateful tools stay in request order.
+fn is_parallel_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "open_url"
+            | "fetch_page"
+            | "get_weather"
+            | "get_time"
+            | "system_info"
+            | "read_file"
+            | "list_dir"
+    )
 }
 
 /// Short human-readable argument shown while a tool is running. Only search
@@ -2190,9 +2303,10 @@ mod tests {
 
     use super::{
         MAX_TOOL_ROUNDS, SentenceGate, Splitter, ToolMode, anthropic_messages,
-        anthropic_request_body, api_key_header, compact_history, looks_like_action_request,
-        looks_like_unbacked_action_claim, parse_dsml_calls, request_body, requested_tool_name,
-        round_mode, strip_dsml, vision_body, wants_opencode_session,
+        anthropic_request_body, api_key_header, compact_history, is_parallel_safe_tool,
+        looks_like_action_request, looks_like_unbacked_action_claim, parse_dsml_calls,
+        request_body, requested_tool_name, round_mode, strip_dsml, vision_body,
+        wants_opencode_session,
     };
 
     #[test]
@@ -2517,6 +2631,55 @@ mod tests {
         backed_failure.feed("Не нашёл приложение с таким именем.", true, true, &say);
         assert_eq!(said.into_inner(), ["Не нашёл приложение с таким именем."]);
         assert!(backed_failure.finish().is_none());
+    }
+
+    #[test]
+    fn mixed_tool_failure_gate_accepts_honest_negative_report() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut honest = SentenceGate::default();
+        honest.feed("Открыл две ссылки, третья не найдена.", true, true, &say);
+        assert_eq!(said.into_inner(), ["Открыл две ссылки, третья не найдена."]);
+        assert!(honest.finish().is_none());
+
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut false_claim = SentenceGate::default();
+        false_claim.feed("Открыл все три ссылки.", true, true, &say);
+        assert!(said.borrow().is_empty());
+        assert_eq!(false_claim.finish().unwrap(), ["Открыл все три ссылки."]);
+    }
+
+    #[test]
+    fn parallel_safe_tools_are_limited_to_independent_operations() {
+        for name in [
+            "open_url",
+            "fetch_page",
+            "get_weather",
+            "get_time",
+            "system_info",
+            "read_file",
+            "list_dir",
+        ] {
+            assert!(
+                is_parallel_safe_tool(name),
+                "{name} should be parallel-safe"
+            );
+        }
+        for name in [
+            "web_search",
+            "open_app",
+            "run_command",
+            "write_file",
+            "play_music",
+            "window_control",
+            "mcp__filesystem__read_text_file",
+        ] {
+            assert!(
+                !is_parallel_safe_tool(name),
+                "{name} should stay sequential"
+            );
+        }
     }
 
     #[test]

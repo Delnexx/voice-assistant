@@ -303,6 +303,10 @@ pub struct SystemSettings {
     pub start_minimized: bool,
     pub close_to_tray: bool,
     pub hotkey: String,
+    /// Write STT timing diagnostics to `data/logs/stt.log`.
+    pub log_stt: bool,
+    /// Write TTS timing diagnostics to `data/logs/tts.log`.
+    pub log_tts: bool,
 }
 
 impl Default for SystemSettings {
@@ -312,6 +316,8 @@ impl Default for SystemSettings {
             start_minimized: false,
             close_to_tray: true,
             hotkey: "Ctrl+Shift+Space".to_string(),
+            log_stt: false,
+            log_tts: false,
         }
     }
 }
@@ -616,6 +622,9 @@ impl Settings {
             "piper" => "irina".to_string(),
             _ => cfg.supertonic_voice.clone(),
         };
+        let mut system = cfg.app_settings.system.clone();
+        system.log_stt = cfg.log_stt;
+        system.log_tts = cfg.log_tts;
         Self {
             schema_version: 1,
             llm: LlmSettings {
@@ -674,7 +683,7 @@ impl Settings {
             },
             services: cfg.app_settings.services.clone(),
             personality: cfg.app_settings.personality.clone(),
-            system: cfg.app_settings.system.clone(),
+            system,
             scenarios: cfg.app_settings.scenarios.clone(),
             barge_mode: cfg.voice_barge_mode,
             preferred_output_device: cfg.preferred_output_device.clone(),
@@ -896,6 +905,8 @@ pub struct Config {
     pub wake_beep: bool,
     pub debug: bool,
     pub wake_debug: bool,
+    pub log_stt: bool,
+    pub log_tts: bool,
     pub wake_silence_ms: u64,
     pub wake_timeout_secs: u64,
     pub wake_min_rms: f32,
@@ -1100,6 +1111,8 @@ impl Config {
             wake_beep: env_bool("WAKE_BEEP", false),
             debug,
             wake_debug,
+            log_stt: env_bool("JARVIS_LOG_STT", false),
+            log_tts: env_bool("JARVIS_LOG_TTS", false),
             wake_silence_ms: wake_silence_ms_from(std::env::var("WAKE_SILENCE_MS").ok().as_deref()),
             wake_timeout_secs: env_u64("WAKE_TIMEOUT_SECS", 8).clamp(2, 60),
             wake_min_rms: env_f32("WAKE_MIN_RMS", 0.01).clamp(0.0005, 0.05),
@@ -1222,6 +1235,7 @@ impl Config {
         }
         // Keep the store path consistent with the effective database path.
         cfg.settings_path = Settings::path(&db_path_for_settings);
+        crate::logs::configure(cfg.log_stt, cfg.log_tts);
         Ok(cfg)
     }
 
@@ -1246,9 +1260,14 @@ impl Config {
                 self.wake_words.join(", ")
             };
             settings.input.push_to_talk_key = self.push_to_talk_key.clone();
+            settings.system.log_stt = self.log_stt;
+            settings.system.log_tts = self.log_tts;
             settings = settings.normalized();
         }
         self.app_settings = settings.clone();
+        self.log_stt = settings.system.log_stt;
+        self.log_tts = settings.system.log_tts;
+        crate::logs::configure(self.log_stt, self.log_tts);
         self.llm_provider = settings.llm.provider;
         let base_url = if settings.llm.base_url.trim().is_empty() {
             settings.llm.provider.default_base_url().to_string()
@@ -1581,6 +1600,8 @@ impl Config {
             format!("WAKE_VAD_MODE={}", self.wake_vad_mode),
             format!("JARVIS_DEBUG={}", self.debug),
             format!("WAKE_DEBUG={}", self.wake_debug),
+            format!("JARVIS_LOG_STT={}", self.log_stt),
+            format!("JARVIS_LOG_TTS={}", self.log_tts),
             format!("ADB_BIN={}", self.adb_bin),
             secret_line("ADB_SERIAL", self.adb_serial.as_deref()),
             secret_line("LLM_API_KEY", Some(self.api_key.as_str())),
@@ -2116,6 +2137,8 @@ mod tests {
             "SOUNDVOLUMEVIEW_BIN=",
             "AUDIO_DEVICE_HEADPHONES=",
             "AUDIO_DEVICE_SPEAKERS=",
+            "JARVIS_LOG_STT=",
+            "JARVIS_LOG_TTS=",
         ] {
             assert!(
                 report.iter().any(|line| line.starts_with(key)),
@@ -2435,6 +2458,22 @@ mod tests {
         assert!((cfg.tts_volume - 0.25).abs() < f32::EPSILON);
         assert_eq!(cfg.preferred_output_device.as_deref(), Some("device-1"));
         assert_eq!(cfg.island_mode, IslandMode::Hidden);
+    }
+
+    #[test]
+    fn system_log_switches_default_off_and_roundtrip() {
+        let defaults = Settings::default();
+        assert!(!defaults.system.log_stt);
+        assert!(!defaults.system.log_tts);
+
+        let mut settings = defaults;
+        settings.system.log_stt = true;
+        settings.system.log_tts = true;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        let normalized = decoded.normalized();
+        assert!(normalized.system.log_stt);
+        assert!(normalized.system.log_tts);
     }
 
     #[test]
