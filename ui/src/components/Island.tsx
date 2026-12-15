@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { useI18n, type Translate } from "../lib/i18n";
 import {
   listenEngine,
   showMainWindow,
@@ -13,15 +14,23 @@ import {
   readIslandMode,
 } from "../lib/islandMode";
 
-const labels: Record<AssistantState, string> = {
-  idle: "Готов",
-  listening: "Слушаю...",
-  thinking: "Думаю...",
-  speaking: "Говорю...",
-  muted: "Пауза",
-};
+function stateLabel(state: AssistantState, t: Translate): string {
+  switch (state) {
+    case "idle":
+      return t("Ready", "Готов");
+    case "listening":
+      return t("Listening...", "Слушаю...");
+    case "thinking":
+      return t("Thinking...", "Думаю...");
+    case "speaking":
+      return t("Speaking...", "Говорю...");
+    case "muted":
+      return t("Paused", "Пауза");
+  }
+}
 
 export default function Island({ initial }: { initial: InitialState }) {
+  const { t } = useI18n();
   const [state, setState] = useState<AssistantState>(initial.state);
   const rootRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<AssistantState>(initial.state);
@@ -90,14 +99,14 @@ export default function Island({ initial }: { initial: InitialState }) {
         type="button"
         className={`island-capsule ${active ? "is-active" : ""} state-${state}`}
         onClick={() => void showMainWindow()}
-        aria-label="Открыть JARVIS"
+        aria-label={t("Open JARVIS", "Открыть JARVIS")}
       >
         <span className="island-orb">
           <span className="island-halo" />
           <span className="island-pulse" />
         </span>
         <span className="min-w-0 flex-1 truncate text-left text-[12.5px] font-medium tracking-[0.01em] text-[#f3f4f6]">
-          {labels[state]}
+          {stateLabel(state, t)}
         </span>
         <span className={`island-level ${active ? "is-active" : ""}`}>
           <span />

@@ -3,6 +3,9 @@ name = "jarvis-desktop"
 version = "0.1.0"
 description = "JARVIS Tauri desktop shell"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/Delnexx/voice-assistant"
+authors = ["Delnexx"]
 
 [workspace]
 

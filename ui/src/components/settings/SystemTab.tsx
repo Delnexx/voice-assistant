@@ -12,6 +12,7 @@ import {
 } from "../../lib/ipc";
 import { HotkeyCapture } from "../HotkeyCapture";
 import { Icon } from "../Icon";
+import { useI18n, type Translate } from "../../lib/i18n";
 
 const emptySummary: PcSummary = {
   apps: [],
@@ -27,13 +28,10 @@ const appNames: Record<string, string> = {
   code: "Visual Studio Code",
   discord: "Discord",
   excel: "Excel",
-  explorer: "Проводник",
   msedge: "Microsoft Edge",
   mspaint: "Paint",
   "ms-teams": "Microsoft Teams",
-  notepad: "Блокнот",
   outlook: "Outlook",
-  photos: "Фотографии",
   powershell: "PowerShell",
   spotify: "Spotify",
   steam: "Steam",
@@ -43,21 +41,41 @@ const appNames: Record<string, string> = {
   "7zfm": "7-Zip",
 };
 
-const actionKinds: { id: string; label: string; placeholder: string }[] = [
-  { id: "open_app", label: "Открыть приложение", placeholder: "Например: VS Code" },
-  { id: "open_url", label: "Открыть сайт", placeholder: "https://..." },
-  { id: "set_volume", label: "Установить громкость", placeholder: "30" },
-  { id: "switch_output", label: "Переключить звук", placeholder: "наушники / колонки" },
-  {
-    id: "close_windows",
-    label: "Закрыть окна",
-    placeholder: "Заголовок окна; пусто — свернуть все",
-  },
-  { id: "run_command", label: "Выполнить команду", placeholder: "Например: code ." },
-];
+function actionKinds(t: Translate): { id: string; label: string; placeholder: string }[] {
+  return [
+    {
+      id: "open_app",
+      label: t("Open application", "Открыть приложение"),
+      placeholder: t("For example: VS Code", "Например: VS Code"),
+    },
+    { id: "open_url", label: t("Open website", "Открыть сайт"), placeholder: "https://..." },
+    { id: "set_volume", label: t("Set volume", "Установить громкость"), placeholder: "30" },
+    {
+      id: "switch_output",
+      label: t("Switch audio output", "Переключить звук"),
+      placeholder: t("headphones / speakers", "наушники / колонки"),
+    },
+    {
+      id: "close_windows",
+      label: t("Close windows", "Закрыть окна"),
+      placeholder: t(
+        "Window title; leave empty to minimize all",
+        "Заголовок окна; пусто — свернуть все",
+      ),
+    },
+    {
+      id: "run_command",
+      label: t("Run command", "Выполнить команду"),
+      placeholder: t("For example: code .", "Например: code ."),
+    },
+  ];
+}
 
-function appLabel(name: string): string {
+function appLabel(name: string, t: Translate): string {
   const key = name.replace(/\.exe$/i, "").trim().toLowerCase();
+  if (key === "explorer") return t("File Explorer", "Проводник");
+  if (key === "notepad") return t("Notepad", "Блокнот");
+  if (key === "photos") return t("Photos", "Фотографии");
   return appNames[key] ?? name.replace(/\.exe$/i, "").trim();
 }
 
@@ -109,6 +127,8 @@ export default function SystemTab({
   onSave: (settings: JarvisSettings) => Promise<void>;
   onNotice: (message: string) => void;
 }) {
+  const { t } = useI18n();
+  const kinds = actionKinds(t);
   const [summary, setSummary] = useState<PcSummary>(emptySummary);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -128,7 +148,7 @@ export default function SystemTab({
         if (active) setSummary(next);
       })
       .catch(() => {
-        if (active) setError("Не удалось загрузить список программ.");
+        if (active) setError(t("Failed to load the list of programs.", "Не удалось загрузить список программ."));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -156,9 +176,9 @@ export default function SystemTab({
     setError("");
     try {
       setSummary(await rescanPcMap());
-      onNotice("Список программ и папок обновлён.");
+      onNotice(t("The list of programs and folders has been updated.", "Список программ и папок обновлён."));
     } catch {
-      setError("Не удалось обновить список. Попробуйте ещё раз.");
+      setError(t("Failed to refresh the list. Please try again.", "Не удалось обновить список. Попробуйте ещё раз."));
     } finally {
       setBusy(false);
     }
@@ -175,11 +195,14 @@ export default function SystemTab({
       setAutostartState(saved.system.start_with_windows);
       onNotice(
         enabled
-          ? "Автозапуск вместе с Windows включён."
-          : "Автозапуск вместе с Windows отключён.",
+          ? t("Launch at Windows startup enabled.", "Автозапуск вместе с Windows включён.")
+          : t("Launch at Windows startup disabled.", "Автозапуск вместе с Windows отключён."),
       );
     } catch (err) {
-      onNotice(String(err).replace(/^Error:\s*/i, "") || "Не удалось изменить автозапуск.");
+      onNotice(
+        String(err).replace(/^Error:\s*/i, "") ||
+          t("Failed to change autostart.", "Не удалось изменить автозапуск."),
+      );
     } finally {
       setAutostartBusy(false);
     }
@@ -191,10 +214,17 @@ export default function SystemTab({
     try {
       const saved = await setHotkey(combo);
       setHotkeyValue(saved.system.hotkey);
-      onNotice(`Горячая клавиша изменена: ${saved.system.hotkey}`);
+      onNotice(
+        t("Hotkey changed: {hotkey}", "Горячая клавиша изменена: {hotkey}", {
+          hotkey: saved.system.hotkey,
+        }),
+      );
     } catch (err) {
       setHotkeyValue(previous);
-      onNotice(String(err).replace(/^Error:\s*/i, "") || "Не удалось назначить клавишу.");
+      onNotice(
+        String(err).replace(/^Error:\s*/i, "") ||
+          t("Failed to assign the hotkey.", "Не удалось назначить клавишу."),
+      );
     }
   };
 
@@ -217,9 +247,10 @@ export default function SystemTab({
   };
 
   const addWorkPreset = () => {
+    const workMode = t("Work Mode", "Режим работы");
     addScenario({
-      name: "Режим работы",
-      trigger: "Режим работы",
+      name: workMode,
+      trigger: workMode,
       enabled: true,
       actions: [
         { kind: "open_app", value: "Visual Studio Code" },
@@ -274,9 +305,9 @@ export default function SystemTab({
     try {
       await onSave({ ...settings, scenarios });
       scenariosDirty.current = false;
-      onNotice("Сценарии сохранены.");
+      onNotice(t("Scenarios saved.", "Сценарии сохранены."));
     } catch {
-      onNotice("Не удалось сохранить сценарии.");
+      onNotice(t("Failed to save scenarios.", "Не удалось сохранить сценарии."));
     } finally {
       setScenariosBusy(false);
     }
@@ -294,51 +325,59 @@ export default function SystemTab({
                 <Icon name="computer" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Поведение приложения</h2>
-                <p className="card-desc">Автозапуск, трей и запуск окна</p>
+                <h2 className="card-title">{t("Application behavior", "Поведение приложения")}</h2>
+                <p className="card-desc">{t("Autostart, tray, and window startup", "Автозапуск, трей и запуск окна")}</p>
               </div>
             </div>
           </div>
           <div className="toggle-list">
             <div className="toggle-row">
               <div className="toggle-row-copy">
-                <span className="toggle-row-title">Автозапуск вместе с Windows</span>
+                <span className="toggle-row-title">{t("Launch at Windows startup", "Автозапуск вместе с Windows")}</span>
                 <span className="field-hint">
-                  Добавляет JARVIS в автозагрузку текущего пользователя.
+                  {t(
+                    "Adds JARVIS to the current user's startup items.",
+                    "Добавляет JARVIS в автозагрузку текущего пользователя.",
+                  )}
                 </span>
               </div>
               <Toggle
                 checked={autostart}
                 disabled={autostartBusy}
                 onChange={(enabled) => void toggleAutostart(enabled)}
-                label="Автозапуск вместе с Windows"
+                label={t("Launch at Windows startup", "Автозапуск вместе с Windows")}
               />
             </div>
             <div className="toggle-row">
               <div className="toggle-row-copy">
-                <span className="toggle-row-title">Запускать свёрнутым в трей</span>
+                <span className="toggle-row-title">{t("Start minimized to tray", "Запускать свёрнутым в трей")}</span>
                 <span className="field-hint">
-                  При старте окно не показывается — JARVIS ждёт в трее и на горячей
-                  клавише.
+                  {t(
+                    "On startup the window stays hidden — JARVIS waits in the tray and on the hotkey.",
+                    "При старте окно не показывается — JARVIS ждёт в трее и на горячей клавише.",
+                  )}
                 </span>
               </div>
               <Toggle
                 checked={settings.system.start_minimized}
                 onChange={(start_minimized) => saveSystem({ start_minimized })}
-                label="Запускать свёрнутым в трей"
+                label={t("Start minimized to tray", "Запускать свёрнутым в трей")}
               />
             </div>
             <div className="toggle-row">
               <div className="toggle-row-copy">
-                <span className="toggle-row-title">Сворачивать в трей при закрытии</span>
+                <span className="toggle-row-title">{t("Minimize to tray on close", "Сворачивать в трей при закрытии")}</span>
                 <span className="field-hint">
-                  Кнопка закрытия окна скрывает JARVIS в трей вместо выхода.
+                  {t(
+                    "The window close button hides JARVIS in the tray instead of exiting.",
+                    "Кнопка закрытия окна скрывает JARVIS в трей вместо выхода.",
+                  )}
                 </span>
               </div>
               <Toggle
                 checked={settings.system.close_to_tray}
                 onChange={(close_to_tray) => saveSystem({ close_to_tray })}
-                label="Сворачивать в трей при закрытии"
+                label={t("Minimize to tray on close", "Сворачивать в трей при закрытии")}
               />
             </div>
           </div>
@@ -351,15 +390,17 @@ export default function SystemTab({
                 <Icon name="keyboard" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Горячая клавиша</h2>
-                <p className="card-desc">Показать окно или прервать ответ</p>
+                <h2 className="card-title">{t("Hotkey", "Горячая клавиша")}</h2>
+                <p className="card-desc">{t("Show the window or interrupt a response", "Показать окно или прервать ответ")}</p>
               </div>
             </div>
           </div>
           <HotkeyCapture value={hotkeyValue} onChange={(combo) => void changeHotkey(combo)} />
           <p className="card-footnote">
-            Нажмите на поле и введите новое сочетание (например, Ctrl+Shift+J). Если JARVIS
-            уже говорит, нажатие остановит ответ.
+            {t(
+              "Click the field and enter a new key combination (for example, Ctrl+Shift+J). If JARVIS is already speaking, pressing it stops the response.",
+              "Нажмите на поле и введите новое сочетание (например, Ctrl+Shift+J). Если JARVIS уже говорит, нажатие остановит ответ.",
+            )}
           </p>
         </section>
       </div>
@@ -371,10 +412,12 @@ export default function SystemTab({
               <Icon name="file" className="h-[18px] w-[18px]" />
             </span>
             <div>
-              <h2 className="card-title">Логи STT и TTS</h2>
+              <h2 className="card-title">{t("STT and TTS logs", "Логи STT и TTS")}</h2>
               <p className="card-desc">
-                Тайминги распознавания и синтеза речи не показываются в чате —
-                включайте отдельные файлы логов для диагностики
+                {t(
+                  "Speech recognition and synthesis timings are not shown in chat — enable separate log files for diagnostics",
+                  "Тайминги распознавания и синтеза речи не показываются в чате — включайте отдельные файлы логов для диагностики",
+                )}
               </p>
             </div>
           </div>
@@ -382,34 +425,42 @@ export default function SystemTab({
         <div className="toggle-list">
           <div className="toggle-row">
             <div className="toggle-row-copy">
-              <span className="toggle-row-title">Лог STT</span>
+              <span className="toggle-row-title">{t("STT log", "Лог STT")}</span>
               <span className="field-hint">
-                Пишет этапы VAD, записи, распознавания и алиасов в data/logs/stt.log.
+                {t(
+                  "Writes VAD, recording, recognition, and alias stages to data/logs/stt.log.",
+                  "Пишет этапы VAD, записи, распознавания и алиасов в data/logs/stt.log.",
+                )}
               </span>
             </div>
             <Toggle
               checked={Boolean(settings.system.log_stt)}
               onChange={(log_stt) => saveSystem({ log_stt })}
-              label="Лог STT"
+              label={t("STT log", "Лог STT")}
             />
           </div>
           <div className="toggle-row">
             <div className="toggle-row-copy">
-              <span className="toggle-row-title">Лог TTS</span>
+              <span className="toggle-row-title">{t("TTS log", "Лог TTS")}</span>
               <span className="field-hint">
-                Пишет прогрев, синтез по фразам и воспроизведение в data/logs/tts.log.
+                {t(
+                  "Writes warm-up, phrase synthesis, and playback to data/logs/tts.log.",
+                  "Пишет прогрев, синтез по фразам и воспроизведение в data/logs/tts.log.",
+                )}
               </span>
             </div>
             <Toggle
               checked={Boolean(settings.system.log_tts)}
               onChange={(log_tts) => saveSystem({ log_tts })}
-              label="Лог TTS"
+              label={t("TTS log", "Лог TTS")}
             />
           </div>
         </div>
         <p className="card-footnote">
-          Файлы лежат в data/logs рядом с jarvis.db, ротация — до 2 МБ на файл.
-          Логи не содержат текста реплик и ключей; переключатели применяются сразу.
+          {t(
+            "Files live in data/logs next to jarvis.db, with rotation up to 2 MB per file. Logs do not contain utterance text or keys; toggles apply immediately.",
+            "Файлы лежат в data/logs рядом с jarvis.db, ротация — до 2 МБ на файл. Логи не содержат текста реплик и ключей; переключатели применяются сразу.",
+          )}
         </p>
       </section>
 
@@ -420,21 +471,23 @@ export default function SystemTab({
               <Icon name="spark" className="h-[18px] w-[18px]" />
             </span>
             <div>
-              <h2 className="card-title">Сценарии и голосовые макросы</h2>
+              <h2 className="card-title">{t("Scenarios and voice macros", "Сценарии и голосовые макросы")}</h2>
               <p className="card-desc">
-                Когда вы произносите фразу-триггер, JARVIS выполняет цепочку действий:
-                открывает приложения, меняет громкость и звук, закрывает окна
+                {t(
+                  "When you say the trigger phrase, JARVIS runs a chain of actions: opens apps, changes volume and audio output, and closes windows",
+                  "Когда вы произносите фразу-триггер, JARVIS выполняет цепочку действий: открывает приложения, меняет громкость и звук, закрывает окна",
+                )}
               </p>
             </div>
           </div>
           <div className="card-head-actions">
             <button type="button" className="btn-secondary" onClick={addWorkPreset}>
               <Icon name="spark" className="h-4 w-4" />
-              Шаблон «Режим работы»
+              {t("Work Mode template", "Шаблон «Режим работы»")}
             </button>
             <button type="button" className="btn-secondary" onClick={() => addScenario()}>
               <Icon name="plus" className="h-4 w-4" />
-              Новый сценарий
+              {t("New scenario", "Новый сценарий")}
             </button>
             <button
               type="button"
@@ -443,7 +496,7 @@ export default function SystemTab({
               disabled={scenariosBusy}
             >
               <Icon name="check" className="h-4 w-4" />
-              {scenariosBusy ? "Сохраняю..." : "Сохранить сценарии"}
+              {scenariosBusy ? t("Saving...", "Сохраняю...") : t("Save scenarios", "Сохранить сценарии")}
             </button>
           </div>
         </div>
@@ -452,8 +505,10 @@ export default function SystemTab({
           <div className="empty-state">
             <Icon name="spark" className="h-6 w-6 text-[#9ca3af]" />
             <p>
-              Сценариев пока нет. Создайте свой или нажмите «Шаблон „Режим работы“» —
-              затем скажите: «Режим работы».
+              {t(
+                "No scenarios yet. Create your own or click the \"Work Mode template\" button — then say: \"Work Mode\".",
+                "Сценариев пока нет. Создайте свой или нажмите «Шаблон „Режим работы“» — затем скажите: «Режим работы».",
+              )}
             </p>
           </div>
         ) : (
@@ -462,22 +517,22 @@ export default function SystemTab({
               <div key={scenario.id} className="scenario-card">
                 <div className="scenario-head">
                   <label className="field scenario-field">
-                    <span className="field-label">Название</span>
+                    <span className="field-label">{t("Name", "Название")}</span>
                     <input
                       className="field-input"
                       value={scenario.name}
-                      placeholder="Режим работы"
+                      placeholder={t("Work Mode", "Режим работы")}
                       onChange={(event) =>
                         updateScenario(scenarioIndex, { name: event.target.value })
                       }
                     />
                   </label>
                   <label className="field scenario-field">
-                    <span className="field-label">Когда я говорю</span>
+                    <span className="field-label">{t("When I say", "Когда я говорю")}</span>
                     <input
                       className="field-input"
                       value={scenario.trigger}
-                      placeholder="Режим работы"
+                      placeholder={t("Work Mode", "Режим работы")}
                       onChange={(event) =>
                         updateScenario(scenarioIndex, { trigger: event.target.value })
                       }
@@ -489,7 +544,9 @@ export default function SystemTab({
                       onChange={(enabled) =>
                         updateScenario(scenarioIndex, { enabled })
                       }
-                      label={`Включить сценарий ${scenario.name || scenarioIndex + 1}`}
+                      label={t("Enable scenario {name}", "Включить сценарий {name}", {
+                        name: scenario.name || scenarioIndex + 1,
+                      })}
                     />
                     <button
                       type="button"
@@ -497,8 +554,8 @@ export default function SystemTab({
                       onClick={() =>
                         markScenarios(scenarios.filter((_, i) => i !== scenarioIndex))
                       }
-                      aria-label="Удалить сценарий"
-                      title="Удалить сценарий"
+                      aria-label={t("Delete scenario", "Удалить сценарий")}
+                      title={t("Delete scenario", "Удалить сценарий")}
                     >
                       <Icon name="trash" className="h-4 w-4" />
                     </button>
@@ -506,10 +563,9 @@ export default function SystemTab({
                 </div>
 
                 <div className="scenario-actions">
-                  <span className="field-label">Действия по порядку</span>
+                  <span className="field-label">{t("Actions in order", "Действия по порядку")}</span>
                   {scenario.actions.map((action, actionIndex) => {
-                    const meta =
-                      actionKinds.find((kind) => kind.id === action.kind) ?? actionKinds[0];
+                    const meta = kinds.find((kind) => kind.id === action.kind) ?? kinds[0];
                     return (
                       <div key={`${scenario.id}-${actionIndex}`} className="scenario-action-row">
                         <select
@@ -520,9 +576,9 @@ export default function SystemTab({
                               kind: event.target.value,
                             })
                           }
-                          aria-label="Тип действия"
+                          aria-label={t("Action type", "Тип действия")}
                         >
-                          {actionKinds.map((kind) => (
+                          {kinds.map((kind) => (
                             <option key={kind.id} value={kind.id}>
                               {kind.label}
                             </option>
@@ -538,14 +594,14 @@ export default function SystemTab({
                               value: event.target.value,
                             })
                           }
-                          aria-label="Значение действия"
+                          aria-label={t("Action value", "Значение действия")}
                         />
                         <button
                           type="button"
                           className="icon-button"
                           onClick={() => removeAction(scenarioIndex, actionIndex)}
-                          aria-label="Убрать действие"
-                          title="Убрать действие"
+                          aria-label={t("Remove action", "Убрать действие")}
+                          title={t("Remove action", "Убрать действие")}
                         >
                           <Icon name="close" className="h-4 w-4" />
                         </button>
@@ -562,7 +618,7 @@ export default function SystemTab({
                     }
                   >
                     <Icon name="plus" className="h-4 w-4" />
-                    Добавить действие
+                    {t("Add action", "Добавить действие")}
                   </button>
                 </div>
               </div>
@@ -570,8 +626,10 @@ export default function SystemTab({
           </div>
         )}
         <p className="card-footnote">
-          Сценарии хранятся в data/settings.json и применяются сразу после сохранения.
-          Команды из сценариев подчиняются правилам вкладки «Сервисы».
+          {t(
+            "Scenarios are stored in data/settings.json and apply immediately after saving. Scenario commands follow the rules on the Services tab.",
+            "Сценарии хранятся в data/settings.json и применяются сразу после сохранения. Команды из сценариев подчиняются правилам вкладки «Сервисы».",
+          )}
         </p>
       </section>
 
@@ -582,9 +640,12 @@ export default function SystemTab({
               <Icon name="computer" className="h-[18px] w-[18px]" />
             </span>
             <div>
-              <h2 className="card-title">Программы на компьютере</h2>
+              <h2 className="card-title">{t("Programs on this PC", "Программы на компьютере")}</h2>
               <p className="card-desc">
-                JARVIS знает установленные программы, чтобы быстрее открывать нужное
+                {t(
+                  "JARVIS knows the installed programs so it can open what you need faster",
+                  "JARVIS знает установленные программы, чтобы быстрее открывать нужное",
+                )}
               </p>
             </div>
           </div>
@@ -595,7 +656,7 @@ export default function SystemTab({
             disabled={busy}
           >
             <Icon name="refresh" className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} />
-            {busy ? "Обновляю..." : "Обновить список"}
+            {busy ? t("Refreshing...", "Обновляю...") : t("Refresh list", "Обновить список")}
           </button>
         </div>
 
@@ -604,35 +665,37 @@ export default function SystemTab({
         <div className="grid gap-3 sm:grid-cols-3">
           <div className="stat-card">
             <span className="stat-value">{loading ? "—" : summary.apps.length}</span>
-            <span className="stat-label">программ</span>
+            <span className="stat-label">{t("programs", "программ")}</span>
           </div>
           <div className="stat-card">
             <span className="stat-value">{loading ? "—" : summary.folders.length}</span>
-            <span className="stat-label">папок</span>
+            <span className="stat-label">{t("folders", "папок")}</span>
           </div>
           <div className="stat-card">
             <span className="stat-value">{loading ? "—" : scenarios.length}</span>
-            <span className="stat-label">сценариев</span>
+            <span className="stat-label">{t("scenarios", "сценариев")}</span>
           </div>
         </div>
 
         <div className="mt-4">
           {loading ? (
-            <p className="history-empty">Загружаю...</p>
+            <p className="history-empty">{t("Loading...", "Загружаю...")}</p>
           ) : visibleApps.length === 0 ? (
             <p className="history-empty">
-              Пока ничего не найдено. Нажмите «Обновить список».
+              {t("Nothing found yet. Click \"Refresh list\".", "Пока ничего не найдено. Нажмите «Обновить список».")}
             </p>
           ) : (
             <div className="flex flex-wrap gap-1.5">
               {visibleApps.map((app) => (
                 <span key={app} className="app-chip">
-                  {appLabel(app)}
+                  {appLabel(app, t)}
                 </span>
               ))}
               {summary.apps.length > visibleApps.length && (
                 <span className="app-chip is-muted">
-                  +{summary.apps.length - visibleApps.length} ещё
+                  {t("+{count} more", "+{count} ещё", {
+                    count: summary.apps.length - visibleApps.length,
+                  })}
                 </span>
               )}
             </div>

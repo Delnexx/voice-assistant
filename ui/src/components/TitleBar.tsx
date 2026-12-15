@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useI18n, type Translate } from "../lib/i18n";
 import type { AudioOutput } from "../lib/ipc";
 import { Icon } from "./Icon";
 import { VolumeSlider } from "./VolumeSlider";
@@ -18,17 +19,17 @@ interface TitleBarProps {
   onHide: () => void;
 }
 
-function humanDeviceName(name: string): string {
+function humanDeviceName(name: string, t: Translate): string {
   const clean = name.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
   const lower = clean.toLowerCase();
   if (lower.includes("headphone") || lower.includes("headset") || lower.includes("наушник")) {
-    return "Наушники";
+    return t("Headphones", "Наушники");
   }
-  if (lower.includes("speaker") || lower.includes("колонк")) return "Колонки";
+  if (lower.includes("speaker") || lower.includes("колонк")) return t("Output", "Вывод");
   if (lower.includes("monitor") || lower.includes("display") || lower.includes("монитор")) {
-    return "Монитор";
+    return t("Monitor", "Монитор");
   }
-  return clean || "Устройство вывода";
+  return clean || t("Output device", "Устройство вывода");
 }
 
 export default function TitleBar({
@@ -45,6 +46,7 @@ export default function TitleBar({
   onToggleMaximize,
   onHide,
 }: TitleBarProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
 
@@ -68,7 +70,7 @@ export default function TitleBar({
     outputs.find((output) => output.id === selectedOutput) ??
     outputs.find((output) => output.is_default) ??
     outputs[0];
-  const label = active ? humanDeviceName(active.name) : "Нет устройств";
+  const label = active ? humanDeviceName(active.name, t) : t("No devices", "Нет устройств");
 
   return (
     <header className="titlebar" data-tauri-drag-region>
@@ -90,7 +92,7 @@ export default function TitleBar({
                 onRefreshVolumes();
               }}
               aria-expanded={open}
-              aria-label="Устройство вывода и громкость"
+              aria-label={t("Output device and volume", "Устройство вывода и громкость")}
             >
               <Icon name="speaker" className="h-[15px] w-[15px]" />
               <span className="titlebar-device-label">{label}</span>
@@ -99,11 +101,11 @@ export default function TitleBar({
 
             {open && (
               <div className="glass-popover titlebar-popover">
-                <p className="popover-label">Устройство вывода</p>
+                <p className="popover-label">{t("Output device", "Устройство вывода")}</p>
                 <div className="scrollbar-soft mt-2 max-h-[184px] space-y-1 overflow-y-auto pr-1">
                   {outputs.length === 0 && (
                     <p className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 text-[12px] text-[#9ca3af]">
-                      Устройства пока не найдены
+                      {t("No devices found yet", "Устройства пока не найдены")}
                     </p>
                   )}
                   {outputs.map((output) => {
@@ -120,7 +122,7 @@ export default function TitleBar({
                             {output.name}
                           </span>
                           <span className="mt-0.5 block truncate text-[11px] text-[#9ca3af]">
-                            {output.adapter || "Системное устройство"}
+                            {output.adapter || t("System device", "Системное устройство")}
                           </span>
                         </span>
                         {selected && <Icon name="check" className="h-4 w-4 text-[#8be9ff]" />}
@@ -131,13 +133,13 @@ export default function TitleBar({
 
                 <div className="mt-4 space-y-4 border-t border-white/[0.08] pt-4">
                   <VolumeSlider
-                    label="Громкость вывода"
+                    label={t("Output volume", "Громкость вывода")}
                     value={outputVolume}
                     onChange={onOutputVolume}
                     disabled={outputs.length === 0}
                   />
                   <VolumeSlider
-                    label="Громкость Джарвиса"
+                    label={t("Jarvis volume", "Громкость Джарвиса")}
                     value={ttsVolume}
                     onChange={onTtsVolume}
                   />
@@ -153,8 +155,8 @@ export default function TitleBar({
               type="button"
               className="titlebar-button"
               onClick={onMinimize}
-              aria-label="Свернуть"
-              title="Свернуть"
+              aria-label={t("Minimize", "Свернуть")}
+              title={t("Minimize", "Свернуть")}
             >
               <Icon name="minimize" className="h-4 w-4" />
             </button>
@@ -162,8 +164,8 @@ export default function TitleBar({
               type="button"
               className="titlebar-button"
               onClick={onToggleMaximize}
-              aria-label={maximized ? "Восстановить" : "Развернуть"}
-              title={maximized ? "Восстановить" : "Развернуть"}
+              aria-label={maximized ? t("Restore", "Восстановить") : t("Maximize", "Развернуть")}
+              title={maximized ? t("Restore", "Восстановить") : t("Maximize", "Развернуть")}
             >
               <Icon name={maximized ? "restore" : "maximize"} className="h-3.5 w-3.5" />
             </button>
@@ -171,8 +173,8 @@ export default function TitleBar({
               type="button"
               className="titlebar-button close"
               onClick={onHide}
-              aria-label="Скрыть в трей"
-              title="Скрыть в трей"
+              aria-label={t("Hide to tray", "Скрыть в трей")}
+              title={t("Hide to tray", "Скрыть в трей")}
             >
               <Icon name="close" className="h-4 w-4" />
             </button>

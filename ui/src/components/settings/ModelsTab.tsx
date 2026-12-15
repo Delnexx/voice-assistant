@@ -10,6 +10,7 @@ import {
   type ProviderModelList,
   type SpeechMode,
 } from "../../lib/ipc";
+import { useI18n, type Translate } from "../../lib/i18n";
 import { Icon } from "../Icon";
 import { SegmentedControl } from "../SegmentedControl";
 
@@ -57,44 +58,8 @@ const providers: { id: LlmProvider; label: string; base: string; model: string }
     base: "http://localhost:11434/v1",
     model: "qwen3:8b",
   },
-  { id: "custom", label: "Свой адрес", base: "", model: "" },
+  { id: "custom", label: "Custom URL", base: "", model: "" },
 ];
-
-const sttModels = [
-  {
-    id: "gigaam" as const,
-    title: "GigaAM-v4",
-    hint: "Русский и английский. Уже знакомый и самый лёгкий вариант.",
-  },
-  {
-    id: "parakeet" as const,
-    title: "Parakeet-TDT 0.6B",
-    hint: "25 языков Европы, включая русский и английский. Точнее на смешанной речи.",
-  },
-  {
-    id: "qwen" as const,
-    title: "Qwen3-ASR 1.7B",
-    hint: "Необязательный запасной движок, если он уже установлен.",
-  },
-];
-
-const ttsVoices: Record<string, { id: string; label: string }[]> = {
-  supertonic: [
-    { id: "M1", label: "M1 · спокойный" },
-    { id: "M2", label: "M2 · тёплый" },
-    { id: "M3", label: "M3 · естественный" },
-    { id: "M4", label: "M4 · мягкий" },
-    { id: "M5", label: "M5 · выразительный" },
-  ],
-  silero: [
-    { id: "baya", label: "Бая" },
-    { id: "aidar", label: "Айдар" },
-    { id: "kseniya", label: "Ксения" },
-    { id: "xenia", label: "Ксения · мягкий" },
-    { id: "eugene", label: "Евгений" },
-  ],
-  piper: [{ id: "irina", label: "Ирина (русский) + Lessac (английский)" }],
-};
 
 const sttApiModels: Record<string, { id: string; label: string }[]> = {
   openai: [
@@ -120,55 +85,18 @@ const ttsApiModels: Record<string, { id: string; label: string }[]> = {
   custom: [],
 };
 
-const modeOptions: { value: SpeechMode; label: string }[] = [
-  { value: "local", label: "Локально" },
-  { value: "api", label: "Через API" },
-];
-
-const personalityPresets: {
-  id: JarvisSettings["personality"]["preset"];
-  title: string;
-  hint: string;
-}[] = [
-  {
-    id: "default",
-    title: "По умолчанию",
-    hint: "Базовый характер JARVIS из системного промпта",
-  },
-  {
-    id: "concise",
-    title: "Краткий ассистент",
-    hint: "Коротко и по делу, без вступлений и повторов",
-  },
-  {
-    id: "jarvis",
-    title: "Как Джарвис из фильма",
-    hint: "Собранный, вежливый, с лёгкой сдержанной иронией",
-  },
-  {
-    id: "friendly",
-    title: "Дружелюбный",
-    hint: "Тёплый и простой стиль общения",
-  },
-  {
-    id: "custom",
-    title: "Свой текст",
-    hint: "Собственный блок стиля и характера",
-  },
-];
-
-function formatSize(bytes: number): string {
-  if (bytes <= 0) return "размер уточняется";
+function formatSize(bytes: number, t: Translate): string {
+  if (bytes <= 0) return t("calculating size", "размер уточняется");
   const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} ГБ`;
-  return `${Math.max(1, Math.round(mb))} МБ`;
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} ${t("GB", "ГБ")}`;
+  return `${Math.max(1, Math.round(mb))} ${t("MB", "МБ")}`;
 }
 
-function keySourceLabel(source: string): string {
-  if (source === "app") return "ключ JARVIS";
-  if (source === "env") return "ключ из окружения";
-  if (source === "local") return "без ключа";
-  return "нет ключа";
+function keySourceLabel(source: string, t: Translate): string {
+  if (source === "app") return t("JARVIS key", "ключ JARVIS");
+  if (source === "env") return t("environment key", "ключ из окружения");
+  if (source === "local") return t("no key needed", "без ключа");
+  return t("no key", "нет ключа");
 }
 
 export default function ModelsTab({
@@ -186,6 +114,108 @@ export default function ModelsTab({
   onSave: (settings: JarvisSettings) => Promise<void>;
   onNotice: (message: string) => void;
 }) {
+  const { t } = useI18n();
+  const modeOptions: { value: SpeechMode; label: string }[] = [
+    { value: "local", label: t("Local", "Локально") },
+    { value: "api", label: t("Via API", "Через API") },
+  ];
+  const personalityPresets: {
+    id: JarvisSettings["personality"]["preset"];
+    title: string;
+    hint: string;
+  }[] = [
+    {
+      id: "default",
+      title: t("Default", "По умолчанию"),
+      hint: t(
+        "Base JARVIS personality from the system prompt",
+        "Базовый характер JARVIS из системного промпта",
+      ),
+    },
+    {
+      id: "concise",
+      title: t("Concise assistant", "Краткий ассистент"),
+      hint: t(
+        "Short and to the point, no introductions or repetition",
+        "Коротко и по делу, без вступлений и повторов",
+      ),
+    },
+    {
+      id: "jarvis",
+      title: t("Like Jarvis from the movies", "Как Джарвис из фильма"),
+      hint: t(
+        "Composed, polite, with a touch of dry wit",
+        "Собранный, вежливый, с лёгкой сдержанной иронией",
+      ),
+    },
+    {
+      id: "friendly",
+      title: t("Friendly", "Дружелюбный"),
+      hint: t(
+        "Warm and easygoing communication style",
+        "Тёплый и простой стиль общения",
+      ),
+    },
+    {
+      id: "custom",
+      title: t("Custom text", "Свой текст"),
+      hint: t(
+        "Your own style and personality block",
+        "Собственный блок стиля и характера",
+      ),
+    },
+  ];
+  const sttModels = [
+    {
+      id: "gigaam" as const,
+      title: "GigaAM-v4",
+      hint: t(
+        "Russian and English. The familiar, lightest option.",
+        "Русский и английский. Уже знакомый и самый лёгкий вариант.",
+      ),
+    },
+    {
+      id: "parakeet" as const,
+      title: "Parakeet-TDT 0.6B",
+      hint: t(
+        "25 European languages, including Russian and English. More accurate on mixed speech.",
+        "25 языков Европы, включая русский и английский. Точнее на смешанной речи.",
+      ),
+    },
+    {
+      id: "qwen" as const,
+      title: "Qwen3-ASR 1.7B",
+      hint: t(
+        "Optional fallback engine if it is already installed.",
+        "Необязательный запасной движок, если он уже установлен.",
+      ),
+    },
+  ];
+  const ttsVoices: Record<string, { id: string; label: string }[]> = {
+    supertonic: [
+      { id: "M1", label: t("M1 · calm", "M1 · спокойный") },
+      { id: "M2", label: t("M2 · warm", "M2 · тёплый") },
+      { id: "M3", label: t("M3 · natural", "M3 · естественный") },
+      { id: "M4", label: t("M4 · soft", "M4 · мягкий") },
+      { id: "M5", label: t("M5 · expressive", "M5 · выразительный") },
+    ],
+    silero: [
+      { id: "baya", label: t("Baya", "Бая") },
+      { id: "aidar", label: t("Aidar", "Айдар") },
+      { id: "kseniya", label: t("Kseniya", "Ксения") },
+      { id: "xenia", label: t("Kseniya · soft", "Ксения · мягкий") },
+      { id: "eugene", label: t("Eugene", "Евгений") },
+    ],
+    piper: [
+      {
+        id: "irina",
+        label: t(
+          "Irina (Russian) + Lessac (English)",
+          "Ирина (русский) + Lessac (английский)",
+        ),
+      },
+    ],
+  };
   const [draft, setDraft] = useState<JarvisSettings>(settings);
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [testing, setTesting] = useState(false);
@@ -261,8 +291,10 @@ export default function ModelsTab({
   const refreshModels = useCallback(() => {
     void listModels()
       .then(setModels)
-      .catch(() => onNotice("Не удалось прочитать состояние моделей."));
-  }, [onNotice]);
+      .catch(() =>
+        onNotice(t("Failed to read model status.", "Не удалось прочитать состояние моделей.")),
+      );
+  }, [onNotice, t]);
 
   const refreshProviderModels = useCallback(() => {
     const current = draftRef.current;
@@ -279,14 +311,16 @@ export default function ModelsTab({
       .catch((error) => {
         if (requestId === providerModelsSeq.current) {
           setProviderModelsError(
-            `Не удалось получить список моделей: ${String(error).slice(0, 220)}`,
+            t("Failed to fetch model list: {error}", "Не удалось получить список моделей: {error}", {
+              error: String(error).slice(0, 220),
+            }),
           );
         }
       })
       .finally(() => {
         if (requestId === providerModelsSeq.current) setProviderModelsLoading(false);
       });
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     refreshProviderModels();
@@ -356,7 +390,11 @@ export default function ModelsTab({
       );
       onNotice(result);
     } catch (error) {
-      onNotice(`Не удалось подключиться: ${String(error).slice(0, 220)}`);
+      onNotice(
+        t("Connection failed: {error}", "Не удалось подключиться: {error}", {
+          error: String(error).slice(0, 220),
+        }),
+      );
     } finally {
       setTesting(false);
     }
@@ -376,7 +414,7 @@ export default function ModelsTab({
     if (!progress?.done) return null;
     return (
       <p className={`download-state ${progress.error ? "is-error" : ""}`}>
-        {progress.error ?? "Готово"}
+        {progress.error ?? t("Done", "Готово")}
       </p>
     );
   };
@@ -390,9 +428,12 @@ export default function ModelsTab({
               <Icon name="spark" className="h-[18px] w-[18px]" />
             </span>
             <div>
-              <h2 className="card-title">Мозг</h2>
+              <h2 className="card-title">{t("Brain", "Мозг")}</h2>
               <p className="card-desc">
-                Языковая модель, которая думает и вызывает инструменты
+                {t(
+                  "The language model that thinks and calls tools",
+                  "Языковая модель, которая думает и вызывает инструменты",
+                )}
               </p>
             </div>
           </div>
@@ -404,7 +445,7 @@ export default function ModelsTab({
               disabled={testing || !draft.llm.base_url.trim() || !draft.llm.model.trim()}
             >
               <Icon name="refresh" className={`h-4 w-4 ${testing ? "animate-spin" : ""}`} />
-              {testing ? "Проверяю..." : "Проверить"}
+              {testing ? t("Testing...", "Проверяю...") : t("Test", "Проверить")}
             </button>
             <button
               type="button"
@@ -412,14 +453,14 @@ export default function ModelsTab({
               onClick={() => enqueueSave(draftRef.current)}
             >
               <Icon name="check" className="h-4 w-4" />
-              Сохранить
+              {t("Save", "Сохранить")}
             </button>
           </div>
         </div>
 
         <div className="brain-grid">
           <label className="field">
-            <span className="field-label">Провайдер</span>
+            <span className="field-label">{t("Provider", "Провайдер")}</span>
             <select
               className="field-input"
               value={draft.llm.provider}
@@ -427,18 +468,18 @@ export default function ModelsTab({
             >
               {providers.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.label}
+                  {item.id === "custom" ? t("Custom URL", "Свой адрес") : item.label}
                 </option>
               ))}
             </select>
           </label>
           <label className="field">
-            <span className="field-label">Название модели</span>
+            <span className="field-label">{t("Model name", "Название модели")}</span>
             <input
               className="field-input"
               list="brain-model-list"
               value={draft.llm.model}
-              placeholder="Например, gpt-4o или qwen3:8b"
+              placeholder={t("For example, gpt-4o or qwen3:8b", "Например, gpt-4o или qwen3:8b")}
               onChange={(event) =>
                 updateDraft({
                   ...draftRef.current,
@@ -455,7 +496,7 @@ export default function ModelsTab({
             </datalist>
           </label>
           <label className="field field-url">
-            <span className="field-label">Адрес подключения</span>
+            <span className="field-label">{t("Endpoint URL", "Адрес подключения")}</span>
             <input
               className="field-input"
               value={draft.llm.base_url}
@@ -482,10 +523,12 @@ export default function ModelsTab({
         <div className="provider-models-panel">
           <div className="provider-models-head">
             <div className="provider-models-title">
-              <span className="field-label">Доступные модели</span>
+              <span className="field-label">{t("Available models", "Доступные модели")}</span>
               <span className="field-hint">
-                Ключи найдены автоматически в JARVIS и переменных окружения.
-                Нажмите на модель, чтобы выбрать её.
+                {t(
+                  "Keys were found automatically in JARVIS and environment variables. Click a model to select it.",
+                  "Ключи найдены автоматически в JARVIS и переменных окружения. Нажмите на модель, чтобы выбрать её.",
+                )}
               </span>
             </div>
             <button
@@ -498,7 +541,7 @@ export default function ModelsTab({
                 name="refresh"
                 className={`h-4 w-4 ${providerModelsLoading ? "animate-spin" : ""}`}
               />
-              {providerModelsLoading ? "Загружаю..." : "Обновить"}
+              {providerModelsLoading ? t("Loading...", "Загружаю...") : t("Refresh", "Обновить")}
             </button>
           </div>
 
@@ -512,15 +555,19 @@ export default function ModelsTab({
                 className="field-input provider-models-search"
                 value={modelSearch}
                 onChange={(event) => setModelSearch(event.target.value)}
-                placeholder="Поиск по списку моделей..."
-                aria-label="Поиск по доступным моделям"
+                placeholder={t("Search models...", "Поиск по списку моделей...")}
+                aria-label={t("Search available models", "Поиск по доступным моделям")}
               />
             )}
 
           {!providerModelsLoading && providerModels.length === 0 && !providerModelsError && (
             <p className="field-hint provider-models-empty">
-              Ключи провайдеров не найдены. Добавьте их во вкладке «API-ключи» или в{" "}
-              <code>.env</code> / переменных окружения.
+              {t(
+                "No provider keys found. Add them in the \u201cAPI Keys\u201d tab or in",
+                "Ключи провайдеров не найдены. Добавьте их во вкладке «API-ключи» или в",
+              )}{" "}
+              <code>.env</code>{" "}
+              {t("/ environment variables.", "/ переменных окружения.")}
             </p>
           )}
 
@@ -535,14 +582,14 @@ export default function ModelsTab({
                     )
                   : group.models;
                 const countLabel = group.error
-                  ? "ошибка"
+                  ? t("error", "ошибка")
                   : group.models.length > 0
                     ? query
                       ? `${filtered.length} / ${group.models.length}`
                       : `${group.models.length}`
                     : group.configured
-                      ? "пусто"
-                      : "нет ключа";
+                      ? t("empty", "пусто")
+                      : t("no key", "нет ключа");
                 return (
                   <div
                     key={group.provider}
@@ -561,7 +608,7 @@ export default function ModelsTab({
                         <span
                           className={`provider-models-badge is-${group.key_source}`}
                         >
-                          {keySourceLabel(group.key_source)}
+                          {keySourceLabel(group.key_source, t)}
                         </span>
                       </button>
                       <span className="provider-models-count">{countLabel}</span>
@@ -572,13 +619,19 @@ export default function ModelsTab({
                       </p>
                     ) : !group.configured ? (
                       <p className="field-hint provider-models-message">
-                        Ключ не найден — добавьте его во вкладке «API-ключи».
+                        {t(
+                          "Key not found — add it in the \u201cAPI Keys\u201d tab.",
+                          "Ключ не найден — добавьте его во вкладке «API-ключи».",
+                        )}
                       </p>
                     ) : filtered.length === 0 ? (
                       <p className="field-hint provider-models-message">
                         {query
-                          ? "Ничего не найдено по фильтру."
-                          : "Провайдер не вернул ни одной модели."}
+                          ? t("No models match the filter.", "Ничего не найдено по фильтру.")
+                          : t(
+                              "The provider returned no models.",
+                              "Провайдер не вернул ни одной модели.",
+                            )}
                       </p>
                     ) : (
                       <div className="provider-model-list scrollbar-soft">
@@ -608,8 +661,14 @@ export default function ModelsTab({
 
         <p className="card-footnote">
           {draft.llm.provider === "ollama"
-            ? "Локальному серверу ключ не нужен. Убедитесь, что Ollama или LM Studio запущены."
-            : "Можно оставить адрес провайдера по умолчанию или указать свой совместимый. Проверка не сохраняет ключ и не меняет текущий диалог."}
+            ? t(
+                "A local server does not need a key. Make sure Ollama or LM Studio is running.",
+                "Локальному серверу ключ не нужен. Убедитесь, что Ollama или LM Studio запущены.",
+              )
+            : t(
+                "You can keep the provider's default URL or specify your own compatible one. Testing does not save the key or change the current conversation.",
+                "Можно оставить адрес провайдера по умолчанию или указать свой совместимый. Проверка не сохраняет ключ и не меняет текущий диалог.",
+              )}
         </p>
       </section>
 
@@ -621,16 +680,19 @@ export default function ModelsTab({
                 <Icon name="mic" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Слух</h2>
+                <h2 className="card-title">{t("Listening", "Слух")}</h2>
                 <p className="card-desc">
-                  Локальное распознавание или быстрый облачный сервис
+                  {t(
+                    "Local recognition or a fast cloud service",
+                    "Локальное распознавание или быстрый облачный сервис",
+                  )}
                 </p>
               </div>
             </div>
             <SegmentedControl
               value={draft.stt.mode}
               options={modeOptions}
-              ariaLabel="Режим распознавания речи"
+              ariaLabel={t("Speech recognition mode", "Режим распознавания речи")}
               onChange={(mode) =>
                 enqueueSave({
                   ...draftRef.current,
@@ -667,7 +729,9 @@ export default function ModelsTab({
                       <span className="model-copy">
                         <span className="model-title-row">
                           <span className="model-title">{model.title}</span>
-                          {selected && <span className="active-badge">Активна</span>}
+                          {selected && (
+                            <span className="active-badge">{t("Active", "Активна")}</span>
+                          )}
                         </span>
                         <span className="model-hint">{model.hint}</span>
                       </span>
@@ -678,8 +742,12 @@ export default function ModelsTab({
                       >
                         <span className="status-dot" aria-hidden="true" />
                         {status?.installed
-                          ? `Установлена · ${formatSize(status.size_bytes)}`
-                          : `Не скачана · ${formatSize(status?.total_bytes ?? 0)}`}
+                          ? t("Installed · {size}", "Установлена · {size}", {
+                              size: formatSize(status.size_bytes, t),
+                            })
+                          : t("Not downloaded · {size}", "Не скачана · {size}", {
+                              size: formatSize(status?.total_bytes ?? 0, t),
+                            })}
                       </span>
                       {model.id !== "qwen" && !status?.installed && (
                         <button
@@ -689,7 +757,7 @@ export default function ModelsTab({
                           onClick={() => onDownloadModel(model.id)}
                         >
                           <Icon name="download" className="h-[14px] w-[14px]" />
-                          {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
+                          {busy ? `${progressValue?.percent ?? 0}%` : t("Download", "Скачать")}
                         </button>
                       )}
                     </div>
@@ -703,14 +771,18 @@ export default function ModelsTab({
                 );
               })}
               <p className="card-footnote">
-                Модели сохраняются в папку <code>models/stt</code> рядом с JARVIS.
-                Скачивание можно безопасно прервать — недокачанный файл не попадёт в работу.
+                {t("Models are saved to the", "Модели сохраняются в папку")}{" "}
+                <code>models/stt</code>{" "}
+                {t(
+                  "folder next to JARVIS. You can safely interrupt a download — an incomplete file will not be used.",
+                  "рядом с JARVIS. Скачивание можно безопасно прервать — недокачанный файл не попадёт в работу.",
+                )}
               </p>
             </div>
           ) : (
             <div className="settings-grid">
               <label className="field">
-                <span className="field-label">Сервис распознавания</span>
+                <span className="field-label">{t("Recognition service", "Сервис распознавания")}</span>
                 <select
                   className="field-input"
                   value={draft.stt.api_provider}
@@ -739,11 +811,11 @@ export default function ModelsTab({
                 >
                   <option value="openai">OpenAI</option>
                   <option value="groq">Groq</option>
-                  <option value="custom">Свой адрес</option>
+                  <option value="custom">{t("Custom URL", "Свой адрес")}</option>
                 </select>
               </label>
               <label className="field">
-                <span className="field-label">Модель</span>
+                <span className="field-label">{t("Model", "Модель")}</span>
                 {sttApiModels[draft.stt.api_provider]?.length ? (
                   <select
                     className="field-input"
@@ -772,12 +844,12 @@ export default function ModelsTab({
                       })
                     }
                     onBlur={scheduleBlurSave}
-                    placeholder="Название модели"
+                    placeholder={t("Model name", "Название модели")}
                   />
                 )}
               </label>
               <label className="field settings-grid-wide">
-                <span className="field-label">Адрес сервиса</span>
+                <span className="field-label">{t("Service URL", "Адрес сервиса")}</span>
                 <input
                   className="field-input"
                   value={draft.stt.api_base_url}
@@ -792,7 +864,7 @@ export default function ModelsTab({
                 />
               </label>
               <label className="field">
-                <span className="field-label">Язык</span>
+                <span className="field-label">{t("Language", "Язык")}</span>
                 <select
                   className="field-input"
                   value={draft.stt.language}
@@ -803,14 +875,16 @@ export default function ModelsTab({
                     })
                   }
                 >
-                  <option value="auto">Определять сам</option>
-                  <option value="ru">Русский</option>
-                  <option value="en">Английский</option>
+                  <option value="auto">{t("Auto-detect", "Определять сам")}</option>
+                  <option value="ru">{t("Russian", "Русский")}</option>
+                  <option value="en">{t("English", "Английский")}</option>
                 </select>
               </label>
               <p className="card-footnote settings-grid-wide">
-                Ключ выбранного сервиса задаётся во вкладке «API-ключи». Аудио отправляется
-                напрямую из JARVIS, без временных программ.
+                {t(
+                  "The key for the selected service is set in the \u201cAPI Keys\u201d tab. Audio is sent directly from JARVIS, without helper programs.",
+                  "Ключ выбранного сервиса задаётся во вкладке «API-ключи». Аудио отправляется напрямую из JARVIS, без временных программ.",
+                )}
               </p>
             </div>
           )}
@@ -823,14 +897,16 @@ export default function ModelsTab({
                 <Icon name="volume" className="h-[18px] w-[18px]" />
               </span>
               <div>
-                <h2 className="card-title">Голос</h2>
-                <p className="card-desc">Чем JARVIS отвечает вслух</p>
+                <h2 className="card-title">{t("Voice", "Голос")}</h2>
+                <p className="card-desc">
+                  {t("How JARVIS speaks out loud", "Чем JARVIS отвечает вслух")}
+                </p>
               </div>
             </div>
             <SegmentedControl
               value={draft.tts.mode}
               options={modeOptions}
-              ariaLabel="Режим озвучки"
+              ariaLabel={t("Speech output mode", "Режим озвучки")}
               onChange={(mode) =>
                 enqueueSave({
                   ...draftRef.current,
@@ -876,14 +952,25 @@ export default function ModelsTab({
                       <span className="model-copy">
                         <span className="model-title-row">
                           <span className="model-title">{titles[engine]}</span>
-                          {selected && <span className="active-badge">Активна</span>}
+                          {selected && (
+                            <span className="active-badge">{t("Active", "Активна")}</span>
+                          )}
                         </span>
                         <span className="model-hint">
                           {engine === "piper"
-                            ? "Лёгкий голос для русского и английского"
+                            ? t(
+                                "Lightweight voice for Russian and English",
+                                "Лёгкий голос для русского и английского",
+                              )
                             : engine === "silero"
-                              ? "Тёплый русский голос, работает офлайн"
-                              : "Естественный русский голос с несколькими тембрами"}
+                              ? t(
+                                  "Warm Russian voice, works offline",
+                                  "Тёплый русский голос, работает офлайн",
+                                )
+                              : t(
+                                  "Natural Russian voice with multiple timbres",
+                                  "Естественный русский голос с несколькими тембрами",
+                                )}
                         </span>
                       </span>
                     </button>
@@ -893,8 +980,12 @@ export default function ModelsTab({
                       >
                         <span className="status-dot" aria-hidden="true" />
                         {status?.installed
-                          ? `Установлен · ${formatSize(status.size_bytes)}`
-                          : `Не скачан · ${formatSize(status?.total_bytes ?? 0)}`}
+                          ? t("Installed · {size}", "Установлен · {size}", {
+                              size: formatSize(status.size_bytes, t),
+                            })
+                          : t("Not downloaded · {size}", "Не скачан · {size}", {
+                              size: formatSize(status?.total_bytes ?? 0, t),
+                            })}
                       </span>
                       {!status?.installed && (
                         <button
@@ -904,7 +995,7 @@ export default function ModelsTab({
                           onClick={() => onDownloadModel(engine)}
                         >
                           <Icon name="download" className="h-[14px] w-[14px]" />
-                          {busy ? `${progressValue?.percent ?? 0}%` : "Скачать"}
+                          {busy ? `${progressValue?.percent ?? 0}%` : t("Download", "Скачать")}
                         </button>
                       )}
                     </div>
@@ -916,7 +1007,7 @@ export default function ModelsTab({
                     {downloadState(engine)}
                     {selected && (
                       <div className="model-voice">
-                        <span className="field-label">Тембр</span>
+                        <span className="field-label">{t("Tone", "Тембр")}</span>
                         <select
                           className="field-input"
                           value={draft.tts.local_voice}
@@ -942,15 +1033,23 @@ export default function ModelsTab({
                 );
               })}
               <p className="card-footnote">
-                Голоса сохраняются в папку <code>models/tts</code>. Для Supertonic и Silero
-                нужны папки <code>supertonic-venv</code> и <code>silero-venv</code> с
-                установленными зависимостями — без них JARVIS покажет понятную подсказку.
+                {t("Voices are saved to the", "Голоса сохраняются в папку")}{" "}
+                <code>models/tts</code>
+                {t(
+                  ". Supertonic and Silero require the",
+                  ". Для Supertonic и Silero нужны папки",
+                )}{" "}
+                <code>supertonic-venv</code> {t("and", "и")} <code>silero-venv</code>{" "}
+                {t(
+                  "folders with dependencies installed — without them JARVIS will show a clear hint.",
+                  "с установленными зависимостями — без них JARVIS покажет понятную подсказку.",
+                )}
               </p>
             </div>
           ) : (
             <div className="settings-grid">
               <label className="field">
-                <span className="field-label">Сервис озвучки</span>
+                <span className="field-label">{t("Speech service", "Сервис озвучки")}</span>
                 <select
                   className="field-input"
                   value={draft.tts.api_provider}
@@ -977,11 +1076,11 @@ export default function ModelsTab({
                 >
                   <option value="openai">OpenAI</option>
                   <option value="elevenlabs">ElevenLabs</option>
-                  <option value="custom">Свой адрес</option>
+                  <option value="custom">{t("Custom URL", "Свой адрес")}</option>
                 </select>
               </label>
               <label className="field">
-                <span className="field-label">Модель</span>
+                <span className="field-label">{t("Model", "Модель")}</span>
                 {ttsApiModels[draft.tts.api_provider]?.length ? (
                   <select
                     className="field-input"
@@ -1010,12 +1109,12 @@ export default function ModelsTab({
                       })
                     }
                     onBlur={scheduleBlurSave}
-                    placeholder="Название модели"
+                    placeholder={t("Model name", "Название модели")}
                   />
                 )}
               </label>
               <label className="field">
-                <span className="field-label">Голос</span>
+                <span className="field-label">{t("Voice", "Голос")}</span>
                 <input
                   className="field-input"
                   value={draft.tts.api_voice}
@@ -1028,13 +1127,13 @@ export default function ModelsTab({
                   onBlur={scheduleBlurSave}
                   placeholder={
                     draft.tts.api_provider === "elevenlabs"
-                      ? "Идентификатор голоса"
+                      ? t("Voice ID", "Идентификатор голоса")
                       : "alloy"
                   }
                 />
               </label>
               <label className="field">
-                <span className="field-label">Адрес сервиса</span>
+                <span className="field-label">{t("Service URL", "Адрес сервиса")}</span>
                 <input
                   className="field-input"
                   value={draft.tts.api_base_url}
@@ -1049,8 +1148,10 @@ export default function ModelsTab({
                 />
               </label>
               <p className="card-footnote settings-grid-wide">
-                Для ElevenLabs укажите идентификатор голоса из личного кабинета.
-                Ключ выбранного сервиса задаётся во вкладке «API-ключи».
+                {t(
+                  "For ElevenLabs, enter the voice ID from your account dashboard. The key for the selected service is set in the \u201cAPI Keys\u201d tab.",
+                  "Для ElevenLabs укажите идентификатор голоса из личного кабинета. Ключ выбранного сервиса задаётся во вкладке «API-ключи».",
+                )}
               </p>
             </div>
           )}
@@ -1064,10 +1165,12 @@ export default function ModelsTab({
               <Icon name="spark" className="h-[18px] w-[18px]" />
             </span>
             <div>
-              <h2 className="card-title">Характер и стиль ответов</h2>
+              <h2 className="card-title">{t("Personality and response style", "Характер и стиль ответов")}</h2>
               <p className="card-desc">
-                Быстрые пресеты личности или собственный системный промпт — применяется
-                со следующего ответа
+                {t(
+                  "Quick personality presets or a custom system prompt — applied from the next response onward",
+                  "Быстрые пресеты личности или собственный системный промпт — применяется со следующего ответа",
+                )}
               </p>
             </div>
           </div>
@@ -1098,12 +1201,17 @@ export default function ModelsTab({
 
         {draft.personality.preset === "custom" && (
           <label className="field mt-4">
-            <span className="field-label">Свой системный промпт / стиль</span>
+            <span className="field-label">
+              {t("Custom system prompt / style", "Свой системный промпт / стиль")}
+            </span>
             <textarea
               className="field-input field-textarea"
               rows={4}
               value={draft.personality.custom_prompt}
-              placeholder="Например: Отвечай как опытный инженер: дружелюбно, структурно и без воды..."
+              placeholder={t(
+                "For example: Answer like an experienced engineer: friendly, structured, and to the point...",
+                "Например: Отвечай как опытный инженер: дружелюбно, структурно и без воды...",
+              )}
               onChange={(event) =>
                 updateDraft({
                   ...draftRef.current,
@@ -1116,7 +1224,10 @@ export default function ModelsTab({
               onBlur={() => enqueueSave(draftRef.current)}
             />
             <span className="field-hint">
-              Текст добавляется в системный промпт как раздел «Стиль и характер».
+              {t(
+                "The text is added to the system prompt as the \u201cStyle and personality\u201d section.",
+                "Текст добавляется в системный промпт как раздел «Стиль и характер».",
+              )}
             </span>
           </label>
         )}
@@ -1124,17 +1235,21 @@ export default function ModelsTab({
         <div className="personality-footer">
           <div className="toggle-row">
             <div className="toggle-row-copy">
-              <span className="toggle-row-title">Отвечать максимально кратко при голосе</span>
+              <span className="toggle-row-title">
+                {t("Keep voice replies as brief as possible", "Отвечать максимально кратко при голосе")}
+              </span>
               <span className="field-hint">
-                Просит модель отвечать голосом в 1–3 коротких предложениях, чтобы не
-                зачитывать длинные простыни.
+                {t(
+                  "Asks the model to reply by voice in 1–3 short sentences so it does not read out walls of text.",
+                  "Просит модель отвечать голосом в 1–3 коротких предложениях, чтобы не зачитывать длинные простыни.",
+                )}
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={draft.personality.voice_concise}
-              aria-label="Отвечать максимально кратко при голосе"
+              aria-label={t("Keep voice replies as brief as possible", "Отвечать максимально кратко при голосе")}
               className={`service-switch ${draft.personality.voice_concise ? "is-on" : ""}`}
               onClick={() =>
                 savePersonality({ voice_concise: !draft.personality.voice_concise })

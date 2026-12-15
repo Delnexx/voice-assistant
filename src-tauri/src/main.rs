@@ -264,81 +264,100 @@ const API_KEY_DEFS: [(&str, &str, &str, &str); 13] = [
         "opencode",
         "OpenCode Go",
         jarvis_rs::secrets::OPENCODE_API_KEY,
-        "Основная модель JARVIS",
+        "Primary JARVIS model",
     ),
     (
         "openai",
         "OpenAI",
         jarvis_rs::secrets::OPENAI_API_KEY,
-        "Модели, распознавание и озвучка OpenAI",
+        "OpenAI models, speech recognition, and TTS",
     ),
     (
         "openrouter",
         "OpenRouter",
         jarvis_rs::secrets::OPENROUTER_API_KEY,
-        "Единый доступ к разным моделям",
+        "Unified access to multiple models",
     ),
     (
         "groq",
         "Groq",
         jarvis_rs::secrets::GROQ_API_KEY,
-        "Быстрые модели и распознавание речи",
+        "Fast models and speech recognition",
     ),
     (
         "deepseek",
         "DeepSeek",
         jarvis_rs::secrets::DEEPSEEK_API_KEY,
-        "Модели DeepSeek",
+        "DeepSeek models",
     ),
     (
         "gemini",
         "Gemini",
         jarvis_rs::secrets::GEMINI_API_KEY,
-        "Модели Google Gemini",
+        "Google Gemini models",
     ),
     (
         "anthropic",
         "Anthropic",
         jarvis_rs::secrets::ANTHROPIC_API_KEY,
-        "Модели Claude",
+        "Claude models",
     ),
     (
         "elevenlabs",
         "ElevenLabs",
         jarvis_rs::secrets::ELEVENLABS_API_KEY,
-        "Озвучка ElevenLabs",
+        "ElevenLabs voice output",
     ),
     (
         "custom_llm",
-        "Своя языковая модель",
+        "Custom language model",
         jarvis_rs::secrets::CUSTOM_LLM_API_KEY,
-        "Ключ для своего адреса языковой модели",
+        "Key for your own language-model endpoint",
     ),
     (
         "custom_stt",
-        "Своё распознавание",
+        "Custom speech recognition",
         jarvis_rs::secrets::CUSTOM_STT_API_KEY,
-        "Ключ для своего адреса распознавания речи",
+        "Key for your own speech-recognition endpoint",
     ),
     (
         "custom_tts",
-        "Своя озвучка",
+        "Custom voice output",
         jarvis_rs::secrets::CUSTOM_TTS_API_KEY,
-        "Ключ для своего адреса озвучки",
+        "Key for your own voice-output endpoint",
     ),
     (
         "tavily",
         "Tavily",
         jarvis_rs::secrets::TAVILY_API_KEY,
-        "Основной поиск в интернете",
+        "Primary web search",
     ),
     (
         "brightdata",
         "Bright Data",
         jarvis_rs::secrets::BRIGHTDATA_API_KEY,
-        "Резервный поиск в интернете",
+        "Fallback web search",
     ),
 ];
+
+fn api_key_ru(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "opencode" => ("OpenCode Go", "Основная модель JARVIS"),
+        "openai" => ("OpenAI", "Модели, распознавание и озвучка OpenAI"),
+        "openrouter" => ("OpenRouter", "Единый доступ к разным моделям"),
+        "groq" => ("Groq", "Быстрые модели и распознавание речи"),
+        "deepseek" => ("DeepSeek", "Модели DeepSeek"),
+        "gemini" => ("Gemini", "Модели Google Gemini"),
+        "anthropic" => ("Anthropic", "Модели Claude"),
+        "elevenlabs" => ("ElevenLabs", "Озвучка ElevenLabs"),
+        "custom_llm" => ("Своя языковая модель", "Ключ для своего адреса языковой модели"),
+        "custom_stt" => ("Своё распознавание", "Ключ для своего адреса распознавания речи"),
+        "custom_tts" => ("Своя озвучка", "Ключ для своего адреса озвучки"),
+        "tavily" => ("Tavily", "Основной поиск в интернете"),
+        "brightdata" => ("Bright Data", "Резервный поиск в интернете"),
+        _ => ("", ""),
+    }
+}
 
 struct DesktopState {
     commands: mpsc::UnboundedSender<EngineCommand>,
@@ -411,86 +430,130 @@ fn push_transcript(
     }
 }
 
+fn tr(ru: String, en: String) -> String {
+    if jarvis_rs::config::language_is_russian() {
+        ru
+    } else {
+        en
+    }
+}
+
 fn tool_started_trace(name: &str, detail: &str) -> Option<String> {
     let detail = detail.trim();
     let line = match name {
         "web_search" => {
             if detail.is_empty() {
-                "Поиск в интернете".to_string()
+                tr("Поиск в интернете".into(), "Searching the web".into())
             } else {
-                format!("Ищу в интернете: «{detail}»")
+                tr(
+                    format!("Ищу в интернете: «{detail}»"),
+                    format!("Searching the web: \"{detail}\""),
+                )
             }
         }
         "fetch_page" => {
             if detail.is_empty() {
-                "Читаю страницу".to_string()
+                tr("Читаю страницу".into(), "Reading the page".into())
             } else {
-                format!("Читаю страницу: {detail}")
+                tr(
+                    format!("Читаю страницу: {detail}"),
+                    format!("Reading the page: {detail}"),
+                )
             }
         }
         "get_weather" => {
             if detail.is_empty() {
-                "Уточняю погоду".to_string()
+                tr("Уточняю погоду".into(), "Checking the weather".into())
             } else {
-                format!("Уточняю погоду: {detail}")
+                tr(
+                    format!("Уточняю погоду: {detail}"),
+                    format!("Checking the weather: {detail}"),
+                )
             }
         }
-        "see_screen" => "Смотрю на экран".to_string(),
+        "see_screen" => tr("Смотрю на экран".into(), "Looking at the screen".into()),
         "play_music" | "mcp__spotify__play" | "spotify_dj" => {
             if detail.is_empty() {
-                "Включаю музыку".to_string()
+                tr("Включаю музыку".into(), "Playing music".into())
             } else {
-                format!("Включаю: {detail}")
+                tr(format!("Включаю: {detail}"), format!("Playing: {detail}"))
             }
         }
         "play_playlist" | "play_playlist_track" | "play_set" => {
             if detail.is_empty() {
-                "Включаю плейлист".to_string()
+                tr("Включаю плейлист".into(), "Starting a set".into())
             } else {
-                format!("Включаю плейлист: {detail}")
+                tr(
+                    format!("Включаю плейлист: {detail}"),
+                    format!("Starting a set: {detail}"),
+                )
             }
         }
         "spotify_control" | "media_control" | "mcp__spotify__control" => {
             if detail.is_empty() {
-                "Управляю воспроизведением".to_string()
+                tr(
+                    "Управляю воспроизведением".into(),
+                    "Controlling playback".into(),
+                )
             } else {
-                format!("Управляю воспроизведением: {detail}")
+                tr(
+                    format!("Управляю воспроизведением: {detail}"),
+                    format!("Controlling playback: {detail}"),
+                )
             }
         }
-        "spotify_queue" | "mcp__spotify__queue" => "Управляю очередью Spotify".to_string(),
-        "spotify_devices" | "mcp__spotify__devices" => "Проверяю устройства Spotify".to_string(),
+        "spotify_queue" | "mcp__spotify__queue" => {
+            tr("Управляю очередью Spotify".into(), "Managing the Spotify queue".into())
+        }
+        "spotify_devices" | "mcp__spotify__devices" => {
+            tr("Проверяю устройства Spotify".into(), "Checking Spotify devices".into())
+        }
         "mcp__spotify__search" => {
             if detail.is_empty() {
-                "Ищу в Spotify".to_string()
+                tr("Ищу в Spotify".into(), "Searching Spotify".into())
             } else {
-                format!("Ищу в Spotify: {detail}")
+                tr(
+                    format!("Ищу в Spotify: {detail}"),
+                    format!("Searching Spotify: {detail}"),
+                )
             }
         }
-        "mcp__spotify__status" => "Проверяю, что играет в Spotify".to_string(),
-        "mcp__spotify__playlists" | "mcp__spotify__playlist" => {
-            "Смотрю плейлисты Spotify".to_string()
+        "mcp__spotify__status" => {
+            tr("Проверяю, что играет в Spotify".into(), "Checking Spotify playback".into())
         }
-        "mcp__spotify__whoami" => "Проверяю аккаунт Spotify".to_string(),
+        "mcp__spotify__playlists" | "mcp__spotify__playlist" => {
+            tr("Смотрю плейлисты Spotify".into(), "Looking through Spotify playlists".into())
+        }
+        "mcp__spotify__whoami" => {
+            tr("Проверяю аккаунт Spotify".into(), "Checking the Spotify account".into())
+        }
         "open_app" => {
             if detail.is_empty() {
-                "Открываю приложение".to_string()
+                tr("Открываю приложение".into(), "Opening the app".into())
             } else {
-                format!("Открываю: {detail}")
+                tr(format!("Открываю: {detail}"), format!("Opening: {detail}"))
             }
         }
-        "open_url" => "Открываю ссылку".to_string(),
-        "run_command" => "Выполняю команду".to_string(),
-        "read_file" | "write_file" | "list_dir" => "Работаю с файлами".to_string(),
-        "memory" | "notes" | "timers" => "Работаю с памятью и заметками".to_string(),
+        "open_url" => tr("Открываю ссылку".into(), "Opening the link".into()),
+        "run_command" => tr("Выполняю команду".into(), "Running the command".into()),
+        "read_file" | "write_file" | "list_dir" => {
+            tr("Работаю с файлами".into(), "Working with files".into())
+        }
+        "memory" | "notes" | "timers" => {
+            tr("Работаю с памятью и заметками".into(), "Working with memory and notes".into())
+        }
         _ => {
             let label = name
                 .strip_prefix("mcp__")
                 .unwrap_or(name)
                 .replace(['_', '-'], " ");
             if detail.is_empty() {
-                format!("Выполняю: {label}")
+                tr(format!("Выполняю: {label}"), format!("Running: {label}"))
             } else {
-                format!("Выполняю: {label} — {detail}")
+                tr(
+                    format!("Выполняю: {label} — {detail}"),
+                    format!("Running: {label} — {detail}"),
+                )
             }
         }
     };
@@ -510,29 +573,39 @@ fn clean_tool_summary(summary: &str) -> String {
 
 fn tool_finished_trace(name: &str, summary: &str, sources: &[SourceLink]) -> Option<String> {
     let lower = summary.to_lowercase();
+    let is_error = lower.contains("ошибка") || lower.contains("error");
     match name {
         "web_search" => {
             if !sources.is_empty() {
-                Some(format!("Найдено источников: {}", sources.len()))
-            } else if lower.contains("не дал") {
-                Some("Поиск не дал результатов".to_string())
-            } else if lower.contains("ошибка") {
-                Some("Ошибка поиска".to_string())
+                Some(tr(
+                    format!("Найдено источников: {}", sources.len()),
+                    format!("Sources found: {}", sources.len()),
+                ))
+            } else if lower.contains("не дал") || lower.contains("no results") {
+                Some(tr("Поиск не дал результатов".into(), "No search results".into()))
+            } else if is_error {
+                Some(tr("Ошибка поиска".into(), "Search error".into()))
             } else {
                 None
             }
         }
-        "fetch_page" if !lower.contains("ошибка") => Some("Страница прочитана".to_string()),
-        "see_screen" if !lower.contains("ошибка") => {
-            Some("Снимок экрана проанализирован".to_string())
-        }
-        "get_weather" if !lower.contains("ошибка") => Some("Погода получена".to_string()),
+        "fetch_page" if !is_error => Some(tr("Страница прочитана".into(), "Page read".into())),
+        "see_screen" if !is_error => Some(tr(
+            "Снимок экрана проанализирован".into(),
+            "Screenshot analyzed".into(),
+        )),
+        "get_weather" if !is_error => Some(tr("Погода получена".into(), "Weather retrieved".into())),
         _ => {
             let clean = clean_tool_summary(summary);
             if clean.is_empty() {
                 None
-            } else if clean.to_lowercase().starts_with("ошибка") {
-                Some(format!("Ошибка: {}", truncate_text(&clean, 150)))
+            } else if clean.to_lowercase().starts_with("ошибка")
+                || clean.to_lowercase().starts_with("error")
+            {
+                Some(tr(
+                    format!("Ошибка: {}", truncate_text(&clean, 150)),
+                    format!("Error: {}", truncate_text(&clean, 150)),
+                ))
             } else {
                 Some(truncate_text(&clean, 170))
             }
@@ -677,12 +750,12 @@ fn record_history_event(app: &AppHandle, event: &EngineEvent) {
             let title = if entry.role == "user" {
                 let title = truncate_text(entry.text.replace(['\n', '\r'], " ").trim(), 44);
                 if title.is_empty() {
-                    "Диалог с вложением".to_string()
+                    tr("Диалог с вложением".into(), "Conversation with attachment".into())
                 } else {
                     title
                 }
             } else {
-                "Новый диалог".to_string()
+                tr("Новый диалог".into(), "New chat".into())
             };
             history.sessions.push(ChatSession {
                 id: session_id,
@@ -703,7 +776,7 @@ fn record_history_event(app: &AppHandle, event: &EngineEvent) {
             session.messages.remove(0);
         }
         session.updated_at = now_ms();
-        if session.title == "Новый диалог"
+        if (session.title == "Новый диалог" || session.title == "New chat")
             && session.messages.len() == 1
             && let Some(first) = session.messages.first()
         {
@@ -734,9 +807,9 @@ fn update_island_tray_label(app: &AppHandle, visible: bool) {
         && let Some(item) = item.as_ref()
     {
         let _ = item.set_text(if visible {
-            "Скрыть островок"
+            tr("Скрыть островок".into(), "Hide island".into())
         } else {
-            "Показать островок"
+            tr("Показать островок".into(), "Show island".into())
         });
     }
 }
@@ -766,17 +839,17 @@ fn sync_tray_labels(app: &AppHandle) {
         && let Some(item) = item.as_ref()
     {
         let _ = item.set_text(if muted {
-            "Включить микрофон"
+            tr("Включить микрофон".into(), "Resume microphone".into())
         } else {
-            "Пауза микрофона"
+            tr("Пауза микрофона".into(), "Pause microphone".into())
         });
     }
     if let Ok(item) = state.tray_mode.lock()
         && let Some(item) = item.as_ref()
     {
         let _ = item.set_text(match mode {
-            BargeMode::Classic => "Режим: Обычный",
-            BargeMode::Live => "Режим: Живой диалог",
+            BargeMode::Classic => tr("Режим: Обычный".into(), "Mode: Classic".into()),
+            BargeMode::Live => tr("Режим: Живой диалог".into(), "Mode: Live conversation".into()),
         });
     }
     update_island_tray_label(app, island_visible(app));
@@ -1023,21 +1096,20 @@ fn setup_windows(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Открыть JARVIS", true, None::<&str>)?;
-    let mic = MenuItem::with_id(app, "mic", "Пауза микрофона", true, None::<&str>)?;
-    let mode = MenuItem::with_id(app, "mode", "Режим: Обычный", true, None::<&str>)?;
-    let island = MenuItem::with_id(
-        app,
-        "island",
-        if island_visible(app.handle()) {
-            "Скрыть островок"
-        } else {
-            "Показать островок"
-        },
-        true,
-        None::<&str>,
-    )?;
-    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let open_text = tr("Открыть JARVIS".into(), "Open JARVIS".into());
+    let mic_text = tr("Пауза микрофона".into(), "Pause microphone".into());
+    let mode_text = tr("Режим: Обычный".into(), "Mode: Classic".into());
+    let island_text = if island_visible(app.handle()) {
+        tr("Скрыть островок".into(), "Hide island".into())
+    } else {
+        tr("Показать островок".into(), "Show island".into())
+    };
+    let quit_text = tr("Выход".into(), "Quit".into());
+    let open = MenuItem::with_id(app, "open", open_text, true, None::<&str>)?;
+    let mic = MenuItem::with_id(app, "mic", mic_text, true, None::<&str>)?;
+    let mode = MenuItem::with_id(app, "mode", mode_text, true, None::<&str>)?;
+    let island = MenuItem::with_id(app, "island", island_text, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", quit_text, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &mic, &mode, &island, &quit])?;
 
     {
@@ -1072,9 +1144,9 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     snapshot.muted
                 };
                 let _ = mic_event.set_text(if muted {
-                    "Включить микрофон"
+                    tr("Включить микрофон".into(), "Resume microphone".into())
                 } else {
-                    "Пауза микрофона"
+                    tr("Пауза микрофона".into(), "Pause microphone".into())
                 });
             }
             "mode" => {
@@ -1093,8 +1165,8 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                         let _ = state.commands.send(EngineCommand::SetBargeMode(mode));
                         let _ = app.emit(SETTINGS_CHANGED_EVENT, saved);
                         let _ = mode_event.set_text(match mode {
-                            BargeMode::Classic => "Режим: Обычный",
-                            BargeMode::Live => "Режим: Живой диалог",
+                            BargeMode::Classic => tr("Режим: Обычный".into(), "Mode: Classic".into()),
+                            BargeMode::Live => tr("Режим: Живой диалог".into(), "Mode: Live conversation".into()),
                         });
                     }
                     Err(err) => eprintln!("settings: {err}"),
@@ -2338,12 +2410,18 @@ async fn list_api_keys(state: State<'_, DesktopState>) -> Result<Vec<ApiKeyView>
                 } else {
                     "none"
                 };
+                let (label, description) = if jarvis_rs::config::language_is_russian() {
+                    let (ru_label, ru_description) = api_key_ru(id);
+                    (ru_label.to_string(), ru_description.to_string())
+                } else {
+                    ((*label).to_string(), (*description).to_string())
+                };
                 ApiKeyView {
                     id: (*id).to_string(),
-                    label: (*label).to_string(),
+                    label,
                     configured: stored || env_set,
                     source: source.to_string(),
-                    description: (*description).to_string(),
+                    description,
                 }
             })
             .collect())
@@ -2397,6 +2475,34 @@ async fn set_api_key(
         .send(EngineCommand::ApplySettings(Box::new(settings.clone())));
     let _ = app.emit(SETTINGS_CHANGED_EVENT, settings);
     Ok(())
+}
+
+#[tauri::command]
+async fn get_spotify_cli_status() -> Result<jarvis_rs::spotify_cli::SpotifyCliStatus, String> {
+    tauri::async_runtime::spawn_blocking(jarvis_rs::spotify_cli::status)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn set_spotify_client_id(
+    client_id: String,
+) -> Result<jarvis_rs::spotify_cli::SpotifyCliStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        jarvis_rs::spotify_cli::save_client_id(&client_id).map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn login_spotify_cli() -> Result<jarvis_rs::spotify_cli::SpotifyCliStatus, String> {
+    jarvis_rs::spotify_cli::login()
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    tauri::async_runtime::spawn_blocking(jarvis_rs::spotify_cli::status)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -2782,6 +2888,9 @@ fn window_hide(app: AppHandle) {
 
 fn main() {
     load_env();
+    if let Err(err) = jarvis_rs::spotify_cli::sync_client_id_from_env() {
+        eprintln!("spotify cli: {err:#}");
+    }
     if let Err(err) = preflight_startup() {
         let message = format!("Не удалось запустить JARVIS:\n\n{err:#}");
         eprintln!("JARVIS: {message}");
@@ -2895,6 +3004,9 @@ fn main() {
             set_hotkey,
             list_api_keys,
             set_api_key,
+            get_spotify_cli_status,
+            set_spotify_client_id,
+            login_spotify_cli,
             get_settings,
             save_settings,
             list_models,

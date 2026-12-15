@@ -43,6 +43,7 @@ function resolveCliScript() {
   if (env && existsSync(env)) return env;
   const home = process.env.USERPROFILE || homedir();
   const candidates = [
+    join(__dirname, 'spotify_cli', 'spotify.mjs'),
     join(home, '.spotify-cli', 'spotify.mjs'),
     join(__dirname, 'spotify.mjs'),
   ];
@@ -195,7 +196,11 @@ async function refreshAccessToken() {
     if (!tokens?.refresh_token) {
       throw new Error('Spotify CLI не авторизован: выполни `sp login --client-id <ID>`');
     }
-    const clientId = process.env.SPOTIFY_CLIENT_ID || readJson(CONFIG_FILE)?.clientId;
+    // config.json wins so changes saved in JARVIS Settings apply to the
+    // already-running MCP server without a restart; .env keeps the same value.
+    const clientId = String(
+      readJson(CONFIG_FILE)?.clientId || process.env.SPOTIFY_CLIENT_ID || '',
+    ).trim();
     if (!clientId) {
       throw new Error('Spotify CLI: не найден clientId (выполни `sp login --client-id <ID>`)');
     }

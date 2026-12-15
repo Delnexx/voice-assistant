@@ -1,10 +1,17 @@
 # JARVIS
 
-A local, voice-first Windows 11 assistant written in Rust. JARVIS listens for a
-wake phrase, transcribes complete speech segments, streams answers from any
-OpenAI-compatible chat endpoint, executes tools and MCP calls, and speaks the
-reply sentence by sentence. Desktop control is native Windows; Python is used
-only by the optional Supertonic and Silero TTS workers.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+A local-first, voice-first Windows 11 assistant written in Rust. JARVIS listens
+for a wake phrase, transcribes complete speech segments, streams answers from
+any OpenAI-compatible chat endpoint, executes tools and MCP calls, and speaks
+the reply sentence by sentence. Desktop control is native Windows; Python is
+used only by the optional Supertonic and Silero TTS workers.
+
+English (American) is the default UI and assistant language; Russian is also
+supported. See [docs/LANGUAGES.md](docs/LANGUAGES.md) for the language/engine
+matrix, [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) for first-run runtime assets,
+and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
@@ -137,9 +144,16 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   data URL. Chat attachments can include text files and images (button `+` or
   `Ctrl+V`); images are analysed through the same vision endpoint before the
   main tool loop.
-- Live system prompt: `system_prompt.txt` is re-read on every turn; the
+- **Languages:** `Settings -> Language` switches the entire UI and assistant
+  between English (American) (default, `en-US`) and Russian (`ru-RU`). The
+  picker is a searchable, collapsible list grouped by region; adding another
+  locale means adding it to `ui/src/lib/i18n.tsx` and providing its prompt.
+  The choice is stored as `language` in `data/settings.json` (env fallback
+  `JARVIS_LANGUAGE`).
+- Live system prompt: the selected language's prompt (`system_prompt_en.txt`
+  for English, `system_prompt.txt` for Russian) is re-read on every turn; the
   compiled-in copy is only a fallback. `{now}` is replaced with local time.
-  Settings → `Модели` → `Характер` can append a personality preset (concise,
+  Settings → `Models` → `Personality` can append a personality preset (concise,
   JARVIS-style, friendly), a custom prompt block, and a voice-conciseness
   instruction that also tightens the spoken sentence/character budget.
 - Services toggles gate built-in tools at runtime: screen vision, long-term
@@ -207,12 +221,16 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   `AUDIO_DUCK_ENABLED` and `AUDIO_DUCK_LEVEL`.
 - **SMTC media control** — read the current track and control play/pause,
   next/previous through the Windows Global System Media Transport Controls API.
-- **Spotify CLI + universal resolver** — the local OAuth CLI
-  (`~/.spotify-cli/spotify.mjs`, tokens in `%APPDATA%\spotify-cli`) stores auth,
-  while the bundled MCP server calls the Spotify Web API directly for
-  search/playback. JARVIS runs the CLI with Node directly (works even when
-  `~/.spotify-cli` is not on `PATH`; `SPOTIFY_CLI_JS` overrides the script path)
-  so titles never pass through `cmd.exe` quoting.
+- **Spotify CLI + universal resolver** — the OAuth CLI is bundled in the
+  project as `spotify_cli/spotify.mjs` (legacy `~/.spotify-cli/spotify.mjs` is
+  kept only as a fallback; `SPOTIFY_CLI_JS` overrides both), while OAuth tokens
+  and runtime `clientId` live in `%APPDATA%\spotify-cli`. The bundled MCP server
+  calls the Spotify Web API directly for search/playback. JARVIS runs the CLI
+  with Node directly (works without `~/.spotify-cli` on `PATH`) so titles never
+  pass through `cmd.exe` quoting. Settings -> `API-ключи` -> `Spotify CLI` can
+  save the Spotify Developer app Client ID to `.env` (`SPOTIFY_CLIENT_ID`) and
+  to `%APPDATA%\spotify-cli\config.json`, and launch the browser OAuth login
+  (`login --client-id ...`) that writes a fresh token with all required scopes.
   - `play_music` / `mcp__spotify__play` is universal for any `Включи <X>`:
     library/Liked Songs/recently-played/user-playlists/local-files priority
     first, then track search (`type=track`, `market=from_token`, filtered
@@ -246,10 +264,21 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
     playing (so the model cannot claim a false success). Single tracks play in
     album context with an offset (playlist context for playlist/local tracks),
     so Spotify continues automatically after the song ends instead of pausing.
+  - **Autoplay after a generated set:** `play_set` writes the shuffled tracks
+    into a private `JARVIS Mix` playlist (reused/updated on every request) and
+    plays it as a playlist context, so Spotify keeps going with autoplay/radio
+    after the last track instead of stopping at the end of a URI list. This
+    needs the `playlist-modify-private` scope (re-run `Войти через Spotify` /
+    `Войти заново` in Settings once); without it the CLI falls back to the old
+    explicit-URI playback.
   - `play_playlist` is for explicit playlists/local context; if the model routes
     a bare title there, the built-in tool delegates to the same universal
     resolver. `play_set` validates candidate tracks and supports artist sets,
-    mood briefs, queue-only planning, and era filters.
+    mood briefs, queue-only planning, and era filters. When one or more artists
+    are named, it builds the set strictly from those artists' catalogs
+    (`mode=artist`, `artists=[...]`), balances the mix across them, drops
+    lookalike/unrelated artists, and ignores LLM candidate tracks; mood sets
+    verify that an `Artist - Title` candidate keeps the named artist.
 - **Spotify AI DJ over ADB** — `spotify_ai_dj_prompt` drives the real Spotify
   Android client in an emulator/device via `adb` + UIAutomator, because DJ text
   prompts are client-only. It falls back to the Spotify CLI for prompt requests
@@ -342,14 +371,16 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 - Startup diagnostics go to stderr: `MCP <name>: N tools` on success,
   `MCP <name>: <error>` on failure.
 - **Bundled Spotify CLI MCP server** — `mcp_spotify.mjs` is a zero-dependency
-  Node.js stdio server integrating the local Spotify CLI token store with the
-  Spotify Web API (no Developer app secrets needed beyond the existing
-  `sp login` token). It exposes `status`, `search`, `play`, `control`, `queue`,
+  Node.js stdio server integrating the bundled `spotify_cli/spotify.mjs` token
+  store with the Spotify Web API (no Developer app secrets needed beyond the
+  existing Developer app Client ID / saved OAuth token). It exposes `status`,
+  `search`, `play`, `control`, `queue`,
   `playlists`, `playlist`, `devices`, and `whoami` as `mcp__spotify__*` tools.
   Point `mcp.json` at it (`"command": "node"`,
   `"args": ["C:/path/to/jarvis-rs/mcp_spotify.mjs"]`); startup stderr then
-  prints `MCP spotify: 9 tools`. `SPOTIFY_CLI_JS` overrides the CLI script path
-  and `SPOTIFY_MARKET` optionally sets the fallback market code.
+  prints `MCP spotify: 9 tools`. The bundled CLI script is preferred;
+  `SPOTIFY_CLI_JS` overrides the CLI script path and `SPOTIFY_MARKET`
+  optionally sets the fallback market code.
   `node mcp_spotify.mjs --self-test` runs the offline parser/ranker tests
   (Cyrillic, Latin, artist-hint, library-priority, local-file URI/bnk parsing,
   playback matchers, step fallbacks, market and popularity cases);
@@ -402,7 +433,7 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `play_music` | Universal Spotify playback: library/Liked/recent priority, track (`market=from_token`, highest popularity) -> artist/album -> playlist fallback; optional `artist`/user phrase parsing. |
 | `play_playlist` | Play an explicitly named/local Spotify playlist (bare titles delegate to the universal resolver). |
 | `play_playlist_track` | Play a specific track from a named playlist. |
-| `play_set` | Build and validate a curated Spotify set. |
+| `play_set` | Build and validate a curated Spotify set; explicit `artists` lists produce an artist-only balanced mix. |
 | `spotify_queue` | Add to or list the Spotify queue. |
 | `spotify_control` | Pause/resume/next/previous/volume/shuffle/repeat/seek/current and client modes; transport uses verified SMTC first. |
 | `spotify_dj` | Natural-language mood request through the Spotify CLI. |
@@ -462,7 +493,8 @@ jarvis-rs/
 ├── tts_text.py             # shared Russian text normalization for TTS workers
 ├── system_prompt.txt       # live persona and tool rules
 ├── apps.json               # app alias map
-├── mcp_spotify.mjs         # zero-dependency MCP stdio wrapper for the local Spotify CLI
+├── mcp_spotify.mjs         # zero-dependency MCP stdio wrapper for the bundled Spotify CLI
+├── spotify_cli/            # bundled Spotify OAuth CLI (spotify.mjs, test_pick.mjs, README)
 ├── mcp.example.json        # MCP server configuration template
 ├── aliases.example.json    # ASR/playlist override template
 ├── pc_map.example.json     # personal PC map template
@@ -533,7 +565,7 @@ directory.
 | Silero venv | `silero-venv/Scripts/python.exe` | `silero_worker.py` |
 | Piper | `tools/piper/piper/piper.exe` + `models/ru_RU-irina-medium.onnx`, `models/en_US-lessac-medium.onnx` | TTS fallback |
 | SoundVolumeView | `tools/soundvolumeview/SoundVolumeView.exe` | `audio_output` only |
-| Spotify CLI | `sp.cmd` on `PATH` or in the working directory | Spotify tools |
+| Spotify CLI | bundled `spotify_cli/spotify.mjs` (override: `SPOTIFY_CLI_JS`; legacy `~/.spotify-cli/spotify.mjs` fallback); needs `node` | Spotify tools, `mcp_spotify.mjs` |
 | ADB | `adb` on `PATH` or `ADB_BIN` | Spotify AI DJ |
 
 Supertonic 3 is a persistent Python worker (44.1 kHz output; 10 voices and 31
@@ -590,21 +622,24 @@ paste; the top-left toolbar opens the chat history drawer (load, delete, new
 chat, export to Markdown). While `web_search` runs, semi-transparent live search
 results with snippets appear under the assistant's status bubble, and final
 source links stay under the answer.
-`Настройки` uses five horizontal tabs: `Модели` (bento layout with a compact
-`Мозг` card, side-by-side `Слух`/`Голос` cards with sliding local/API
+`Settings` uses six horizontal tabs: `Models` (bento layout with a compact
+`Brain` card, side-by-side `Hearing`/`Voice` cards with sliding local/API
 segmented controls, active-model badges, separate status/download actions, and a
-`Характер` card with personality presets, custom prompt and concise-voice
-toggle), `Звук и речь` (microphone picker, live level meter, VAD threshold,
+`Personality` card with personality presets, custom prompt and concise-voice
+toggle), `Sound & Speech` (microphone picker, live level meter, VAD threshold,
 echo/noise toggles, wake-word or push-to-talk activation, speech rate
-0.8×–1.5×, speakers, voice volume, barge mode, island mode), `API-ключи`
-(two-column grid), `Сервисы` (real toggles for vision, memory with view/clear,
-web search/weather source and clipboard, timers/reminders/media, shell safety
-mode with confirmation dialog, plus MCP services), and `Система и ПК`
-(autostart, start-minimized, close-to-tray, hotkey capture, voice scenario
-builder, and indexed apps).
+0.8×–1.5×, output device (`Output`), voice volume, barge mode, island mode),
+`API Keys` (two-column grid plus the `Spotify CLI` card: save
+`SPOTIFY_CLIENT_ID` to `.env` and launch the browser OAuth login), `Services`
+(real toggles for vision, memory with view/clear, web search/weather source
+and clipboard, timers/reminders/media, shell safety mode with confirmation
+dialog, plus MCP services), `Language` (searchable collapsible region groups
+with English (American) and Russian) and `System & PC` (autostart,
+start-minimized, close-to-tray, hotkey capture, voice scenario builder, and
+indexed apps).
 
 All user choices are stored in `data/settings.json` (gitignored) and overlay
-the `.env` defaults on every start. This includes the LLM provider/URL/model,
+the `.env` defaults on every start. This includes the interface language, LLM provider/URL/model,
 STT/TTS modes and voices, speech speed, input device/VAD/AEC/NS/activation,
 services toggles, personality, system behavior/hotkey, scenarios, barge mode,
 preferred output device, island mode, and sidebar state. Writes use a temp file
@@ -844,6 +879,7 @@ sentences when available.
 | `SOUNDVOLUMEVIEW_BIN` | `tools/soundvolumeview/SoundVolumeView.exe` | Device listing/routing helper; set the full path if it is elsewhere. |
 | `AUDIO_DEVICE_HEADPHONES` | empty | Ordered comma/semicolon hints for ambiguous "headphones" devices, e.g. `BrandA,Realtek`. |
 | `AUDIO_DEVICE_SPEAKERS` | empty | Ordered comma/semicolon hints for ambiguous "speakers" devices, e.g. `BrandA,Realtek`. |
+| `JARVIS_LANGUAGE` | `en-US` | Interface and assistant language (`en-US` or `ru-RU`); Settings -> Language persists the choice in `data/settings.json`. |
 | `JARVIS_OUTPUT_DEVICE` | empty | Preferred output device id, restored on desktop start. |
 | `ISLAND_MODE` | `always` | `always`, `active`, or `hidden`; persisted by the desktop UI. |
 | `SIDEBAR_COLLAPSED` | `0` | Initial sidebar state; persisted by the desktop UI. |
@@ -857,7 +893,9 @@ sentences when available.
 | `WIGOLO_URL` | `http://127.0.0.1:3333` | Optional running Wigolo REST daemon URL; tried before the CLI. |
 | `WIGOLO_BIN` | empty | Optional path to Wigolo CLI binary/script; otherwise local/npx-cached install or `npx -y wigolo@0.4.0` is used. |
 | `GITHUB_TOKEN` / `GH_TOKEN` | empty | Optional GitHub token for release/changelog lookups; raises GitHub API rate limits without being logged. |
-| `SPOTIFY_CLI_JS` | `%USERPROFILE%\.spotify-cli\spotify.mjs` | Optional override for the Spotify CLI script used by built-in tools and `mcp_spotify.mjs`. |
+| `SPOTIFY_CLIENT_ID` | empty | Spotify Developer app Client ID for the bundled CLI/MCP; editable in Settings -> `API-ключи` -> `Spotify CLI`, which writes it to `.env` and `%APPDATA%\spotify-cli\config.json`. Client Secret is not needed (PKCE). |
+| `SPOTIFY_CLI_JS` | bundled `spotify_cli/spotify.mjs` | Optional override for the Spotify CLI script used by built-in tools and `mcp_spotify.mjs`; the legacy `%USERPROFILE%\.spotify-cli\spotify.mjs` is used only when the bundled script is missing. |
+| `SPOTIFY_REDIRECT_PORT` | `8890` | Local OAuth callback port for `spotify_cli/spotify.mjs login`; the Redirect URI in Spotify must be `http://127.0.0.1:<port>/callback`. |
 | `SPOTIFY_MARKET` | empty | Optional two-letter market fallback for Spotify search when the saved token lacks `user-read-private`; results prefer `market=from_token` first. |
 | `TAVILY_API_KEY` | empty | Optional Tavily search key; when set, Tavily is tried before Bright Data. A key saved in Settings -> API keys overrides it. |
 | `BRIGHTDATA_API_KEY` | empty | Optional SERP provider key. A key saved in Settings -> API keys overrides it. |
@@ -959,11 +997,14 @@ The script runs, in order:
 5. `.\target\release\jarvis-rs.exe --config` when `.env` exists
 
 It exits non-zero on the first failure. CI (`.github/workflows/ci.yml`) runs
-the format, release test, and release build steps on `windows-latest`.
+format, clippy, release test, and release build steps on `windows-latest`.
+Pushing a `v*` tag (or manually running `.github/workflows/release.yml`) builds
+the Windows NSIS/MSI installers and a portable zip and attaches them to a
+GitHub Release.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 207 tests). Eight
+`cargo test --release` runs the unit suite (currently 226 tests). Eight
 `#[ignore]` tests require live hardware/network and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
@@ -1009,6 +1050,9 @@ In the live loop, verify:
 - Spotify playlist/track/set/queue behavior, including Cyrillic/Latin titles,
   artist hints, library priority, local files, verified playback, autoplay
   after a track ends, and the `MCP spotify: 9 tools` startup line;
+- Spotify CLI settings: save Client ID -> `SPOTIFY_CLIENT_ID` appears in `.env` and
+  `%APPDATA%\spotify-cli\config.json`, then `Войти через Spotify` opens the browser,
+  saves a full-scope `tokens.json`, and status shows `Подключён`;
 - MCP Spotify status/search/play/control calls and absence of `MCP spotify:` errors;
 - MCP Settings: local add/delete and catalog search/add from GitHub/mcpservers.org;
 - web search for fresh facts;
@@ -1022,3 +1066,14 @@ Repository rules and the full agent workflow live in `AGENTS.md`. In short:
 branch from `main` as `agent/<topic>`, keep `.env`, `mcp.json`, `models/`,
 `tools/`, venvs, WAVs, logs, and caches out of commits, run the local gate, and
 use Conventional Commit messages.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor guide,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting,
+[PRIVACY.md](PRIVACY.md) for what stays local and what leaves the machine,
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for `[perf]` latency summaries, and
+[docs/LAUNCH.md](docs/LAUNCH.md) for showcase/announcement checklists.
+
+### License
+
+MIT License (c) 2026 Delnexx. See [LICENSE](LICENSE). Contributions are accepted
+under the same license; no CLA is required.

@@ -1,6 +1,7 @@
 {
   "name": "jarvis-workspace",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "ui:dev": "npm --prefix ui run dev",
     "ui:build": "npm --prefix ui run build",
