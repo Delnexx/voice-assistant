@@ -1,10 +1,17 @@
 # JARVIS
 
-A local, voice-first Windows 11 assistant written in Rust. JARVIS listens for a
-wake phrase, transcribes complete speech segments, streams answers from any
-OpenAI-compatible chat endpoint, executes tools and MCP calls, and speaks the
-reply sentence by sentence. Desktop control is native Windows; Python is used
-only by the optional Supertonic and Silero TTS workers.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+A local-first, voice-first Windows 11 assistant written in Rust. JARVIS listens
+for a wake phrase, transcribes complete speech segments, streams answers from
+any OpenAI-compatible chat endpoint, executes tools and MCP calls, and speaks
+the reply sentence by sentence. Desktop control is native Windows; Python is
+used only by the optional Supertonic and Silero TTS workers.
+
+English (American) is the default UI and assistant language; Russian is also
+supported. See [docs/LANGUAGES.md](docs/LANGUAGES.md) for the language/engine
+matrix, [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) for first-run runtime assets,
+and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
@@ -990,11 +997,14 @@ The script runs, in order:
 5. `.\target\release\jarvis-rs.exe --config` when `.env` exists
 
 It exits non-zero on the first failure. CI (`.github/workflows/ci.yml`) runs
-the format, release test, and release build steps on `windows-latest`.
+format, clippy, release test, and release build steps on `windows-latest`.
+Pushing a `v*` tag (or manually running `.github/workflows/release.yml`) builds
+the Windows NSIS/MSI installers and a portable zip and attaches them to a
+GitHub Release.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 207 tests). Eight
+`cargo test --release` runs the unit suite (currently 226 tests). Eight
 `#[ignore]` tests require live hardware/network and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
@@ -1056,3 +1066,14 @@ Repository rules and the full agent workflow live in `AGENTS.md`. In short:
 branch from `main` as `agent/<topic>`, keep `.env`, `mcp.json`, `models/`,
 `tools/`, venvs, WAVs, logs, and caches out of commits, run the local gate, and
 use Conventional Commit messages.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor guide,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting,
+[PRIVACY.md](PRIVACY.md) for what stays local and what leaves the machine,
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for `[perf]` latency summaries, and
+[docs/LAUNCH.md](docs/LAUNCH.md) for showcase/announcement checklists.
+
+### License
+
+MIT License (c) 2026 Delnexx. See [LICENSE](LICENSE). Contributions are accepted
+under the same license; no CLA is required.
