@@ -368,6 +368,55 @@ export default function SystemTab({
         <div className="card-head">
           <div className="card-head-title">
             <span className="section-icon">
+              <Icon name="file" className="h-[18px] w-[18px]" />
+            </span>
+            <div>
+              <h2 className="card-title">Логи STT и TTS</h2>
+              <p className="card-desc">
+                Тайминги распознавания и синтеза речи не показываются в чате —
+                включайте отдельные файлы логов для диагностики
+              </p>
+            </div>
+          </div>
+        </div>
+        <div className="toggle-list">
+          <div className="toggle-row">
+            <div className="toggle-row-copy">
+              <span className="toggle-row-title">Лог STT</span>
+              <span className="field-hint">
+                Пишет этапы VAD, записи, распознавания и алиасов в data/logs/stt.log.
+              </span>
+            </div>
+            <Toggle
+              checked={Boolean(settings.system.log_stt)}
+              onChange={(log_stt) => saveSystem({ log_stt })}
+              label="Лог STT"
+            />
+          </div>
+          <div className="toggle-row">
+            <div className="toggle-row-copy">
+              <span className="toggle-row-title">Лог TTS</span>
+              <span className="field-hint">
+                Пишет прогрев, синтез по фразам и воспроизведение в data/logs/tts.log.
+              </span>
+            </div>
+            <Toggle
+              checked={Boolean(settings.system.log_tts)}
+              onChange={(log_tts) => saveSystem({ log_tts })}
+              label="Лог TTS"
+            />
+          </div>
+        </div>
+        <p className="card-footnote">
+          Файлы лежат в data/logs рядом с jarvis.db, ротация — до 2 МБ на файл.
+          Логи не содержат текста реплик и ключей; переключатели применяются сразу.
+        </p>
+      </section>
+
+      <section className="glass-card">
+        <div className="card-head">
+          <div className="card-head-title">
+            <span className="section-icon">
               <Icon name="spark" className="h-[18px] w-[18px]" />
             </span>
             <div>

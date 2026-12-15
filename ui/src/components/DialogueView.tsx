@@ -18,6 +18,7 @@ import {
   type AudioLevel,
   type ChatAttachmentInput,
   type ChatSessionSummary,
+  type LlmTiming,
   type SourceLink,
   type ToolActivity,
   type TranscriptEntry,
@@ -65,6 +66,99 @@ const suggestions = ["Что ты умеешь?", "Какая сегодня п�
 const MAX_ATTACHMENTS = 4;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 300 * 1024;
+
+function formatTimingMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0 мс";
+  if (ms < 1000) return `${Math.round(ms)} мс`;
+  const seconds = ms / 1000;
+  return `${(seconds < 10 ? seconds.toFixed(2) : seconds.toFixed(1)).replace(".", ",")} с`;
+}
+
+function llmToolLabel(name: string): string {
+  const clean = name.replace(/^mcp__/, "").replace(/^spotify__/, "Spotify: ");
+  switch (name) {
+    case "open_url":
+      return "Открытие ссылок";
+    case "fetch_page":
+      return "Чтение страниц";
+    case "web_search":
+      return "Поиск в интернете";
+    case "open_app":
+      return "Запуск приложений";
+    case "get_weather":
+      return "Погода";
+    case "get_time":
+      return "Время";
+    case "system_info":
+      return "Информация о ПК";
+    case "read_file":
+      return "Чтение файлов";
+    case "list_dir":
+      return "Просмотр папок";
+    case "see_screen":
+      return "Анализ экрана";
+    default:
+      return clean || name;
+  }
+}
+
+function LlmTimingPanel({ timing }: { timing?: LlmTiming }) {
+  const rounds = timing?.rounds ?? [];
+  if (!timing || rounds.length === 0) return null;
+  return (
+    <details className="answer-llm-timing" open>
+      <summary>
+        Тайминги модели: {formatTimingMs(timing.total_ms)}
+        {timing.tools_ms > 0
+          ? ` · инструменты ${formatTimingMs(timing.tools_ms)}`
+          : ""}
+      </summary>
+      <div className="llm-timing-summary">
+        <span>
+          Модель: <strong>{formatTimingMs(timing.total_ms)}</strong>
+        </span>
+        {timing.tools_ms > 0 && (
+          <span>
+            Инструменты: <strong>{formatTimingMs(timing.tools_ms)}</strong>
+          </span>
+        )}
+      </div>
+      <ol className="llm-timing-rounds">
+        {rounds.map((round) => (
+          <li key={`round-${round.round}`} className="llm-timing-round">
+            <div className="llm-timing-round-head">
+              <span className="llm-timing-round-title">Раунд {round.round}</span>
+              <span className="llm-timing-chip">
+                ожидание {formatTimingMs(round.wait_ms)}
+              </span>
+              <span className="llm-timing-chip">
+                генерация {formatTimingMs(round.generation_ms)}
+              </span>
+              <span className="llm-timing-chip is-total">
+                всего {formatTimingMs(round.total_ms)}
+              </span>
+              {round.first_sentence_ms != null && (
+                <span className="llm-timing-chip">
+                  первая фраза {formatTimingMs(round.first_sentence_ms)}
+                </span>
+              )}
+            </div>
+            {(round.tools?.length ?? 0) > 0 && (
+              <ul className="llm-timing-tools">
+                {round.tools!.map((tool, index) => (
+                  <li key={`${tool.name}-${index}`}>
+                    <span>{llmToolLabel(tool.name)}</span>
+                    <span>{formatTimingMs(tool.duration_ms)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
 
 function sourceDomain(url: string): string {
   try {
@@ -225,6 +319,7 @@ export default function DialogueView({
   const liveDetail =
     activity?.detail ??
     (streamingReply.trim() ? undefined : "Ожидаю ответ модели…");
+  const showLiveElapsed = state === "thinking";
   const slowResponse = streaming && elapsed >= 12 && !streamingReply.trim();
 
   useEffect(() => {
@@ -463,6 +558,9 @@ export default function DialogueView({
                           trace={entry.trace}
                         />
                       )}
+                    {!user && !system && entry.llm_timing && (
+                      <LlmTimingPanel timing={entry.llm_timing} />
+                    )}
                   </div>
                 </div>
               );
@@ -480,7 +578,9 @@ export default function DialogueView({
                     {liveDetail && (
                       <span className="activity-detail">{liveDetail}</span>
                     )}
-                    <span className="activity-elapsed">{elapsed} с</span>
+                    {showLiveElapsed && (
+                      <span className="activity-elapsed">{elapsed} с</span>
+                    )}
                   </div>
                   <div className="message-bubble message-assistant message-draft">
                     {streamingReply}
@@ -508,7 +608,9 @@ export default function DialogueView({
                     {liveDetail && (
                       <span className="activity-detail">{liveDetail}</span>
                     )}
-                    <span className="activity-elapsed">{elapsed} с</span>
+                    {showLiveElapsed && (
+                      <span className="activity-elapsed">{elapsed} с</span>
+                    )}
                   </div>
                   {slowResponse && (
                     <p className="activity-slow">

@@ -28,6 +28,7 @@ use webrtc_vad::{SampleRate, Vad, VadMode};
 
 use crate::audio;
 use crate::config::{self, BargeMode, Config};
+use crate::logs;
 use crate::stt;
 
 const TARGET_RATE: u32 = 16_000;
@@ -957,6 +958,13 @@ fn stt_worker_loop(
             vad_tail_ms: segment.vad_tail_ms,
             speech_rms: segment.speech_rms,
         };
+        // Duck other media only while the STT model is actively processing a
+        // voice segment. LLM thinking/tools and TTS playback leave audio alone.
+        let _stt_duck = if cfg.audio_duck_enabled {
+            crate::windows_media::AudioDuckGuard::acquire(cfg.audio_duck_level)
+        } else {
+            None
+        };
         if let Err(err) = process_segment(&cfg, &control, &event_tx, &barge_tx, &last_metrics, job)
         {
             eprintln!("wake: сегмент пропущен: {err}");
@@ -1127,6 +1135,14 @@ fn process_segment(
                 config::log_timestamp()
             );
         }
+        if logs::stt_enabled() {
+            logs::write_stt(
+                cfg,
+                &format!(
+                    "segment seq={sequence} epoch={epoch} mode={mode:?} result=skipped reason=below_gate speech_ms={vad_speech_ms} tail_ms={vad_tail_ms} speech_rms={speech_rms:.4} gate_rms={gate_rms:.4}"
+                ),
+            );
+        }
         return Ok(());
     }
 
@@ -1137,6 +1153,8 @@ fn process_segment(
 
     // Transcribe the complete utterance once, after the pause. There is no
     // streaming/partial recognition: STT only sees the closed VAD segment.
+    let transcribe_started = Instant::now();
+    let mut stt_error: Option<String> = None;
     let (heard, stt_engine, stt_ms, aliases_ms) = match stt::transcribe_timed(cfg, &path) {
         Ok(outcome) => {
             let clean_started = Instant::now();
@@ -1151,6 +1169,7 @@ fn process_segment(
         }
         Err(err) => {
             eprintln!("wake: распознавание: {err}");
+            stt_error = Some(format!("{err:#}"));
             let fallback_engine = if cfg.stt_mode == crate::config::SpeechMode::Api {
                 "api".to_string()
             } else {
@@ -1159,6 +1178,31 @@ fn process_segment(
             (String::new(), fallback_engine, 0, 0)
         }
     };
+    if logs::stt_enabled() {
+        let elapsed_ms = transcribe_started.elapsed().as_millis() as u64;
+        match stt_error.as_deref() {
+            Some(err) => {
+                let reason = err.lines().next().unwrap_or(err);
+                logs::write_stt(
+                    cfg,
+                    &format!(
+                        "segment seq={sequence} epoch={epoch} mode={mode:?} result=error engine={stt_engine} audio_ms={:.0} speech_ms={vad_speech_ms} tail_ms={vad_tail_ms} speech_rms={speech_rms:.4} stt_ms={stt_ms} aliases_ms={aliases_ms} elapsed_ms={elapsed_ms} error={reason:?}",
+                        segment.len() as f32 / TARGET_RATE as f32 * 1000.0
+                    ),
+                );
+            }
+            None => {
+                logs::write_stt(
+                    cfg,
+                    &format!(
+                        "segment seq={sequence} epoch={epoch} mode={mode:?} result=ok engine={stt_engine} audio_ms={:.0} speech_ms={vad_speech_ms} tail_ms={vad_tail_ms} speech_rms={speech_rms:.4} stt_ms={stt_ms} aliases_ms={aliases_ms} elapsed_ms={elapsed_ms} chars={}",
+                        segment.len() as f32 / TARGET_RATE as f32 * 1000.0,
+                        heard.chars().count()
+                    ),
+                );
+            }
+        }
+    }
 
     // A long transcription can overlap a pause/resume/barge-in switch. Never
     // emit an event for audio captured in the previous epoch.
