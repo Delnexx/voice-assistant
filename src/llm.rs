@@ -311,12 +311,125 @@ pub async fn run_turn_with_callbacks(
 fn call_starts_media(name: &str, raw_args: &str) -> bool {
     let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
     match name {
-        "play_music" | "play_playlist" | "play_playlist_track" => true,
+        "play_music"
+        | "play_playlist"
+        | "play_playlist_track"
+        | "mcp__spotify__play"
+        | "mcp__spotify__playlist" => true,
         "play_set" => !args["queue_only"].as_bool().unwrap_or(false),
-        "spotify_control" => matches!(args["command"].as_str(), Some("resume" | "play")),
+        "spotify_control" | "mcp__spotify__control" => {
+            matches!(args["command"].as_str(), Some("resume" | "play"))
+        }
         "media_control" => matches!(args["action"].as_str(), Some("play")),
         _ => false,
     }
+}
+
+/// Tools that perform a user-visible action rather than read-only research.
+/// A later successful action call clears an earlier transient tool error so the
+/// final answer is not falsely replaced with "tool returned an error".
+fn is_action_tool(name: &str) -> bool {
+    !matches!(
+        name,
+        "web_search"
+            | "fetch_page"
+            | "get_weather"
+            | "get_time"
+            | "system_info"
+            | "see_screen"
+            | "read_file"
+            | "list_dir"
+            | "pc_map"
+    ) && !name.starts_with("mcp__filesystem")
+}
+
+/// Fresh-fact questions about versions, releases, builds, prices, or news
+/// should start with a real web/GitHub lookup instead of model memory.
+fn looks_like_fresh_fact_question(text: &str) -> bool {
+    let lower = text.trim().to_lowercase().replace('ё', "е");
+    if lower.is_empty() || looks_like_playback_command(text) {
+        return false;
+    }
+    const LOCAL_ACTION: &[&str] = &[
+        "погод",
+        "weather",
+        "громкост",
+        "volume",
+        "звук",
+        "audio",
+        "окн",
+        "window",
+        "монитор",
+        "monitor",
+        "файл",
+        "file",
+        "папк",
+        "folder",
+        "напомин",
+        "таймер",
+        "timer",
+        "заметк",
+        "note",
+        "музык",
+        "music",
+        "спотиф",
+        "spotify",
+        "песн",
+        "трек",
+        "включ",
+        "открой",
+        "закрой",
+        "перенес",
+        "поставь",
+        "запуст",
+        "сделай",
+        "напиши",
+        "проводник",
+        "буфер",
+    ];
+    if LOCAL_ACTION.iter().any(|word| lower.contains(word)) {
+        return false;
+    }
+    const CUES: &[&str] = &[
+        "актуальн",
+        "последн",
+        "свеж",
+        "новост",
+        "обнов",
+        "верси",
+        "релиз",
+        "патч",
+        "сборк",
+        "статус",
+        "работает ли",
+        "жив ли",
+        "живой",
+        "вышл",
+        "что нового",
+        "я же тебе говорю",
+        "ты же говорил",
+        "а как же",
+        "устарел",
+        "неактуальн",
+        "насчет",
+        "насчёт",
+        "сверь",
+        "latest",
+        "release",
+        "version",
+        "changelog",
+        "patch notes",
+        "status",
+        "news",
+        "update",
+        "updates",
+        "download",
+        "price",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+        || text
+            .split_whitespace()
+            .any(|word| word.chars().any(|ch| ch.is_ascii_digit()) && word.contains('.'))
 }
 
 fn looks_like_negative_result_claim(lower: &str, tokens: &[&str]) -> bool {
@@ -941,6 +1054,14 @@ fn looks_like_playback_command(user_request: &str) -> bool {
         "страниц",
         "браузер",
         "приложен",
+        "ролик",
+        "видео",
+        "ютуб",
+        "youtube",
+        "клип",
+        "фильм",
+        "сериал",
+        "video",
     ];
     !NON_MEDIA.iter().any(|word| lower.contains(word))
 }
@@ -981,11 +1102,12 @@ pub async fn run_turn_with_metrics(
 ) -> (Result<String>, LlmTurnMetrics) {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tool_notes: Vec<String> = Vec::new();
-    let mut search_results_count = 0usize;
+    let mut web_search_calls = 0usize;
     let user_request = last_user_text(history).to_string();
     let playback_command = looks_like_playback_command(&user_request);
     let mut metrics = LlmTurnMetrics::default();
     let action_request = looks_like_action_request(last_user_text(history));
+    let fresh_fact_request = looks_like_fresh_fact_question(&user_request);
     let available_tools: Vec<String> = tools::schema_for(cfg)
         .as_array()
         .map(|items| {
@@ -996,6 +1118,10 @@ pub async fn run_turn_with_metrics(
         })
         .unwrap_or_default();
     let explicit_tool = requested_tool_name(&user_request, &available_tools);
+    let forced_initial_tool = explicit_tool.clone().or_else(|| {
+        (fresh_fact_request && available_tools.iter().any(|name| name == "web_search"))
+            .then(|| "web_search".to_string())
+    });
     let mentions_mcp = user_request.to_lowercase().contains("mcp");
     let mcp_only_turn = explicit_tool
         .as_deref()
@@ -1013,6 +1139,7 @@ pub async fn run_turn_with_metrics(
     let mut corrective_used = false;
     let mut open_app_failed = false;
     let mut tool_error_seen = false;
+    let mut action_success_seen = false;
 
     // Let the model pick and chain tools. Only the final safety round forbids
     // calls so the turn always ends with a spoken answer.
@@ -1053,7 +1180,10 @@ pub async fn run_turn_with_metrics(
         // Gate the first answer to an action request and any follow-up after a
         // failed action, so a model cannot claim success it never achieved.
         let gate_claims = action_request
-            && (round == 0 || corrective_pending || open_app_failed || tool_error_seen);
+            && (round == 0
+                || corrective_pending
+                || open_app_failed
+                || (tool_error_seen && !action_success_seen));
         // After a real tool error an honest "not found / access denied" answer
         // is backed by that result. Keep guarding false success claims only,
         // including mixed batches where some calls succeeded and others failed.
@@ -1071,7 +1201,9 @@ pub async fn run_turn_with_metrics(
                 round: round + 1,
                 gate_claims,
                 allow_negative_claims,
-                forced_tool: if round == 0 || corrective_pending {
+                forced_tool: if round == 0 {
+                    forced_initial_tool.clone()
+                } else if corrective_pending {
                     explicit_tool.clone()
                 } else {
                     None
@@ -1228,6 +1360,8 @@ pub async fn run_turn_with_metrics(
                     if call.name == "open_app" {
                         open_app_failed = true;
                     }
+                } else if is_action_tool(&call.name) {
+                    action_success_seen = true;
                 }
                 if !failed && call_starts_media(&call.name, &call.args) {
                     metrics.started_media = true;
@@ -1236,8 +1370,7 @@ pub async fn run_turn_with_metrics(
                     && !outcome.output.starts_with("Поиск не дал")
                     && !failed
                 {
-                    search_results_count =
-                        search_results_count.saturating_add(outcome.sources.len().max(1));
+                    web_search_calls = web_search_calls.saturating_add(1);
                 }
                 tool_notes.push(format!("{} -> {}", call.name, truncate(preview, 120)));
                 history.push(json!({
@@ -1266,10 +1399,11 @@ pub async fn run_turn_with_metrics(
                 Some("Пользователь явно попросил использовать MCP. Не обходи отказ или ограничение MCP другими инструментами (read_file, list_dir, run_command, open_url, web_search и т.п.). Сообщи пользователю результат или ограничение именно MCP-инструмента.".to_string())
             } else if blocked_browser_for_playback {
                 Some("Не используй web_search, fetch_page или open_url для команд включения музыки и управления воспроизведением. Сразу вызови play_music или mcp__spotify__play (или spotify_control для паузы/переключения) с названием из просьбы пользователя; если трек не нашёлся — уточни у пользователя.".to_string())
-            } else if call.name == "web_search" && search_results_count >= 1 {
-                // Avoid spending another full model round + search timeout when
-                // results are already available in this turn.
-                Some("Поиск уже выполнен в этом ходе и дал достаточно источников. Используй уже полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string())
+            } else if call.name == "web_search" && web_search_calls >= 2 {
+                // Allow up to two distinct searches per turn (e.g. verifying two
+                // named projects or a follow-up), then force an answer from the
+                // results already collected.
+                Some("Поиск уже выполнялся дважды в этом ходе. Используй полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string())
             } else if !seen.insert(key) {
                 Some("Этот запрос уже выполнялся в текущем ходе. Используй уже полученные данные и ответь пользователю.".to_string())
             } else {
@@ -1385,6 +1519,9 @@ fn is_parallel_safe_tool(name: &str) -> bool {
             | "system_info"
             | "read_file"
             | "list_dir"
+            | "spotify_control"
+            | "mcp__spotify__control"
+            | "media_control"
     )
 }
 
@@ -2902,6 +3039,45 @@ mod tests {
             "media_control",
             r#"{"action":"pause"}"#
         ));
+        assert!(super::call_starts_media("mcp__spotify__play", "{}"));
+        assert!(super::call_starts_media("mcp__spotify__playlist", "{}"));
+        assert!(super::call_starts_media(
+            "mcp__spotify__control",
+            r#"{"command":"resume"}"#
+        ));
+    }
+
+    #[test]
+    fn fresh_fact_questions_force_a_search_but_local_actions_do_not() {
+        assert!(super::looks_like_fresh_fact_question(
+            "Какие сейчас актуальные сборки Widget?"
+        ));
+        assert!(super::looks_like_fresh_fact_question(
+            "Latest version of ripgrep?"
+        ));
+        assert!(!super::looks_like_fresh_fact_question("Включи музыку"));
+        assert!(!super::looks_like_fresh_fact_question("Открой проводник"));
+        assert!(!super::looks_like_fresh_fact_question(
+            "Какая погода завтра?"
+        ));
+        assert!(!super::looks_like_fresh_fact_question("Как дела?"));
+        assert!(super::looks_like_fresh_fact_question(
+            "Я же тебе говорю про ПроектАльфа и ПроектБета"
+        ));
+        assert!(!super::looks_like_playback_command(
+            "Включи ролик на YouTube"
+        ));
+        assert!(super::looks_like_playback_command(
+            "Включи песню Sample Track"
+        ));
+    }
+
+    #[test]
+    fn mcp_spotify_play_counts_as_media_and_parallel_control_is_safe() {
+        assert!(super::call_starts_media("mcp__spotify__play", "{}"));
+        assert!(is_parallel_safe_tool("spotify_control"));
+        assert!(is_parallel_safe_tool("mcp__spotify__control"));
+        assert!(is_parallel_safe_tool("media_control"));
     }
 
     #[tokio::test]

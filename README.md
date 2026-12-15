@@ -420,12 +420,12 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 
 | Tool | Purpose |
 | --- | --- |
-| `web_search` | Fresh web/news results with provider fallbacks and cache. |
+| `web_search` | Fresh web/news results with provider fallbacks, cache, automatic GitHub release lookup, and up to two targeted searches per turn. |
 | `fetch_page` | Full readable page text for a URL. |
 | `get_weather` | Current weather for a city via Open-Meteo. |
 | `get_time` | Current local date and time. |
-| `open_app` | Launch an app/URI/URL with registry and Start Menu discovery. |
-| `window_control` | Inspect, focus, minimize, minimize all, maximize, restore, close, list monitors, or move windows to a monitor. |
+| `open_app` | Launch an app/URI/URL with registry and Start Menu discovery; optional `monitor` waits for the window, moves it and focuses it. |
+| `window_control` | Inspect, focus, minimize, minimize all, maximize, restore, close, list monitors, or move windows to a monitor. Queries match title, process, or localized app alias; moves/tiles bring the window to foreground. |
 | `pc_map` | Inspect the environment passport, windows with monitor index, monitors, apps, folders, and macros. |
 | `clipboard` | Read or write clipboard text. |
 | `system_info` | CPU, RAM, disks, and top processes. |
@@ -445,7 +445,7 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `write_file` | Create or replace a text file under `JARVIS_TOOL_ROOT`. |
 | `list_dir` | List a directory under `JARVIS_TOOL_ROOT`. |
 | `run_command` | Run a shell command with a 30 s timeout. |
-| `open_url` | Probe an HTTP/HTTPS URL (reject 404/410/5xx and network errors) then open it via `ShellExecuteW` in the default browser or a named browser (`browser="brave"`, `"chrome"`, `"msedge"`, etc.). Never launches `explorer.exe`. |
+| `open_url` | Probe an HTTP/HTTPS URL (reject 404/410/5xx and network errors) then open it via `ShellExecuteW` in the default browser or a named browser (`browser="brave"`, `"chrome"`, `"msedge"`, etc.); optional `monitor`/`focus` wait for the browser window and place/focus it in the same call. Never launches `explorer.exe`. |
 | `memory` | Save, search, list, or delete durable user memories. |
 | `notes` | Add, list, complete, or delete voice notes. |
 | `timers` | Set timers/reminders, list them, or cancel by id. |

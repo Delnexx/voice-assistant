@@ -75,7 +75,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. NEVER use for finding/playing music, tracks, artists or playlists — call play_music or mcp__spotify__play instead. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first — prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query; use fetch_page only for a specific authoritative URL when snippets are insufficient.",
+                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs, and whether a named project/build/version is still alive and current. Use the current user message; translate game and tech queries to English. For follow-up questions naming a specific project/build/version, search that exact name in THIS turn instead of answering from memory or reusing an older summary. NEVER use for finding/playing music, tracks, artists or playlists - call play_music or mcp__spotify__play instead. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first - prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query (up to two distinct searches per turn when verifying separate names); use fetch_page only for a specific authoritative URL when snippets are insufficient.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -89,11 +89,12 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_app",
-                "description": "Open an application or site. apps.json aliases are tried first, then apps discovered from Start Menu and Windows App Paths. Empty name or 'list' lists known apps; partial/typo names are fuzzy-matched.",
+                "description": "Open an application or site. apps.json aliases are tried first, then apps discovered from Start Menu and Windows App Paths. Empty name or 'list' lists known apps; partial/typo names are fuzzy-matched. When the user asks to open an app on a specific monitor, pass monitor here to launch, move and focus it in one call instead of chaining separate window_control rounds.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Application name/alias, or empty/'list' to list apps"}
+                        "name": {"type": "string", "description": "Application name/alias, or empty/'list' to list apps"},
+                        "monitor": {"type": "integer", "description": "Optional 1-based monitor index; move the launched app window there and focus it"}
                     },
                     "required": []
                 }
@@ -103,7 +104,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "window_control",
-                "description": "Inspect or control desktop windows: active, list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, move_to_monitor, tile/snap. close only when explicitly asked. query matches title or process; monitor is 1-based; layout selects a work-area region.",
+                "description": "Inspect or control desktop windows: active, list, list_monitors, focus, minimize, minimize_all, maximize, restore, close, move_to_monitor, tile/snap. close only when explicitly asked. query matches title, process, or localized app alias (e.g. Проводник -> explorer.exe); monitor is 1-based; layout selects a work-area region. Moving/tiling brings the window to the foreground; do not call a separate focus action afterwards.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -373,12 +374,14 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_url",
-                "description": "Open an http/https URL in the default browser or in a specific browser requested by the user. Use ONLY when the user explicitly asks to open a site or page. Pass the exact URL from the user's message or verified search/tool results; never construct a GitHub repository URL or page slug from a spoken name. If the URL is unknown, search first. Every URL is checked before launch; a returned error means the page was not opened and must be reported honestly. If the user names a browser ('в браузере Brave/Chrome/Firefox/Edge'), pass the browser parameter and do NOT call open_app for the browser first. Never use open_url to search, verify facts, show source links, or look up/play music — use web_search/fetch_page for research and play_music/mcp__spotify__play for music.",
+                "description": "Open an http/https URL in the default browser or in a specific browser requested by the user. Use ONLY when the user explicitly asks to open a site or page. Pass the exact URL from the user's message or verified search/tool results; never construct a GitHub repository URL or page slug from a spoken name. If the URL is unknown, search first. Every URL is checked before launch; a returned error means the page was not opened and must be reported honestly. If the user names a browser ('в браузере Brave/Chrome/Firefox/Edge'), pass the browser parameter and do NOT call open_app for the browser first. If the user asks to open the page on a specific monitor or as the active window, pass monitor (and optionally focus=true) here: the tool waits for the browser window, moves it and focuses it in the same call instead of separate window_control rounds. Never use open_url to search, verify facts, show source links, or look up/play music — use web_search/fetch_page for research and play_music/mcp__spotify__play for music.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "url": {"type": "string", "description": "http/https URL to open"},
-                        "browser": {"type": "string", "description": "Optional browser name/alias when explicitly requested, e.g. brave, chrome, firefox, msedge, yandex. Omit for the system default browser."}
+                        "browser": {"type": "string", "description": "Optional browser name/alias when explicitly requested, e.g. brave, chrome, firefox, msedge, yandex. Omit for the system default browser."},
+                        "monitor": {"type": "integer", "description": "Optional 1-based monitor index; move/focus the opened browser window there in the same call"},
+                        "focus": {"type": "boolean", "description": "Focus the opened browser window (also done automatically when monitor is set)"}
                     },
                     "required": ["url"]
                 }
@@ -659,7 +662,14 @@ pub async fn execute_timed(
             )
             .await
         }
-        "open_app" => open_app(cfg, args["name"].as_str().unwrap_or("")).await,
+        "open_app" => {
+            open_app(
+                cfg,
+                args["name"].as_str().unwrap_or(""),
+                args["monitor"].as_u64().map(|value| value as u32),
+            )
+            .await
+        }
         "window_control" => {
             window_control(
                 args["action"].as_str().unwrap_or("active"),
@@ -787,6 +797,8 @@ pub async fn execute_timed(
                 cfg,
                 args["url"].as_str().unwrap_or(""),
                 args["browser"].as_str().unwrap_or(""),
+                args["monitor"].as_u64().map(|value| value as u32),
+                args["focus"].as_bool().unwrap_or(false),
             )
             .await
         }
@@ -1479,6 +1491,16 @@ fn looks_like_github_query(query: &str) -> bool {
         "форк",
         "верси",
         "version",
+        "актуальн",
+        "последн",
+        "статус",
+        "status",
+        "latest",
+        "жив ли",
+        "работает ли",
+        "alive",
+        "dead",
+        "404",
     ];
     if HINTS.iter().any(|hint| lower.contains(hint)) {
         return true;
@@ -2449,9 +2471,53 @@ fn configured_apps(cfg: &Config) -> Result<Vec<pc_control::AppEntry>> {
     Ok(entries)
 }
 
-async fn open_app(cfg: &Config, name: &str) -> Result<String> {
+async fn open_app(cfg: &Config, name: &str, monitor: Option<u32>) -> Result<String> {
     let configured = configured_apps(cfg)?;
-    pc_control::open_app(name, configured).await
+    let launched = pc_control::open_app(name, configured).await?;
+    let Some(monitor) = monitor else {
+        return Ok(launched);
+    };
+    if name.trim().is_empty()
+        || matches!(
+            name.trim().to_lowercase().as_str(),
+            "list" | "список" | "все приложения"
+        )
+    {
+        return Ok(launched);
+    }
+    let Some(query) = wait_for_app_window(name, Duration::from_millis(2000)).await else {
+        return Ok(format!(
+            "{launched} Окно приложения «{}» не появилось за 2 с — перенести на монитор {monitor} не удалось.",
+            name.trim()
+        ));
+    };
+    let outcome = pc_control::move_window_to_monitor(&query, monitor, "full", false).await?;
+    Ok(format!(
+        "{launched} {}",
+        format_window_outcome("move_to_monitor", &query, outcome)
+    ))
+}
+
+/// Wait until the just-launched app window becomes active (or appears in the
+/// window list) and return a query that resolves back to it.
+async fn wait_for_app_window(name: &str, timeout: Duration) -> Option<String> {
+    let started = Instant::now();
+    loop {
+        if let Ok(active) = pc_control::active_window().await
+            && pc_control::window_matches(name, &active)
+        {
+            return Some(active.title);
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let windows = pc_control::list_windows().await.ok()?;
+    windows
+        .into_iter()
+        .find(|window| pc_control::window_matches(name, window))
+        .map(|window| window.title)
 }
 
 fn window_line(window: &pc_control::WindowInfo) -> String {
@@ -2605,15 +2671,41 @@ async fn window_control(
         }
         "move_to_monitor" => {
             let monitor = monitor.ok_or_else(|| anyhow::anyhow!("нужен monitor: 1..N"))?;
-            let outcome =
+            let mut outcome =
                 pc_control::move_window_to_monitor(query, monitor, layout, maximize).await?;
+            for _ in 0..10 {
+                if !matches!(outcome, pc_control::WindowActionOutcome::NotFound) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                outcome =
+                    pc_control::move_window_to_monitor(query, monitor, layout, maximize).await?;
+            }
             Ok(format_window_outcome(action, query, outcome))
         }
         "tile" | "snap" => {
-            let outcome = pc_control::tile_window(query, layout, monitor).await?;
+            let mut outcome = pc_control::tile_window(query, layout, monitor).await?;
+            for _ in 0..10 {
+                if !matches!(outcome, pc_control::WindowActionOutcome::NotFound) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                outcome = pc_control::tile_window(query, layout, monitor).await?;
+            }
             Ok(format_window_outcome(action, query, outcome))
         }
-        "focus" | "minimize" | "maximize" | "restore" | "close" => {
+        "focus" => {
+            let mut outcome = pc_control::window_action(action, query).await?;
+            for _ in 0..10 {
+                if !matches!(outcome, pc_control::WindowActionOutcome::NotFound) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                outcome = pc_control::window_action(action, query).await?;
+            }
+            Ok(format_window_outcome(action, query, outcome))
+        }
+        "minimize" | "maximize" | "restore" | "close" => {
             let outcome = pc_control::window_action(action, query).await?;
             Ok(format_window_outcome(action, query, outcome))
         }
@@ -3043,7 +3135,20 @@ async fn play_music(query: &str, artist: &str, album: bool, user_query: &str) ->
     )
     .await
     {
-        return result;
+        match result {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                let message = err.to_string();
+                let retryable = message.contains("403")
+                    || message.contains("401")
+                    || message.contains("таймаут")
+                    || message.contains("timeout");
+                if !retryable {
+                    return Err(err);
+                }
+                eprintln!("MCP spotify play failed ({message}); falling back to Spotify CLI");
+            }
+        }
     }
 
     // Fallback when the MCP server is not configured.
@@ -3107,6 +3212,7 @@ async fn play_playlist(query: &str, user_query: &str) -> Result<String> {
     }
 
     let resolved = resolve_playlist_name(query);
+    let mut mcp_error: Option<anyhow::Error> = None;
     if let Some(result) = crate::mcp::call(
         "mcp__spotify__playlist",
         &json!({ "name": resolved, "user_query": user_query }),
@@ -3115,12 +3221,21 @@ async fn play_playlist(query: &str, user_query: &str) -> Result<String> {
     {
         match result {
             Ok(text) => return Ok(text),
-            Err(err) => eprintln!("MCP spotify playlist: {err}"),
+            Err(err) => {
+                eprintln!("MCP spotify playlist: {err}");
+                mcp_error = Some(err);
+            }
         }
     }
     match run_sp(&["playlist", &resolved]).await {
         Ok(result) => Ok(result),
-        Err(err) => anyhow::bail!("{err}{}", playlist_hints_suffix()),
+        Err(err) => {
+            if let Some(mcp_error) = mcp_error {
+                anyhow::bail!("{mcp_error} (резервный Spotify CLI: {err})")
+            } else {
+                anyhow::bail!("{err}{}", playlist_hints_suffix())
+            }
+        }
     }
 }
 
@@ -3131,6 +3246,7 @@ async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
         anyhow::bail!("нужны название плейлиста и трека");
     }
     let resolved = resolve_playlist_name(playlist);
+    let mut mcp_error: Option<anyhow::Error> = None;
     if let Some(result) = crate::mcp::call(
         "mcp__spotify__playlist",
         &json!({
@@ -3143,12 +3259,21 @@ async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
     {
         match result {
             Ok(text) => return Ok(text),
-            Err(err) => eprintln!("MCP spotify playlist-track: {err}"),
+            Err(err) => {
+                eprintln!("MCP spotify playlist-track: {err}");
+                mcp_error = Some(err);
+            }
         }
     }
     match run_sp(&["playlist-track", track, "--playlist", &resolved]).await {
         Ok(result) => Ok(result),
-        Err(err) => anyhow::bail!("{err}{}", playlist_hints_suffix()),
+        Err(err) => {
+            if let Some(mcp_error) = mcp_error {
+                anyhow::bail!("{mcp_error} (резервный Spotify CLI: {err})")
+            } else {
+                anyhow::bail!("{err}{}", playlist_hints_suffix())
+            }
+        }
     }
 }
 
@@ -4360,6 +4485,8 @@ async fn open_url(
     cfg: &Config,
     url: &str,
     browser: &str,
+    monitor: Option<u32>,
+    focus: bool,
 ) -> Result<String> {
     let url = url.trim();
     let parsed =
@@ -4369,6 +4496,7 @@ async fn open_url(
     }
     let warning = verify_url_before_open(client, &parsed).await?;
     let browser = browser.trim();
+    let before = pc_control::active_window().await.ok();
     let opened = if browser.is_empty() {
         pc_control::open_external_url(parsed.as_str()).await?;
         format!("Открыл {url}")
@@ -4376,10 +4504,92 @@ async fn open_url(
         let configured = configured_apps(cfg)?;
         pc_control::open_external_url_in_browser(browser, parsed.as_str(), configured).await?
     };
+    let mut placement = String::new();
+    if monitor.is_some() || focus {
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches("www.")
+            .to_lowercase();
+        let target = wait_for_opened_browser_window(
+            if browser.is_empty() {
+                None
+            } else {
+                Some(browser)
+            },
+            &host,
+            before.as_ref(),
+            Duration::from_millis(2000),
+        )
+        .await;
+        if let Some(target) = target {
+            if let Some(monitor) = monitor {
+                let mut outcome =
+                    pc_control::move_window_to_monitor(&target, monitor, "full", false).await?;
+                for _ in 0..8 {
+                    if !matches!(outcome, pc_control::WindowActionOutcome::NotFound) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    outcome =
+                        pc_control::move_window_to_monitor(&target, monitor, "full", false).await?;
+                }
+                placement = format!(
+                    " {}",
+                    format_window_outcome("move_to_monitor", &target, outcome)
+                );
+            } else {
+                let outcome = pc_control::window_action("focus", &target).await?;
+                placement = format!(" {}", format_window_outcome("focus", &target, outcome));
+            }
+        } else if let Some(monitor) = monitor {
+            placement = format!(
+                " Окно браузера не появилось за 2 с — перенести на монитор {monitor} не удалось."
+            );
+        }
+    }
     Ok(match warning {
-        Some(warning) => format!("{opened} ({warning})"),
-        None => opened,
+        Some(warning) => format!("{opened}{placement} ({warning})"),
+        None => format!("{opened}{placement}"),
     })
+}
+
+async fn wait_for_opened_browser_window(
+    browser: Option<&str>,
+    host: &str,
+    before: Option<&pc_control::WindowInfo>,
+    timeout: Duration,
+) -> Option<String> {
+    let started = Instant::now();
+    let mut last_changed: Option<String> = None;
+    loop {
+        if let Ok(active) = pc_control::active_window().await {
+            let matches_browser = browser
+                .filter(|name| !name.trim().is_empty())
+                .is_some_and(|name| pc_control::window_matches(name, &active));
+            let title_lower = active.title.to_lowercase();
+            let matches_host = !host.is_empty() && title_lower.contains(host);
+            let changed =
+                before.is_none_or(|old| old.title != active.title || old.process != active.process);
+            if matches_browser && (matches_host || changed || browser.is_none()) {
+                return Some(active.title);
+            }
+            if browser.is_none() && (matches_host || changed) {
+                return Some(active.title);
+            }
+            if changed {
+                last_changed = Some(active.title.clone());
+            }
+            if started.elapsed() >= timeout && (matches_browser || changed || matches_host) {
+                return Some(active.title);
+            }
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    last_changed.or_else(|| browser.map(str::to_string))
 }
 
 /// Open an HTTP(S) URL in the user's default browser via ShellExecuteW. Shared

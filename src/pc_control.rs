@@ -20,18 +20,19 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    MONITORINFOF_PRIMARY, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
-    WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, MONITORINFOF_PRIMARY, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -1384,8 +1385,54 @@ pub fn window_matches(query: &str, window: &WindowInfo) -> bool {
     if query.is_empty() {
         return false;
     }
-    normalize_for_match(&window.title).contains(&query)
-        || normalize_for_match(&window.process).contains(&query)
+    let variants = app_query_variants(&query);
+    let title = normalize_for_match(&window.title);
+    let process = normalize_for_match(&window.process);
+    if variants.iter().any(|variant| {
+        !variant.is_empty() && (title.contains(variant) || process.contains(variant))
+    }) {
+        return true;
+    }
+    // Allow app aliases/typos and localized names ("Проводник" -> explorer.exe)
+    // to match a window by its process or title tokens.
+    if !process.is_empty()
+        && variants
+            .iter()
+            .any(|variant| fuzzy_name_score(variant, &process).is_some_and(|score| score <= 60))
+    {
+        return true;
+    }
+    variants.iter().any(|variant| {
+        title
+            .split_whitespace()
+            .any(|word| fuzzy_name_score(variant, word).is_some_and(|score| score <= 45))
+    })
+}
+
+fn activate_window(hwnd: HWND) {
+    ensure_dpi_aware();
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0 && foreground_thread != current_thread && {
+            let _ = AttachThreadInput(current_thread, foreground_thread, true);
+            true
+        };
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+    }
 }
 
 pub async fn window_action(action: &str, query: &str) -> Result<WindowActionOutcome> {
@@ -1681,6 +1728,7 @@ fn tile_window_on_monitor(
         }
     }
     let actual = window_rect(hwnd).unwrap_or(adjusted);
+    activate_window(hwnd);
     let monitors = monitors_blocking().unwrap_or_default();
     info.monitor = monitor_index_for_rect(&monitors, &actual);
     info.bounds = Some((actual.left, actual.top, actual.right, actual.bottom));
@@ -1690,10 +1738,7 @@ fn tile_window_on_monitor(
 fn apply_window_action(action: &str, hwnd: HWND, info: WindowInfo) -> Result<WindowActionOutcome> {
     match action {
         "focus" => {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            }
+            activate_window(hwnd);
             Ok(WindowActionOutcome::Done(info))
         }
         "minimize" => {
@@ -2063,6 +2108,15 @@ mod tests {
         assert!(window_matches("code.exe", &window));
         assert!(!window_matches("spotify", &window));
         assert!(!window_matches("  ", &window));
+
+        let explorer = WindowInfo {
+            title: "Downloads".to_string(),
+            process: "explorer.exe".to_string(),
+            monitor: 1,
+            bounds: None,
+        };
+        assert!(window_matches("Проводник", &explorer));
+        assert!(window_matches("explorer", &explorer));
     }
 
     #[test]
