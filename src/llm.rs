@@ -950,6 +950,7 @@ fn is_music_play_tool(name: &str) -> bool {
         name,
         "play_music"
             | "play_playlist"
+            | "play_set"
             | "spotify_queue"
             | "mcp__spotify__play"
             | "mcp__spotify__playlist"
@@ -2963,6 +2964,7 @@ mod tests {
     #[test]
     fn music_tool_args_receive_original_user_phrase() {
         assert!(super::is_music_play_tool("play_music"));
+        assert!(super::is_music_play_tool("play_set"));
         assert!(super::is_music_play_tool("mcp__spotify__play"));
         assert!(super::is_music_play_tool("spotify_queue"));
         assert!(!super::is_music_play_tool("web_search"));

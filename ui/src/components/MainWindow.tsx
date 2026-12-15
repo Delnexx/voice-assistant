@@ -39,6 +39,7 @@ import {
   type ToolActivity,
   type TranscriptEntry,
 } from "../lib/ipc";
+import { useI18n, type AppLanguage, type Translate } from "../lib/i18n";
 import { applyIslandMode, readIslandMode, writeIslandMode } from "../lib/islandMode";
 import type { ViewId } from "../lib/views";
 import DialogueView from "./DialogueView";
@@ -47,7 +48,7 @@ import SettingsView from "./SettingsView";
 import Sidebar from "./Sidebar";
 import TitleBar from "./TitleBar";
 
-function humanizeError(raw: string): string {
+function humanizeError(raw: string, t: Translate): string {
   const lower = raw.toLowerCase();
   if (
     lower.includes("live barge") ||
@@ -55,13 +56,22 @@ function humanizeError(raw: string): string {
     lower.includes("loopback") ||
     lower.includes("wake listener")
   ) {
-    return "Живой диалог включится, когда микрофон и звук будут готовы.";
+    return t(
+      "Live conversation will turn on once the microphone and audio are ready.",
+      "Живой диалог включится, когда микрофон и звук будут готовы.",
+    );
   }
   if (lower.includes("engine is not running")) {
-    return "JARVIS ещё запускается. Попробуйте через пару секунд.";
+    return t(
+      "JARVIS is still starting up. Try again in a couple of seconds.",
+      "JARVIS ещё запускается. Попробуйте через пару секунд.",
+    );
   }
   if (lower.includes("spotify")) {
-    return "Не удалось выполнить действие со Spotify.";
+    return t(
+      "Could not complete the Spotify action.",
+      "Не удалось выполнить действие со Spotify.",
+    );
   }
   if (
     lower.includes("изображен") ||
@@ -84,11 +94,11 @@ function humanizeError(raw: string): string {
     lower.includes("turn ended")
   ) {
     const clean = raw.replace(/^Error:\s*/i, "").trim();
-    return `Не удалось получить ответ: ${
-      clean.length > 220 ? `${clean.slice(0, 220)}…` : clean
-    }`;
+    return t("Could not get a response: {error}", "Не удалось получить ответ: {error}", {
+      error: clean.length > 220 ? `${clean.slice(0, 220)}…` : clean,
+    });
   }
-  return "Что-то пошло не так. Попробуйте ещё раз.";
+  return t("Something went wrong. Please try again.", "Что-то пошло не так. Попробуйте ещё раз.");
 }
 
 function readSidebarState(settingsValue: boolean): boolean {
@@ -146,57 +156,80 @@ function buildLlmTimingFromPerf(data: unknown): LlmTiming | undefined {
   };
 }
 
-function sourceCountLabel(count: number): string {
+function sourceCountLabel(count: number, language: AppLanguage, t: Translate): string {
+  if (language === "en-US") {
+    return count === 1
+      ? t("{count} source", "{count} источник", { count })
+      : t("{count} sources", "{count} источников", { count });
+  }
   const mod10 = count % 10;
   const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return `${count} источник`;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
-    return `${count} источника`;
+  if (mod10 === 1 && mod100 !== 11) {
+    return t("{count} source", "{count} источник", { count });
   }
-  return `${count} источников`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+    return t("{count} sources", "{count} источника", { count });
+  }
+  return t("{count} sources", "{count} источников", { count });
 }
 
-function traceForToolStarted(name?: string, detail?: string): string | null {
+function traceForToolStarted(name: string | undefined, detail: string | undefined, t: Translate): string | null {
   const clean = (detail ?? "").trim();
   if (!name) return null;
   switch (name) {
     case "web_search":
-      return clean ? `Ищу в интернете: «${clean}»` : "Поиск в интернете";
+      return clean
+        ? t('Searching the web: "{query}"', "Ищу в интернете: «{query}»", { query: clean })
+        : t("Searching the web", "Поиск в интернете");
     case "fetch_page":
-      return clean ? `Читаю страницу: ${clean}` : "Читаю страницу";
+      return clean
+        ? t("Reading page: {url}", "Читаю страницу: {url}", { url: clean })
+        : t("Reading page", "Читаю страницу");
     case "get_weather":
-      return clean ? `Уточняю погоду: ${clean}` : "Уточняю погоду";
+      return clean
+        ? t("Checking the weather: {query}", "Уточняю погоду: {query}", { query: clean })
+        : t("Checking the weather", "Уточняю погоду");
     case "see_screen":
-      return "Смотрю на экран";
+      return t("Looking at the screen", "Смотрю на экран");
     case "play_music":
     case "mcp__spotify__play":
     case "spotify_dj":
-      return clean ? `Включаю: ${clean}` : "Включаю музыку";
+      return clean
+        ? t("Playing: {item}", "Включаю: {item}", { item: clean })
+        : t("Playing music", "Включаю музыку");
     case "play_playlist":
     case "play_playlist_track":
     case "play_set":
-      return clean ? `Включаю плейлист: ${clean}` : "Включаю плейлист";
+      return clean
+        ? t("Playing playlist: {name}", "Включаю плейлист: {name}", { name: clean })
+        : t("Playing playlist", "Включаю плейлист");
     case "spotify_control":
     case "media_control":
     case "mcp__spotify__control":
-      return clean ? `Управляю воспроизведением: ${clean}` : "Управляю воспроизведением";
+      return clean
+        ? t("Controlling playback: {detail}", "Управляю воспроизведением: {detail}", {
+            detail: clean,
+          })
+        : t("Controlling playback", "Управляю воспроизведением");
     case "spotify_queue":
     case "mcp__spotify__queue":
-      return "Управляю очередью Spotify";
+      return t("Managing the Spotify queue", "Управляю очередью Spotify");
     case "spotify_devices":
     case "mcp__spotify__devices":
-      return "Проверяю устройства Spotify";
+      return t("Checking Spotify devices", "Проверяю устройства Spotify");
     case "mcp__spotify__search":
-      return clean ? `Ищу в Spotify: ${clean}` : "Ищу в Spotify";
+      return clean
+        ? t("Searching Spotify: {query}", "Ищу в Spotify: {query}", { query: clean })
+        : t("Searching Spotify", "Ищу в Spotify");
     case "mcp__spotify__status":
-      return "Проверяю, что играет в Spotify";
+      return t("Checking what's playing on Spotify", "Проверяю, что играет в Spotify");
     case "mcp__spotify__playlists":
     case "mcp__spotify__playlist":
-      return "Смотрю плейлисты Spotify";
+      return t("Reviewing Spotify playlists", "Смотрю плейлисты Spotify");
     case "mcp__spotify__whoami":
-      return "Проверяю аккаунт Spotify";
+      return t("Checking the Spotify account", "Проверяю аккаунт Spotify");
     default: {
-      const label = actionLabelForTool(name);
+      const label = actionLabelForTool(name, t);
       return clean ? `${label}: ${clean}` : label;
     }
   }
@@ -206,69 +239,77 @@ function summarizeToolResult(summary: string): string {
   return summary.replace(/\s*\(\d+ms(?:[^)]*)\)\s*$/, "").trim();
 }
 
-function actionLabelForTool(name?: string): string {
+function actionLabelForTool(name: string | undefined, t: Translate): string {
   switch (name) {
     case "open_app":
-      return "Открываю приложение";
+      return t("Opening app", "Открываю приложение");
     case "open_url":
-      return "Открываю сайт";
+      return t("Opening website", "Открываю сайт");
     case "play_music":
     case "play_playlist":
     case "play_playlist_track":
     case "play_set":
     case "mcp__spotify__play":
     case "mcp__spotify__playlist":
-      return "Включаю музыку";
+      return t("Playing music", "Включаю музыку");
     case "spotify_control":
     case "media_control":
     case "mcp__spotify__control":
-      return "Управляю воспроизведением";
+      return t("Controlling playback", "Управляю воспроизведением");
     case "spotify_queue":
     case "mcp__spotify__queue":
-      return "Управляю очередью Spotify";
-    case "mcp__spotify__status":
-      return "Проверяю, что играет в Spotify";
+      return t("Managing the Spotify queue", "Управляю очередью Spotify");
+    case "spotify_status":
+      return t("Checking what's playing on Spotify", "Проверяю, что играет в Spotify");
     case "mcp__spotify__search":
-      return "Ищу в Spotify";
+      return t("Searching Spotify", "Ищу в Spotify");
     case "mcp__spotify__playlists":
-      return "Смотрю плейлисты Spotify";
+      return t("Reviewing Spotify playlists", "Смотрю плейлисты Spotify");
     case "audio_output":
-      return "Настраиваю звук";
+      return t("Adjusting audio", "Настраиваю звук");
     case "window_control":
-      return "Управляю окнами";
+      return t("Managing windows", "Управляю окнами");
     case "clipboard":
-      return "Работаю с буфером обмена";
+      return t("Working with the clipboard", "Работаю с буфером обмена");
     case "run_command":
-      return "Выполняю команду";
+      return t("Running a command", "Выполняю команду");
     default:
-      return "Выполняю действие";
+      return t("Running action", "Выполняю действие");
   }
 }
 
 function traceForToolFinished(
-  name?: string,
-  summary?: string,
-  sources?: SourceLink[],
+  name: string | undefined,
+  summary: string | undefined,
+  sources: SourceLink[] | undefined,
+  t: Translate,
 ): string | null {
   const lower = (summary ?? "").toLowerCase();
   switch (name) {
     case "web_search": {
-      if ((sources?.length ?? 0) > 0) return `Найдено источников: ${sources!.length}`;
-      if (lower.includes("не дал")) return "Поиск не дал результатов";
-      if (lower.includes("ошибка")) return "Ошибка поиска";
+      if ((sources?.length ?? 0) > 0) {
+        return t("Sources found: {count}", "Найдено источников: {count}", {
+          count: sources!.length,
+        });
+      }
+      if (lower.includes("не дал")) return t("No results found", "Поиск не дал результатов");
+      if (lower.includes("ошибка")) return t("Search failed", "Ошибка поиска");
       return null;
     }
     case "fetch_page":
-      return lower.includes("ошибка") ? null : "Страница прочитана";
+      return lower.includes("ошибка") ? null : t("Page read", "Страница прочитана");
     case "see_screen":
-      return lower.includes("ошибка") ? null : "Снимок экрана проанализирован";
+      return lower.includes("ошибка")
+        ? null
+        : t("Screenshot analyzed", "Снимок экрана проанализирован");
     case "get_weather":
-      return lower.includes("ошибка") ? null : "Погода получена";
+      return lower.includes("ошибка") ? null : t("Weather received", "Погода получена");
     default: {
       const clean = summarizeToolResult(summary ?? "").split("\n")[0]?.trim() ?? "";
       if (!clean) return null;
       if (clean.toLowerCase().startsWith("ошибка")) {
-        return clean.length > 150 ? `Ошибка: ${clean.slice(0, 150)}…` : `Ошибка: ${clean}`;
+        const message = clean.length > 150 ? `${clean.slice(0, 150)}…` : clean;
+        return t("Error: {message}", "Ошибка: {message}", { message });
       }
       return clean.length > 170 ? `${clean.slice(0, 170)}…` : clean;
     }
@@ -276,6 +317,7 @@ function traceForToolFinished(
 }
 
 export default function MainWindow({ initial }: { initial: InitialState }) {
+  const { t, language } = useI18n();
   const [state, setState] = useState<AssistantState>(initial.state);
   const [muted, setMutedState] = useState(initial.muted);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>(initial.transcript);
@@ -441,7 +483,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       if (event.done) {
         setDownloading((current) => (current === event.id ? null : current));
         if (event.error) showNotice(event.error);
-        else showNotice("Модель установлена.");
+        else showNotice(t("Model installed.", "Модель установлена."));
       }
     })
       .then((stop) => {
@@ -453,7 +495,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       cancelled = true;
       unlisten();
     };
-  }, [showNotice]);
+  }, [showNotice, t]);
 
   useEffect(() => {
     let cancelled = false;
@@ -584,7 +626,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           setStreaming(true);
         }
         if (next === "speaking") {
-          setActivity({ label: "Отвечаю", detail: "Озвучиваю ответ…" });
+          setActivity({
+            label: t("Responding", "Отвечаю"),
+            detail: t("Speaking the reply…", "Озвучиваю ответ…"),
+          });
         }
         void applyIslandMode(islandModeRef.current, next);
       } else if (event.type === "audio_level") {
@@ -605,7 +650,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           pendingLlmTimingRef.current = undefined;
           sawDeltasRef.current = false;
           busyRef.current = true;
-          setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
+          setActivity({
+            label: t("Thinking", "Думаю"),
+            detail: t("Understanding the request…", "Понимаю запрос…"),
+          });
           setLiveSources([]);
           setLiveTrace([]);
           setLiveReasoning("");
@@ -699,23 +747,23 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       } else if (event.type === "tool_started") {
         const data = event.data as { name?: string; detail?: string };
         const detail = data.detail?.trim() || undefined;
-        const step = traceForToolStarted(data.name, detail);
+        const step = traceForToolStarted(data.name, detail, t);
         if (step) {
           pendingTraceRef.current = [...pendingTraceRef.current, step];
           setLiveTrace(pendingTraceRef.current);
         }
         if (data.name === "web_search") {
-          setActivity({ label: "Ищу в интернете", detail });
+          setActivity({ label: t("Searching the web", "Ищу в интернете"), detail });
         } else if (data.name === "fetch_page") {
-          setActivity({ label: "Читаю страницу", detail });
+          setActivity({ label: t("Reading page", "Читаю страницу"), detail });
         } else if (data.name === "get_weather") {
-          setActivity({ label: "Уточняю погоду", detail });
+          setActivity({ label: t("Checking the weather", "Уточняю погоду"), detail });
         } else if (data.name === "see_screen") {
-          setActivity({ label: "Смотрю на экран", detail });
+          setActivity({ label: t("Looking at the screen", "Смотрю на экран"), detail });
         } else if (data.name) {
           setActivity({
-            label: actionLabelForTool(data.name),
-            detail: detail || "Выполняю действие…",
+            label: actionLabelForTool(data.name, t),
+            detail: detail || t("Running action…", "Выполняю действие…"),
           });
         }
       } else if (event.type === "tool_finished") {
@@ -725,7 +773,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           sources?: SourceLink[];
         };
         const summary = data.summary ?? "";
-        const step = traceForToolFinished(data.name, summary, data.sources);
+        const step = traceForToolFinished(data.name, summary, data.sources, t);
         if (step) {
           pendingTraceRef.current = [...pendingTraceRef.current, step];
           setLiveTrace(pendingTraceRef.current);
@@ -741,23 +789,32 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
               return [...current, ...fresh.filter((source) => !urls.has(source.url))];
             });
             setActivity({
-              label: `Нашёл ${sourceCountLabel(pendingSourcesRef.current.length)}`,
-              detail: "Изучаю источники и готовлю ответ…",
+              label: t("Found {sources}", "Нашёл {sources}", {
+                sources: sourceCountLabel(pendingSourcesRef.current.length, language, t),
+              }),
+              detail: t(
+                "Reviewing sources and preparing an answer…",
+                "Изучаю источники и готовлю ответ…",
+              ),
             });
           } else {
+            // Keep matching the Russian backend summary text.
             const lower = summary.toLowerCase();
             if (lower.includes("не дал")) {
               setActivity({
-                label: "Поиск не дал результатов",
-                detail: "Формирую ответ…",
+                label: t("No results found", "Поиск не дал результатов"),
+                detail: t("Writing a reply…", "Формирую ответ…"),
               });
             } else if (lower.includes("ошибка")) {
               setActivity({
-                label: "Ошибка поиска",
-                detail: summarizeToolResult(summary) || "Формирую ответ…",
+                label: t("Search failed", "Ошибка поиска"),
+                detail: summarizeToolResult(summary) || t("Writing a reply…", "Формирую ответ…"),
               });
             } else {
-              setActivity({ label: "Проверяю результаты", detail: "Формирую ответ…" });
+              setActivity({
+                label: t("Checking results", "Проверяю результаты"),
+                detail: t("Writing a reply…", "Формирую ответ…"),
+              });
             }
           }
         } else if (
@@ -765,13 +822,19 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           !["fetch_page", "get_weather", "see_screen"].includes(data.name)
         ) {
           const resultSummary = summarizeToolResult(summary);
+          // Keep matching the Russian backend error text.
           const failed = resultSummary.toLowerCase().includes("ошибка инструмента");
           setActivity({
-            label: failed ? "Действие не удалось" : actionLabelForTool(data.name),
-            detail: resultSummary || "Готово",
+            label: failed
+              ? t("Action failed", "Действие не удалось")
+              : actionLabelForTool(data.name, t),
+            detail: resultSummary || t("Done", "Готово"),
           });
         } else if (data.name === "fetch_page") {
-          setActivity({ label: "Страница прочитана", detail: "Анализирую…" });
+          setActivity({
+            label: t("Page read", "Страница прочитана"),
+            detail: t("Analyzing…", "Анализирую…"),
+          });
         }
       } else if (event.type === "barge_mode_changed") {
         const next = event.data as BargeMode;
@@ -785,7 +848,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         }
       } else if (event.type === "error") {
         const duringTurn = busyRef.current;
-        const message = humanizeError(String(event.data ?? ""));
+        const message = humanizeError(String(event.data ?? ""), t);
         busyRef.current = false;
         setActivity(null);
         setLiveSources([]);
@@ -814,7 +877,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       active = false;
       unlisten();
     };
-  }, [showNotice]);
+  }, [showNotice, t, language]);
 
   useEffect(() => {
     writeIslandMode(islandMode);
@@ -846,16 +909,21 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         const saved = await saveSettings(next);
         setSettings(saved);
       } catch {
-        showNotice("Не удалось сохранить настройки.");
+        showNotice(t("Could not save settings.", "Не удалось сохранить настройки."));
       }
     },
-    [showNotice],
+    [showNotice, t],
   );
 
   const startDownload = useCallback(
     async (id: string) => {
       if (downloading) {
-        showNotice("Дождитесь завершения текущего скачивания.");
+        showNotice(
+          t(
+            "Wait for the current download to finish.",
+            "Дождитесь завершения текущего скачивания.",
+          ),
+        );
         return;
       }
       setDownloading(id);
@@ -871,7 +939,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         showNotice(String(error));
       }
     },
-    [downloading, showNotice],
+    [downloading, showNotice, t],
   );
 
   const chooseOutput = async (id: string) => {
@@ -905,7 +973,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       } catch {
         // Keep the last known list.
       }
-      showNotice("Не удалось переключить звук. Попробуйте ещё раз.");
+      showNotice(
+        t(
+          "Could not switch audio output. Please try again.",
+          "Не удалось переключить звук. Попробуйте ещё раз.",
+        ),
+      );
     }
   };
 
@@ -914,7 +987,9 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     window.clearTimeout(outputTimer.current);
     outputTimer.current = window.setTimeout(() => {
       void setOutputVolume(value, selectedOutputRef.current || undefined).catch(() =>
-        showNotice("Не удалось изменить громкость вывода."),
+        showNotice(
+          t("Could not change the output volume.", "Не удалось изменить громкость вывода."),
+        ),
       );
     }, 100);
   };
@@ -929,7 +1004,9 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     window.clearTimeout(ttsTimer.current);
     ttsTimer.current = window.setTimeout(() => {
       void setTtsVolume(value).catch(() =>
-        showNotice("Не удалось изменить громкость Джарвиса."),
+        showNotice(
+          t("Could not change Jarvis volume.", "Не удалось изменить громкость Джарвиса."),
+        ),
       );
     }, 100);
   };
@@ -941,13 +1018,18 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       await setMuted(next);
     } catch {
       setMutedState(!next);
-      showNotice("Не удалось переключить микрофон.");
+      showNotice(t("Could not toggle the microphone.", "Не удалось переключить микрофон."));
     }
   };
 
   const submit = async (attachments: ChatAttachmentInput[] = []) => {
     if (busyRef.current) {
-      showNotice("Дождитесь окончания ответа или нажмите «Прервать».");
+      showNotice(
+        t(
+          "Wait for the reply to finish or click Stop.",
+          "Дождитесь окончания ответа или нажмите «Прервать».",
+        ),
+      );
       return;
     }
     const text = input.trim();
@@ -959,7 +1041,10 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     pendingLlmTimingRef.current = undefined;
     sawDeltasRef.current = false;
     busyRef.current = true;
-    setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
+    setActivity({
+      label: t("Thinking", "Думаю"),
+      detail: t("Understanding the request…", "Понимаю запрос…"),
+    });
     setLiveSources([]);
     setLiveTrace([]);
     setLiveReasoning("");
@@ -972,7 +1057,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       showNotice(
         typeof error === "string" && error.trim()
           ? error
-          : "Не удалось отправить сообщение.",
+          : t("Could not send the message.", "Не удалось отправить сообщение."),
       );
     }
   };
@@ -993,7 +1078,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     try {
       await interruptTurn();
     } catch {
-      showNotice("Не удалось прервать ответ.");
+      showNotice(t("Could not stop the response.", "Не удалось прервать ответ."));
     }
   };
 
@@ -1004,7 +1089,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
     try {
       await resolveConfirmation(request.id, approved);
     } catch {
-      showNotice("Запрос подтверждения уже неактуален.");
+      showNotice(
+        t(
+          "This confirmation request is no longer active.",
+          "Запрос подтверждения уже неактуален.",
+        ),
+      );
     }
   };
 
@@ -1118,14 +1208,14 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 className="btn-secondary"
                 onClick={() => void answerConfirmation(false)}
               >
-                Отклонить
+                {t("Deny", "Отклонить")}
               </button>
               <button
                 type="button"
                 className="btn-primary"
                 onClick={() => void answerConfirmation(true)}
               >
-                Разрешить
+                {t("Allow", "Разрешить")}
               </button>
             </div>
           </div>

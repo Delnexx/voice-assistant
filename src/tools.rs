@@ -39,35 +39,11 @@ fn cmd_helper(args: &[&str]) -> tokio::process::Command {
     command
 }
 
-/// Local Spotify CLI lives in `~/.spotify-cli`; prefer running its script with
-/// Node directly (works even when that folder is not on PATH and never needs
-/// cmd.exe quoting for track titles).
+/// Spotify CLI resolution lives in `spotify_cli`: `SPOTIFY_CLI_JS` override,
+/// then the bundled project script (`spotify_cli/spotify.mjs`), then the
+/// legacy `~/.spotify-cli` copy, then `sp.cmd` on PATH.
 fn sp_command() -> tokio::process::Command {
-    let node_script = std::env::var("SPOTIFY_CLI_JS")
-        .or_else(|_| std::env::var("SPOTIFY_CLI_PATH"))
-        .ok()
-        .map(|raw| PathBuf::from(raw.trim().trim_matches('"')))
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-            let path = PathBuf::from(home).join(".spotify-cli").join("spotify.mjs");
-            path.is_file().then_some(path)
-        });
-    if let Some(script) = node_script {
-        let mut command = tokio::process::Command::new("node");
-        command.arg(script);
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        return command;
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let shim = PathBuf::from(home).join(".spotify-cli").join("sp.cmd");
-        if shim.is_file() {
-            let shim = shim.to_string_lossy().to_string();
-            return cmd_helper(&["/C", &shim]);
-        }
-    }
-    cmd_helper(&["/C", "sp.cmd"])
+    crate::spotify_cli::command()
 }
 
 fn shell_start(target: &str) -> tokio::process::Command {
@@ -235,14 +211,15 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "play_set",
-                "description": "Build a curated Spotify set from a natural-language brief: mood, genre, occasion, 'подбери музыку', 'сделай подборку', 'диджей-сет', 'фулл песни артиста', 'похожее на X'. For mood/auto pass 10-20 real candidate tracks in 'Artist - Title' form; the tool validates each and drops hallucinated ones. For a full-artist set use mode=artist and artist. Set queue_only=true for 'запланируй/в очередь/после этого/не включай сейчас' so playback is not interrupted. Set era=old for 'старые песни' and era=new for 'новые'. Do NOT use for a single specific track, album, or an existing user playlist.",
+                "description": "Build a curated Spotify set from a natural-language brief: mood, genre, occasion, 'подбери музыку', 'сделай подборку', 'диджей-сет', 'фулл песни артиста', 'микс A и B', 'похожее на X'. Whenever the user names one or more artists ('подборка треков A и B', 'микс A и B', 'сет артиста'), ALWAYS pass mode=artist and artists=[exact artist names] (artist=first name is kept for compatibility); the tool builds the set strictly from those artists' catalogs and ignores candidates, so never add other artists or invented tracks. For mood/genre/occasion without named artists pass 10-20 real candidate tracks in 'Artist - Title' form; the tool validates each and drops wrong/nonexistent matches. Set queue_only=true for 'запланируй/в очередь/после этого/не включай сейчас' so playback is not interrupted. Set era=old for 'старые песни' and era=new for 'новые'. Do NOT use for a single specific track, album, or an existing user playlist.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "brief": {"type": "string", "description": "The user's request, mood, genre, or occasion"},
-                        "mode": {"type": "string", "enum": ["auto", "artist", "mood"], "description": "artist for a full-artist set; mood/auto for a curated brief"},
-                        "artist": {"type": "string", "description": "Artist name when mode=artist or the user asks for full songs by an artist"},
-                        "candidates": {"type": "array", "items": {"type": "string"}, "description": "10-20 real tracks 'Artist - Title' that fit the brief; only existing tracks"},
+                        "mode": {"type": "string", "enum": ["auto", "artist", "mood"], "description": "artist when one or more artists are named; mood/auto for a curated brief without named artists"},
+                        "artist": {"type": "string", "description": "Artist name when a single artist is named (kept for compatibility; may be comma/и separated)"},
+                        "artists": {"type": "array", "items": {"type": "string"}, "description": "One or more exact Spotify artist names for an artist-only set or mix, e.g. ['Badcurt','MORGENSHTERN']; REQUIRED with mode=artist when several artists are named"},
+                        "candidates": {"type": "array", "items": {"type": "string"}, "description": "Only for mood/auto sets without named artists: 10-20 real tracks 'Artist - Title' that fit the brief; ignored when artists are given"},
                         "count": {"type": "integer", "description": "Number of tracks, 3-50; default 12"},
                         "shuffle": {"type": "boolean", "description": "Shuffle the resulting set; default true"},
                         "queue_only": {"type": "boolean", "description": "Only add tracks to the queue; do not start playback. Use for planning/queue requests."},
@@ -3178,18 +3155,78 @@ async fn play_playlist_track(playlist: &str, track: &str) -> Result<String> {
     }
 }
 
+fn split_artist_names(raw: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for part in raw.split(|ch| matches!(ch, ',' | ';' | '+' | '&')) {
+        let mut current: Vec<&str> = Vec::new();
+        for word in part.split_whitespace() {
+            let lower = word.to_lowercase();
+            if lower == "и" || lower == "and" {
+                if !current.is_empty() {
+                    names.push(current.join(" "));
+                    current.clear();
+                }
+            } else {
+                current.push(word);
+            }
+        }
+        if !current.is_empty() {
+            names.push(current.join(" "));
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            name.trim_matches(|ch| matches!(ch, '"' | '\'' | '«' | '»'))
+                .trim()
+                .to_string()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn play_set_artists(args: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(items) = args["artists"].as_array() {
+        for item in items {
+            if let Some(raw) = item.as_str() {
+                names.extend(split_artist_names(raw));
+            }
+        }
+    }
+    if names.is_empty()
+        && let Some(raw) = args["artist"].as_str()
+    {
+        names.extend(split_artist_names(raw));
+    }
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(name.to_lowercase()));
+    names
+}
+
 async fn play_set(args: &Value) -> Result<String> {
     let brief = args["brief"].as_str().unwrap_or("").trim();
     let artist = args["artist"].as_str().unwrap_or("").trim();
-    if brief.is_empty() && artist.is_empty() {
-        anyhow::bail!("нужен brief или artist");
+    let artists = play_set_artists(args);
+    if brief.is_empty() && artist.is_empty() && artists.is_empty() {
+        anyhow::bail!(
+            "{}",
+            crate::config::tr(
+                "нужен brief, artist или artists",
+                "brief, artist, or artists is required"
+            )
+        );
     }
 
+    // Explicit artists are authoritative: ignore LLM candidate tracks so a
+    // hallucinated "Artist - Title" can never add an unrelated song.
+    let explicit_artist = !artists.is_empty();
     let spec = json!({
         "brief": brief,
-        "mode": args["mode"].as_str().unwrap_or("auto"),
-        "artist": artist,
-        "candidates": args["candidates"].clone(),
+        "mode": if explicit_artist { "artist" } else { args["mode"].as_str().unwrap_or("auto") },
+        "artist": if explicit_artist { artists.join(", ") } else { artist.to_string() },
+        "artists": artists,
+        "candidates": if explicit_artist { json!([]) } else { args["candidates"].clone() },
         "count": args["count"].as_i64().unwrap_or(12).clamp(3, 50),
         "shuffle": args["shuffle"].as_bool().unwrap_or(true),
         "queue_only": args["queue_only"].as_bool().unwrap_or(false),
@@ -3206,9 +3243,13 @@ async fn play_set(args: &Value) -> Result<String> {
     if !value["ok"].as_bool().unwrap_or(false) {
         anyhow::bail!(
             "{}",
-            value["error"]
-                .as_str()
-                .unwrap_or("не удалось собрать подборку")
+            value["error"].as_str().unwrap_or_else(|| {
+                if crate::config::language_is_russian() {
+                    "не удалось собрать подборку"
+                } else {
+                    "could not build the set"
+                }
+            })
         );
     }
 
@@ -3232,23 +3273,44 @@ async fn play_set(args: &Value) -> Result<String> {
         .unwrap_or_default();
     let queued = value["queued"].as_bool().unwrap_or(false);
     let artist = value["artist"].as_str().filter(|value| !value.is_empty());
+    let russian = crate::config::language_is_russian();
     let head = if queued {
         match artist {
-            Some(artist) => format!("Поставил в очередь сет по {artist}: {count} треков."),
-            None => format!("Поставил в очередь подборку: {count} треков."),
+            Some(artist) if russian => {
+                format!("Поставил в очередь сет по {artist}: {count} треков.")
+            }
+            Some(artist) => format!("Queued a set by {artist}: {count} tracks."),
+            None if russian => format!("Поставил в очередь подборку: {count} треков."),
+            None => format!("Queued a set: {count} tracks."),
         }
     } else {
         match artist {
-            Some(artist) => format!("Собрал и включил сет по {artist}: {count} треков."),
-            None => format!("Собрал и включил подборку: {count} треков."),
+            Some(artist) if russian => format!("Собрал и включил сет по {artist}: {count} треков."),
+            Some(artist) => format!("Playing a set by {artist}: {count} tracks."),
+            None if russian => format!("Собрал и включил подборку: {count} треков."),
+            None => format!("Playing a set: {count} tracks."),
         }
     };
     if preview.is_empty() {
         Ok(head)
     } else if queued {
-        Ok(format!("{head} Первые: {preview}."))
+        Ok(format!(
+            "{head} {}",
+            if russian {
+                format!("Первые: {preview}.")
+            } else {
+                format!("First up: {preview}.")
+            }
+        ))
     } else {
-        Ok(format!("{head} Начал с: {preview}."))
+        Ok(format!(
+            "{head} {}",
+            if russian {
+                format!("Начал с: {preview}.")
+            } else {
+                format!("Starting with: {preview}.")
+            }
+        ))
     }
 }
 
@@ -4526,10 +4588,10 @@ mod tests {
         classify_url_check_status, dated_snippet, encode_powershell_command, extract_sources,
         filter_or_keep, format_github_release, github_explicit, github_search, github_terms,
         github_version_tokens, html_to_text, local_playlist_track_with, looks_like_github_query,
-        playlist_hints_from_context, release_matches_version, resolve_playlist_name_from,
-        service_tool_allowed, strip_clixml, tavily_lines, validate_http_url,
-        verify_url_before_open, version_digits, web_search, wigolo_lines, wigolo_search_cli,
-        wigolo_search_http,
+        play_set_artists, playlist_hints_from_context, release_matches_version,
+        resolve_playlist_name_from, service_tool_allowed, split_artist_names, strip_clixml,
+        tavily_lines, validate_http_url, verify_url_before_open, version_digits, web_search,
+        wigolo_lines, wigolo_search_cli, wigolo_search_http,
     };
     use crate::aliases::LocalPlaylist;
     use base64::Engine as _;
@@ -5106,5 +5168,46 @@ mod tests {
         for name in ["open_app", "window_control", "clipboard", "system_info"] {
             assert!(names.contains(&name), "missing tool schema: {name}");
         }
+    }
+
+    #[test]
+    fn play_set_collects_multiple_artists_from_array_or_joined_string() {
+        assert_eq!(
+            split_artist_names("Badcurt и MORGENSHTERN"),
+            vec!["Badcurt", "MORGENSHTERN"]
+        );
+        assert_eq!(
+            split_artist_names("Badcurt, MORGENSHTERN & Face"),
+            vec!["Badcurt", "MORGENSHTERN", "Face"]
+        );
+
+        let args = json!({
+            "brief": "микс",
+            "mode": "artist",
+            "artists": ["Badcurt", "MORGENSHTERN", "badcurt"],
+            "candidates": ["SadSvit - Небо"],
+        });
+        assert_eq!(
+            play_set_artists(&args),
+            vec!["Badcurt".to_string(), "MORGENSHTERN".to_string()]
+        );
+
+        let single = json!({"brief": "сет", "artist": "Badcurt и MORGENSHTERN"});
+        assert_eq!(
+            play_set_artists(&single),
+            vec!["Badcurt".to_string(), "MORGENSHTERN".to_string()]
+        );
+    }
+
+    #[test]
+    fn play_set_schema_documents_artists_array() {
+        let schema = super::schema();
+        let tool = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "play_set")
+            .expect("play_set schema");
+        assert!(tool["function"]["parameters"]["properties"]["artists"].is_object());
     }
 }

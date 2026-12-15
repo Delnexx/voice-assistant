@@ -10,6 +10,6 @@ export interface ViewMeta {
 }
 
 export const VIEWS: ViewMeta[] = [
-  { id: "dialogue", title: "Диалог", description: "Голос и переписка", icon: "dialogue" },
-  { id: "settings", title: "Настройки", description: "Модели, звук и сервисы", icon: "settings" },
+  { id: "dialogue", title: "Dialogue", description: "Voice and chat", icon: "dialogue" },
+  { id: "settings", title: "Settings", description: "Models, sound, and services", icon: "settings" },
 ];

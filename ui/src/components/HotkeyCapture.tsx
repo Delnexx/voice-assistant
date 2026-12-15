@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useI18n } from "../lib/i18n";
 
 function keyName(event: KeyboardEvent): string | null {
   if (event.code.startsWith("Key")) return event.code.slice(3).toUpperCase();
@@ -73,6 +74,7 @@ export function HotkeyCapture({
   allowSingleKey?: boolean;
   className?: string;
 }) {
+  const { t } = useI18n();
   const [capturing, setCapturing] = useState(false);
 
   useEffect(() => {
@@ -109,11 +111,11 @@ export function HotkeyCapture({
       className={`hotkey-capture ${capturing ? "is-capturing" : ""} ${className}`}
       onClick={() => setCapturing((current) => !current)}
       onBlur={() => setCapturing(false)}
-      aria-label="Назначить сочетание клавиш"
+      aria-label={t("Assign keyboard shortcut", "Назначить сочетание клавиш")}
     >
       <span className="hotkey-capture-value">
         {capturing
-          ? "Нажмите сочетание… (Esc — отмена)"
+          ? t("Press a shortcut… (Esc to cancel)", "Нажмите сочетание… (Esc — отмена)")
           : value
               .split("+")
               .filter(Boolean)
@@ -123,7 +125,9 @@ export function HotkeyCapture({
                 </span>
               ))}
       </span>
-      <span className="hotkey-capture-hint">{capturing ? "Запись" : "Изменить"}</span>
+      <span className="hotkey-capture-hint">
+        {capturing ? t("Recording", "Запись") : t("Change", "Изменить")}
+      </span>
     </button>
   );
 }

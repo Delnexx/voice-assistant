@@ -33,6 +33,10 @@ async fn main() -> Result<()> {
         );
     }
 
+    if let Err(err) = jarvis_rs::spotify_cli::sync_client_id_from_env() {
+        eprintln!("spotify cli: {err:#}");
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = Config::from_env()?;
     cfg.publish();
