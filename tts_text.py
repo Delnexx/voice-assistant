@@ -363,6 +363,12 @@ def normalize_for_ru_silero(text: str, stress: bool = True) -> str:
     # Silero chokes on anything outside Russian text and basic punctuation.
     text = re.sub(r"[^А-Яа-яЁё\s.,!?;:\-]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
+    # Keep punctuation clean after quote/dash removal: "Привет! , сказал" ->
+    # "Привет! сказал", not a stray space before a comma.
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r"([.!?])\s*,\s*", r"\1 ", text)
+    text = re.sub(r",\s*([.!?])", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
 
     # Explicit stress marks for words Silero often stresses wrong. The "+"
     # goes right before the stressed vowel. Supertonic's frontend does not

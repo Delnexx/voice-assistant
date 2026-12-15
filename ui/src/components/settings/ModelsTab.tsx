@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   listModels,
+  listProviderModels,
   testLlm,
   type DownloadProgress,
   type JarvisSettings,
   type LlmProvider,
   type ModelStatus,
+  type ProviderModelList,
   type SpeechMode,
 } from "../../lib/ipc";
 import { Icon } from "../Icon";
@@ -162,6 +164,13 @@ function formatSize(bytes: number): string {
   return `${Math.max(1, Math.round(mb))} МБ`;
 }
 
+function keySourceLabel(source: string): string {
+  if (source === "app") return "ключ JARVIS";
+  if (source === "env") return "ключ из окружения";
+  if (source === "local") return "без ключа";
+  return "нет ключа";
+}
+
 export default function ModelsTab({
   settings,
   downloading,
@@ -180,6 +189,11 @@ export default function ModelsTab({
   const [draft, setDraft] = useState<JarvisSettings>(settings);
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [testing, setTesting] = useState(false);
+  const [providerModels, setProviderModels] = useState<ProviderModelList[]>([]);
+  const [providerModelsLoading, setProviderModelsLoading] = useState(false);
+  const [providerModelsError, setProviderModelsError] = useState("");
+  const [modelSearch, setModelSearch] = useState("");
+  const providerModelsSeq = useRef(0);
   const draftRef = useRef(draft);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const blurTimer = useRef<number | undefined>(undefined);
@@ -250,6 +264,34 @@ export default function ModelsTab({
       .catch(() => onNotice("Не удалось прочитать состояние моделей."));
   }, [onNotice]);
 
+  const refreshProviderModels = useCallback(() => {
+    const current = draftRef.current;
+    const requestId = ++providerModelsSeq.current;
+    setProviderModelsLoading(true);
+    setProviderModelsError("");
+    void listProviderModels(
+      current.llm.provider,
+      current.llm.base_url.trim() || undefined,
+    )
+      .then((lists) => {
+        if (requestId === providerModelsSeq.current) setProviderModels(lists);
+      })
+      .catch((error) => {
+        if (requestId === providerModelsSeq.current) {
+          setProviderModelsError(
+            `Не удалось получить список моделей: ${String(error).slice(0, 220)}`,
+          );
+        }
+      })
+      .finally(() => {
+        if (requestId === providerModelsSeq.current) setProviderModelsLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshProviderModels();
+  }, [draft.llm.provider, refreshProviderModels]);
+
   const downloadDoneKey = Object.values(downloadProgress)
     .filter((progress) => progress.done)
     .map((progress) => `${progress.id}:${progress.error ?? "ok"}`)
@@ -269,12 +311,35 @@ export default function ModelsTab({
   const chooseProvider = (id: LlmProvider) => {
     const nextProvider = providers.find((item) => item.id === id) ?? providers[0];
     const current = draftRef.current;
-    const next = {
+    const group = providerModels.find((item) => item.provider === id);
+    const discovered = group?.models ?? [];
+    const model =
+      discovered.length > 0
+        ? discovered.includes(nextProvider.model)
+          ? nextProvider.model
+          : discovered[0]
+        : nextProvider.model;
+    setModelSearch("");
+    enqueueSave({
       ...current,
       llm: {
         provider: id,
         base_url: nextProvider.base,
-        model: nextProvider.model,
+        model,
+      },
+    });
+  };
+
+  const chooseProviderModel = (group: ProviderModelList, modelId: string) => {
+    if (!modelId) return;
+    const nextProvider =
+      providers.find((item) => item.id === group.provider) ?? providers[0];
+    const next = {
+      ...draftRef.current,
+      llm: {
+        provider: group.provider as LlmProvider,
+        base_url: group.base_url || nextProvider.base,
+        model: modelId,
       },
     };
     enqueueSave(next);
@@ -371,6 +436,7 @@ export default function ModelsTab({
             <span className="field-label">Название модели</span>
             <input
               className="field-input"
+              list="brain-model-list"
               value={draft.llm.model}
               placeholder="Например, gpt-4o или qwen3:8b"
               onChange={(event) =>
@@ -381,6 +447,12 @@ export default function ModelsTab({
               }
               onBlur={scheduleBlurSave}
             />
+            <datalist id="brain-model-list">
+              {(providerModels.find((item) => item.provider === draft.llm.provider)
+                ?.models ?? []).map((modelId) => (
+                <option key={modelId} value={modelId} />
+              ))}
+            </datalist>
           </label>
           <label className="field field-url">
             <span className="field-label">Адрес подключения</span>
@@ -394,9 +466,144 @@ export default function ModelsTab({
                   llm: { ...draftRef.current.llm, base_url: event.target.value },
                 })
               }
-              onBlur={scheduleBlurSave}
+              onBlur={() => {
+                scheduleBlurSave();
+                if (
+                  draftRef.current.llm.provider === "custom" ||
+                  draftRef.current.llm.provider === "ollama"
+                ) {
+                  refreshProviderModels();
+                }
+              }}
             />
           </label>
+        </div>
+
+        <div className="provider-models-panel">
+          <div className="provider-models-head">
+            <div className="provider-models-title">
+              <span className="field-label">Доступные модели</span>
+              <span className="field-hint">
+                Ключи найдены автоматически в JARVIS и переменных окружения.
+                Нажмите на модель, чтобы выбрать её.
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary provider-models-refresh"
+              onClick={() => void refreshProviderModels()}
+              disabled={providerModelsLoading}
+            >
+              <Icon
+                name="refresh"
+                className={`h-4 w-4 ${providerModelsLoading ? "animate-spin" : ""}`}
+              />
+              {providerModelsLoading ? "Загружаю..." : "Обновить"}
+            </button>
+          </div>
+
+          {providerModelsError && (
+            <p className="download-state is-error">{providerModelsError}</p>
+          )}
+
+          {providerModels.length > 0 &&
+            providerModels.some((item) => item.models.length > 8) && (
+              <input
+                className="field-input provider-models-search"
+                value={modelSearch}
+                onChange={(event) => setModelSearch(event.target.value)}
+                placeholder="Поиск по списку моделей..."
+                aria-label="Поиск по доступным моделям"
+              />
+            )}
+
+          {!providerModelsLoading && providerModels.length === 0 && !providerModelsError && (
+            <p className="field-hint provider-models-empty">
+              Ключи провайдеров не найдены. Добавьте их во вкладке «API-ключи» или в{" "}
+              <code>.env</code> / переменных окружения.
+            </p>
+          )}
+
+          {providerModels.length > 0 && (
+            <div className="provider-models-groups">
+              {providerModels.map((group) => {
+                const isCurrent = group.provider === draft.llm.provider;
+                const query = modelSearch.trim().toLowerCase();
+                const filtered = query
+                  ? group.models.filter((modelId) =>
+                      modelId.toLowerCase().includes(query),
+                    )
+                  : group.models;
+                const countLabel = group.error
+                  ? "ошибка"
+                  : group.models.length > 0
+                    ? query
+                      ? `${filtered.length} / ${group.models.length}`
+                      : `${group.models.length}`
+                    : group.configured
+                      ? "пусто"
+                      : "нет ключа";
+                return (
+                  <div
+                    key={group.provider}
+                    className={`provider-models-group ${isCurrent ? "is-active" : ""}`}
+                  >
+                    <div className="provider-models-group-head">
+                      <button
+                        type="button"
+                        className="provider-models-provider"
+                        aria-pressed={isCurrent}
+                        onClick={() => {
+                          if (!isCurrent) chooseProvider(group.provider as LlmProvider);
+                        }}
+                      >
+                        <span className="provider-models-name">{group.label}</span>
+                        <span
+                          className={`provider-models-badge is-${group.key_source}`}
+                        >
+                          {keySourceLabel(group.key_source)}
+                        </span>
+                      </button>
+                      <span className="provider-models-count">{countLabel}</span>
+                    </div>
+                    {group.error ? (
+                      <p className="download-state is-error provider-models-message">
+                        {group.error}
+                      </p>
+                    ) : !group.configured ? (
+                      <p className="field-hint provider-models-message">
+                        Ключ не найден — добавьте его во вкладке «API-ключи».
+                      </p>
+                    ) : filtered.length === 0 ? (
+                      <p className="field-hint provider-models-message">
+                        {query
+                          ? "Ничего не найдено по фильтру."
+                          : "Провайдер не вернул ни одной модели."}
+                      </p>
+                    ) : (
+                      <div className="provider-model-list scrollbar-soft">
+                        {filtered.map((modelId) => {
+                          const active = isCurrent && draft.llm.model === modelId;
+                          return (
+                            <button
+                              key={modelId}
+                              type="button"
+                              className={`provider-model-item ${active ? "is-selected" : ""}`}
+                              aria-pressed={active}
+                              title={modelId}
+                              onClick={() => chooseProviderModel(group, modelId)}
+                            >
+                              {modelId}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <p className="card-footnote">

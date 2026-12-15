@@ -42,6 +42,10 @@ pub struct LlmTurnMetrics {
     pub tools: Vec<ToolCallMetrics>,
     #[serde(default)]
     pub started_media: bool,
+    /// Model reasoning/thinking text captured from streaming deltas, if the
+    /// provider exposes it (`reasoning_content`, `reasoning`, Anthropic thinking).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,11 +54,13 @@ enum ToolMode {
     None,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StreamSettings {
     mode: ToolMode,
     round: usize,
     gate_claims: bool,
+    allow_negative_claims: bool,
+    forced_tool: Option<String>,
 }
 
 #[derive(Default)]
@@ -77,6 +83,9 @@ pub struct TurnCallbacks<'a> {
     /// Raw streaming text deltas for immediate UI display (before sentence
     /// splitting/TTS).
     pub on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    /// Streaming model reasoning/thinking deltas (when the provider exposes
+    /// them). Never spoken by TTS.
+    pub on_reasoning: &'a (dyn Fn(&str) + Send + Sync),
     /// Human-readable current phase (label, detail) of the model/tool loop.
     pub on_status: &'a (dyn Fn(&str, &str) + Send + Sync),
     pub on_tool_started: &'a (dyn Fn(&str, &str) + Send + Sync),
@@ -85,6 +94,7 @@ pub struct TurnCallbacks<'a> {
 
 fn noop_sentence(_: &str) {}
 fn noop_delta(_: &str) {}
+fn noop_reasoning(_: &str) {}
 fn noop_status(_: &str, _: &str) {}
 fn noop_tool_started(_: &str, _: &str) {}
 fn noop_tool_finished(_: &str, _: &str, _: &[tools::SourceLink]) {}
@@ -113,6 +123,7 @@ impl TurnCallbacks<'static> {
         TurnCallbacks {
             on_sentence: &noop_sentence,
             on_delta: &noop_delta,
+            on_reasoning: &noop_reasoning,
             on_status: &noop_status,
             on_tool_started: &noop_tool_started,
             on_tool_finished: &noop_tool_finished,
@@ -274,6 +285,7 @@ pub async fn run_turn(
     let callbacks = TurnCallbacks {
         on_sentence: say,
         on_delta: &noop_delta,
+        on_reasoning: &noop_reasoning,
         on_status: &noop_status,
         on_tool_started: &noop_tool_started,
         on_tool_finished: &noop_tool_finished,
@@ -304,16 +316,113 @@ fn call_starts_media(name: &str, raw_args: &str) -> bool {
     }
 }
 
-/// A short status sentence that claims an action already happened (or is
-/// happening) without a tool result behind it. Long narrative sentences and
-/// normal answers deliberately do not match.
+fn looks_like_negative_result_claim(lower: &str, tokens: &[&str]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    [
+        "вне разрешенн",
+        "вне разрешённ",
+        "файл не найден",
+        "такого файла нет",
+        "такого файла не нашлось",
+        "такого пути нет",
+        "enoent",
+        "access denied",
+        "доступ запрещён",
+        "доступ запрещен",
+        "ничего не дал",
+        "ничего не дала",
+        "ничего не нашлось",
+        "не удалось найти",
+        "поиск не дал",
+        "вернул ошибку",
+        "вернула ошибку",
+        "returned an error",
+        "tool returned an error",
+        "отказал",
+        "не открыл",
+        "не открыла",
+        "не открылось",
+        "не прочитан",
+        "не прочитал",
+        "не прочитала",
+        "не прочитано",
+        "не вышло",
+        "не получилось",
+        "не удалось",
+        "не смог",
+        "не смогла",
+        "не запускал",
+        "не включал",
+        "ничего не открыл",
+        "ничего не запустил",
+        "выдал список",
+        "попросил уточнить",
+        "доступ только",
+        "такого приложения нет",
+        "такого приложения не нашлось",
+        "open_app его не наш",
+        "open_app не наш",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower.starts_with("не нашёл")
+        || lower.starts_with("не нашел")
+        || lower.starts_with("не нашлось")
+        || lower.starts_with("не нашла")
+        || tokens.iter().take(3).any(|token| {
+            matches!(
+                *token,
+                "поиск" | "нашёл" | "нашел" | "нашла" | "нашлось" | "нашлись"
+            )
+        }) && ["не дал", "не дала", "ничего", "не наш", "нет", "пусто"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+/// A status sentence that claims an action/tool call/result already happened
+/// without a tool result behind it. Long narrative sentences and normal
+/// answers deliberately do not match.
 fn looks_like_unbacked_action_claim(text: &str) -> bool {
     let lower = text.to_lowercase().replace('ё', "е");
     let tokens: Vec<&str> = lower
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|token| !token.is_empty())
         .collect();
-    if tokens.is_empty() || tokens.len() > 10 {
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let starts_with_tool_claim = tokens.iter().take(4).any(|token| {
+        matches!(
+            *token,
+            "вызвал" | "вызывал" | "вызываю" | "запросил" | "запрашиваю" | "обратился"
+        )
+    });
+    let tool_result_claim = (lower.contains("инструмент")
+        && [
+            "отказал",
+            "ответил",
+            "вернул",
+            "сообщил",
+            "не нашёл",
+            "не нашел",
+            "не сработал",
+            "выдал",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle)))
+        || (lower.contains("mcp")
+            && ["отказал", "ответил", "вернул", "не нашёл", "не нашел"]
+                .iter()
+                .any(|needle| lower.contains(needle)));
+    let negative_result_claim = looks_like_negative_result_claim(&lower, &tokens);
+    if starts_with_tool_claim || tool_result_claim || negative_result_claim {
+        return true;
+    }
+
+    if tokens.len() > 10 {
         return false;
     }
 
@@ -361,6 +470,7 @@ fn looks_like_unbacked_action_claim(text: &str) -> bool {
         "нажал",
         "переключил",
         "запустил",
+        "запуска",
         "перезапустил",
         "убавил",
         "прибавил",
@@ -480,6 +590,12 @@ fn looks_like_action_request(text: &str) -> bool {
         "сохран",
         "почист",
         "исправ",
+        "проч",
+        "вызов",
+        "использ",
+        "узна",
+        "выясн",
+        "подсчит",
     ];
     lower
         .split(|ch: char| !ch.is_alphanumeric())
@@ -503,26 +619,195 @@ fn corrective_instruction(held: &[String]) -> String {
         "[ПРОВЕРКА ДЕЙСТВИЯ] Ты ответил: «{}». Но tool_calls = 0: ни один инструмент \
          не вызывался, действие НЕ выполнено. Немедленно вызови настоящий инструмент \
          (open_url для сайтов и страниц, spotify_control для Spotify, window_control, \
-         clipboard и т.д.) с корректными аргументами. Не пиши вступительных фраз и не \
-         повторяй обещание. Если выполнить невозможно — честно скажи, что не можешь.",
+         clipboard, mcp__filesystem__read_text_file и т.д.) с корректными аргументами. \
+         Не утверждай, что инструмент вызван, отказал или что-то вернул, пока tool_calls = 0. \
+         Не пиши вступительных фраз и не повторяй обещание. Если выполнить невозможно — \
+         честно скажи, что не можешь.",
         truncate(&claim, 300)
     )
 }
 
+fn open_app_outcome_failed(output: &str) -> bool {
+    output.starts_with("Ошибка инструмента")
+        || output.starts_with("Не нашёл")
+        || output.starts_with("Уточни")
+}
+
+fn is_negated_before(text: &str, index: usize) -> bool {
+    let prefix = &text[..index];
+    let tail: Vec<&str> = prefix.split_whitespace().rev().take(4).collect();
+    tail.iter()
+        .any(|word| matches!(*word, "не" | "без" | "not" | "without" | "no"))
+}
+
+fn positive_mcp_mention(lower: &str) -> bool {
+    lower
+        .match_indices("mcp")
+        .any(|(index, _)| !is_negated_before(lower, index))
+}
+
+fn requested_tool_name(user_request: &str, available: &[String]) -> Option<String> {
+    let lower = user_request.to_lowercase().replace('ё', "е");
+    let find = |name: &str| {
+        available
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    let mut by_length: Vec<&String> = available.iter().collect();
+    by_length.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in by_length {
+        let lower_name = name.to_lowercase();
+        let explicit_shape = lower_name.starts_with("mcp__") || lower_name.contains('_');
+        if !explicit_shape {
+            continue;
+        }
+        let matched = lower.match_indices(&lower_name).any(|(start, _)| {
+            let before = lower[..start].chars().next_back();
+            let after = lower[start + lower_name.len()..].chars().next();
+            let boundary =
+                |ch: Option<char>| ch.is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+            boundary(before) && boundary(after) && !is_negated_before(&lower, start)
+        });
+        if matched {
+            return Some(name.clone());
+        }
+    }
+    static TOOL_CAPTURE: OnceLock<Regex> = OnceLock::new();
+    let tool_regex = TOOL_CAPTURE
+        .get_or_init(|| Regex::new(r#"(?:инструмент|tool)\s+[`"']?(mcp__[a-z0-9_-]+)"#).unwrap());
+    if let Some(captures) = tool_regex.captures(&lower)
+        && let Some(matched) = captures.get(1)
+        && !is_negated_before(&lower, matched.start())
+        && let Some(found) = find(matched.as_str())
+    {
+        return Some(found);
+    }
+
+    if !positive_mcp_mention(&lower) {
+        if ["открой", "открыть", "запусти", "запустить"]
+            .iter()
+            .any(|verb| {
+                lower
+                    .match_indices(verb)
+                    .any(|(index, _)| !is_negated_before(&lower, index))
+            })
+            && ["приложение", "программ", "приложен"]
+                .iter()
+                .any(|needle| lower.contains(needle))
+            && let Some(found) = find("open_app")
+        {
+            return Some(found);
+        }
+        return None;
+    }
+    if lower.contains("filesystem") || lower.contains("файлов") {
+        if (lower.contains("разреш") || lower.contains("allowed"))
+            && let Some(found) = find("mcp__filesystem__list_allowed_directories")
+        {
+            return Some(found);
+        }
+        if ["прочи", "прочт", "содержим", "read"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+            && let Some(found) = find("mcp__filesystem__read_text_file")
+        {
+            return Some(found);
+        }
+        if ["список", "директор", "list"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+            && let Some(found) = find("mcp__filesystem__list_directory")
+                .or_else(|| find("mcp__filesystem__list_allowed_directories"))
+        {
+            return Some(found);
+        }
+    }
+    if lower.contains("spotify") {
+        let mapped = if ["статус", "status", "играет", "сейчас"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__status"
+        } else if ["найд", "поиск", "search"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__search"
+        } else if ["плейлист", "playlist"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__playlist"
+        } else if ["очеред", "queue"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__queue"
+        } else if ["устройств", "devices"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__devices"
+        } else if [
+            "пауз",
+            "стоп",
+            "останов",
+            "pause",
+            "control",
+            "переключ",
+            "перемот",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__control"
+        } else if ["включ", "постав", "играй", "play"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            "mcp__spotify__play"
+        } else {
+            ""
+        };
+        if !mapped.is_empty()
+            && let Some(found) = find(mapped)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct SentenceGate {
-    decided: bool,
     hold: bool,
     held: Vec<String>,
 }
 
 impl SentenceGate {
-    fn feed(&mut self, sentence: &str, check_claim: bool, say: &dyn Fn(&str)) {
-        if !self.decided {
-            self.decided = true;
-            self.hold = check_claim && looks_like_unbacked_action_claim(sentence);
-        }
+    fn feed(
+        &mut self,
+        sentence: &str,
+        check_claim: bool,
+        allow_negative_claims: bool,
+        say: &dyn Fn(&str),
+    ) {
         if self.hold {
+            self.held.push(sentence.to_string());
+            return;
+        }
+        let lower = sentence.to_lowercase().replace('ё', "е");
+        let tokens: Vec<&str> = lower
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .collect();
+        let negative = looks_like_negative_result_claim(&lower, &tokens);
+        if check_claim
+            && looks_like_unbacked_action_claim(sentence)
+            && !(allow_negative_claims && negative)
+        {
+            self.hold = true;
             self.held.push(sentence.to_string());
         } else {
             say(sentence);
@@ -540,9 +825,108 @@ impl SentenceGate {
 
 struct StreamOutcome {
     content: String,
+    reasoning: String,
     calls: Vec<Call>,
     metrics: LlmRoundMetrics,
     held: Option<Vec<String>>,
+}
+
+/// Extract a reasoning/thinking text fragment from an OpenAI-compatible SSE
+/// delta (DeepSeek/OpenCode use `reasoning_content`; other gateways use
+/// `reasoning`, `thinking` or `analysis`).
+fn reasoning_delta(delta: &Value) -> Option<&str> {
+    for key in ["reasoning_content", "reasoning", "thinking", "analysis"] {
+        if let Some(text) = delta.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn append_reasoning(target: &mut String, fragment: &str) {
+    let fragment = fragment.trim();
+    if fragment.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push_str("\n\n");
+    }
+    let remaining = 12_000usize.saturating_sub(target.chars().count());
+    if remaining > 0 {
+        target.extend(fragment.chars().take(remaining));
+    }
+}
+
+/// Playback commands ("включи X", "поставь X", "переключи X") must use
+/// music/action tools directly; forbid wasting a round on web search or
+/// opening a browser for them.
+fn looks_like_playback_command(user_request: &str) -> bool {
+    let lower = user_request.trim().to_lowercase().replace('ё', "е");
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut index = 0;
+    while index < tokens.len()
+        && matches!(
+            tokens[index],
+            "джарвис" | "а" | "ну" | "давай" | "теперь" | "пожалуйста" | "please"
+        )
+    {
+        index += 1;
+    }
+    let Some(verb) = tokens.get(index) else {
+        return false;
+    };
+    if !matches!(
+        *verb,
+        "включи"
+            | "включить"
+            | "поставь"
+            | "поставить"
+            | "вруби"
+            | "переключи"
+            | "переключить"
+            | "сыграй"
+            | "играй"
+            | "play"
+    ) {
+        return false;
+    }
+    // Factual/news/search requests may legitimately start with "включи ...".
+    const NON_MEDIA: &[&str] = &[
+        "новост",
+        "погод",
+        "курс",
+        "цен",
+        "факт",
+        "информац",
+        "расскаж",
+        "объясн",
+        "что такое",
+        "найди",
+        "покажи",
+        "рецепт",
+        "совет",
+        "анекдот",
+        "цитат",
+        "будильник",
+        "таймер",
+        "напомин",
+        "свет",
+        "файл",
+        "папк",
+        "сайт",
+        "страниц",
+        "браузер",
+        "приложен",
+    ];
+    !NON_MEDIA.iter().any(|word| lower.contains(word))
 }
 
 fn is_music_play_tool(name: &str) -> bool {
@@ -582,10 +966,37 @@ pub async fn run_turn_with_metrics(
     let mut tool_notes: Vec<String> = Vec::new();
     let mut search_results_count = 0usize;
     let user_request = last_user_text(history).to_string();
+    let playback_command = looks_like_playback_command(&user_request);
     let mut metrics = LlmTurnMetrics::default();
     let action_request = looks_like_action_request(last_user_text(history));
+    let available_tools: Vec<String> = tools::schema_for(cfg)
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let explicit_tool = requested_tool_name(&user_request, &available_tools);
+    let mentions_mcp = user_request.to_lowercase().contains("mcp");
+    let mcp_only_turn = explicit_tool
+        .as_deref()
+        .is_some_and(|name| name.starts_with("mcp__"))
+        || (mentions_mcp && action_request);
+    if let Some(tool) = &explicit_tool
+        && cfg.debug
+    {
+        eprintln!(
+            "[{}] [llm] explicit tool request: {tool}",
+            config::log_timestamp()
+        );
+    }
     let mut corrective_pending = false;
     let mut corrective_used = false;
+    let mut open_app_failed = false;
+    let mut tool_error_seen = false;
+    let mut tool_succeeded = false;
 
     // Let the model pick and chain tools. Only the final safety round forbids
     // calls so the turn always ends with a spoken answer.
@@ -623,20 +1034,34 @@ pub async fn run_turn_with_metrics(
             }));
         }
 
-        // Gate only the first answer to an action request. Ordinary answers
-        // and stories stream with no added latency.
-        let gate_claims = action_request && (round == 0 || corrective_pending);
+        // Gate the first answer to an action request and any follow-up after a
+        // failed action, so a model cannot claim success it never achieved.
+        let gate_claims = action_request
+            && (round == 0
+                || corrective_pending
+                || open_app_failed
+                || (tool_error_seen && !tool_succeeded));
+        // After a real tool error an honest "not found / access denied" answer
+        // is backed by that result. Keep guarding false success claims only.
+        let allow_negative_claims = open_app_failed || (tool_error_seen && !tool_succeeded);
         let streamed = stream_once(
             client,
             cfg,
             history,
             callbacks.on_sentence,
             callbacks.on_delta,
+            callbacks.on_reasoning,
             interrupted,
             StreamSettings {
                 mode,
                 round: round + 1,
                 gate_claims,
+                allow_negative_claims,
+                forced_tool: if round == 0 || corrective_pending {
+                    explicit_tool.clone()
+                } else {
+                    None
+                },
             },
         )
         .await;
@@ -649,6 +1074,7 @@ pub async fn run_turn_with_metrics(
         }
         let StreamOutcome {
             content,
+            reasoning: round_reasoning,
             calls,
             metrics: round_metrics,
             held,
@@ -656,6 +1082,15 @@ pub async fn run_turn_with_metrics(
             Ok(outcome) => outcome,
             Err(err) => return (Err(err), metrics),
         };
+        append_reasoning(&mut metrics.reasoning, &round_reasoning);
+        if cfg.debug && !round_reasoning.trim().is_empty() {
+            eprintln!(
+                "[{}] [llm] round {} reasoning: {} chars",
+                config::log_timestamp(),
+                round + 1,
+                round_reasoning.chars().count()
+            );
+        }
         metrics.rounds.push(round_metrics);
         let held_claim = held.is_some();
         if held_claim && cfg.debug {
@@ -670,8 +1105,8 @@ pub async fn run_turn_with_metrics(
         if calls.is_empty() || final_round {
             // A claim that never reached TTS because no tool backed it must
             // not be stored as the assistant answer either.
-            if held_claim && !final_round {
-                if !corrective_used {
+            if held_claim {
+                if !final_round && !corrective_used {
                     corrective_used = true;
                     corrective_pending = true;
                     history.push(json!({
@@ -681,7 +1116,9 @@ pub async fn run_turn_with_metrics(
                     continue;
                 }
                 let final_text =
-                    "Не получилось выполнить действие — инструмент не был вызван.".to_string();
+                    "Не получилось выполнить действие — инструмент вернул ошибку или не был вызван."
+                        .to_string();
+                (callbacks.on_sentence)(&final_text);
                 history.push(json!({"role": "assistant", "content": final_text}));
                 compact_history(history, &tool_notes);
                 return (Ok(final_text), metrics);
@@ -719,7 +1156,18 @@ pub async fn run_turn_with_metrics(
                 return (Err(anyhow::anyhow!("interrupted")), metrics);
             }
             let key = format!("{}:{}", call.name, call.args.trim().to_lowercase());
-            let result = if call.name == "web_search" && search_results_count >= 1 {
+            let blocked_browser_for_playback = playback_command
+                && matches!(call.name.as_str(), "web_search" | "fetch_page" | "open_url");
+            let blocked_mcp_bypass = mcp_only_turn && !call.name.starts_with("mcp__");
+            let blocked_open_app_fallback = open_app_failed
+                && matches!(call.name.as_str(), "open_app" | "run_command" | "open_url");
+            let result = if blocked_open_app_fallback {
+                "open_app уже завершился ошибкой в этом ходе. Не подменяй запрошенное приложение другим, не ищи обходные пути через run_command/open_url и не утверждай, что запуск выполнен. Сообщи ошибку open_app и попроси уточнить путь или название.".to_string()
+            } else if blocked_mcp_bypass {
+                "Пользователь явно попросил использовать MCP. Не обходи отказ или ограничение MCP другими инструментами (read_file, list_dir, run_command, open_url, web_search и т.п.). Сообщи пользователю результат или ограничение именно MCP-инструмента.".to_string()
+            } else if blocked_browser_for_playback {
+                "Не используй web_search, fetch_page или open_url для команд включения музыки и управления воспроизведением. Сразу вызови play_music или mcp__spotify__play (или spotify_control для паузы/переключения) с названием из просьбы пользователя; если трек не нашёлся — уточни у пользователя.".to_string()
+            } else if call.name == "web_search" && search_results_count >= 1 {
                 // Avoid spending another full model round + search timeout when
                 // results are already available in this turn.
                 "Поиск уже выполнен в этом ходе и дал достаточно источников. Используй уже полученные результаты и ответь пользователю; не вызывай web_search повторно.".to_string()
@@ -778,6 +1226,17 @@ pub async fn run_turn_with_metrics(
                     capture_ms: outcome.capture_ms,
                     vision_http_ms: outcome.vision_http_ms,
                 });
+                let failed = outcome.output.starts_with("Ошибка инструмента");
+                let open_failed =
+                    call.name == "open_app" && open_app_outcome_failed(&outcome.output);
+                if failed || open_failed {
+                    tool_error_seen = true;
+                    if call.name == "open_app" {
+                        open_app_failed = true;
+                    }
+                } else {
+                    tool_succeeded = true;
+                }
                 if !outcome.output.starts_with("Ошибка инструмента")
                     && call_starts_media(&call.name, &call.args)
                 {
@@ -1080,11 +1539,12 @@ async fn stream_anthropic_once(
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
     on_delta: &(dyn Fn(&str) + Send + Sync),
+    on_reasoning: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
     let round_started = Instant::now();
-    let body = anthropic_request_body(
+    let mut body = anthropic_request_body(
         Some(cfg),
         &cfg.model,
         history,
@@ -1092,19 +1552,46 @@ async fn stream_anthropic_once(
         cfg.temperature,
         settings.mode,
     );
-    let url = cfg.anthropic_messages_url();
-    let mut request = client
-        .post(&url)
-        .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1")
-        .header("anthropic-version", "2023-06-01");
-    if !cfg.api_key.trim().is_empty() {
-        request = request.header("x-api-key", cfg.api_key.trim());
+    if settings.mode == ToolMode::Auto
+        && let Some(tool) = &settings.forced_tool
+    {
+        body["tool_choice"] = json!({"type": "tool", "name": tool});
     }
+    let url = cfg.anthropic_messages_url();
+    let make_request = |body: &Value| {
+        let mut request = client
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1")
+            .header("anthropic-version", "2023-06-01");
+        if !cfg.api_key.trim().is_empty() {
+            request = request.header("x-api-key", cfg.api_key.trim());
+        }
+        request.json(body)
+    };
     let request_started = Instant::now();
-    let response = match cancellable(interrupted, request.json(&body).send()).await {
+    let mut response = match cancellable(interrupted, make_request(&body).send()).await {
         Some(response) => response?,
         None => bail!("interrupted"),
     };
+    if !response.status().is_success()
+        && settings.forced_tool.is_some()
+        && matches!(response.status().as_u16(), 400 | 422)
+    {
+        if cfg.debug {
+            eprintln!(
+                "[{}] [llm] named tool_choice rejected ({}); retrying with auto",
+                config::log_timestamp(),
+                response.status()
+            );
+        }
+        if let Some(map) = body.as_object_mut() {
+            map.remove("tool_choice");
+        }
+        response = match cancellable(interrupted, make_request(&body).send()).await {
+            Some(response) => response?,
+            None => bail!("interrupted"),
+        };
+    }
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -1114,6 +1601,7 @@ async fn stream_anthropic_once(
     let mut stream = response.bytes_stream();
     let mut pending: Vec<u8> = Vec::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut calls: BTreeMap<usize, Acc> = BTreeMap::new();
     let mut splitter = Splitter::new();
     let mut ttft_ms: Option<u64> = None;
@@ -1122,7 +1610,12 @@ async fn stream_anthropic_once(
     let say_timed = |sentence: &str| {
         let _ = first_sentence_ms.get_or_init(|| round_started.elapsed().as_millis() as u64);
         let mut gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        gate.feed(sentence, settings.gate_claims, say);
+        gate.feed(
+            sentence,
+            settings.gate_claims,
+            settings.allow_negative_claims,
+            say,
+        );
     };
 
     while let Some(chunk) = match cancellable(interrupted, stream.next()).await {
@@ -1157,6 +1650,13 @@ async fn stream_anthropic_once(
                         if ttft_ms.is_none() {
                             ttft_ms = Some(request_started.elapsed().as_millis() as u64);
                         }
+                    } else if block["type"] == "thinking" {
+                        if let Some(thought) = block["thinking"].as_str()
+                            && !thought.is_empty()
+                        {
+                            reasoning.push_str(thought);
+                            on_reasoning(thought);
+                        }
                     } else if let Some(text) = block["text"].as_str()
                         && !text.is_empty()
                     {
@@ -1172,6 +1672,16 @@ async fn stream_anthropic_once(
                     let index = event["index"].as_u64().unwrap_or(0) as usize;
                     let delta = &event["delta"];
                     match delta["type"].as_str().unwrap_or("") {
+                        "thinking_delta" => {
+                            if let Some(thought) = delta["thinking"].as_str()
+                                && !thought.is_empty()
+                            {
+                                if reasoning.chars().count() < 12_000 {
+                                    reasoning.push_str(thought);
+                                }
+                                on_reasoning(thought);
+                            }
+                        }
                         "text_delta" => {
                             if let Some(text) = delta["text"].as_str()
                                 && !text.is_empty()
@@ -1231,6 +1741,7 @@ async fn stream_anthropic_once(
     }
     Ok(StreamOutcome {
         content,
+        reasoning,
         calls: calls
             .into_values()
             .map(|acc| Call {
@@ -1417,12 +1928,22 @@ async fn stream_once(
     history: &[Value],
     say: &(dyn Fn(&str) + Send + Sync),
     on_delta: &(dyn Fn(&str) + Send + Sync),
+    on_reasoning: &(dyn Fn(&str) + Send + Sync),
     interrupted: &AtomicBool,
     settings: StreamSettings,
 ) -> Result<StreamOutcome> {
     if cfg.llm_provider == LlmProvider::Anthropic {
-        return stream_anthropic_once(client, cfg, history, say, on_delta, interrupted, settings)
-            .await;
+        return stream_anthropic_once(
+            client,
+            cfg,
+            history,
+            say,
+            on_delta,
+            on_reasoning,
+            interrupted,
+            settings,
+        )
+        .await;
     }
     let round_started = Instant::now();
     let reasoning_effort = match cfg.llm_provider {
@@ -1440,7 +1961,11 @@ async fn stream_once(
     match settings.mode {
         ToolMode::Auto => {
             body["tools"] = tools::schema_for(cfg);
-            body["tool_choice"] = json!("auto");
+            if let Some(tool) = &settings.forced_tool {
+                body["tool_choice"] = json!({"type": "function", "function": {"name": tool}});
+            } else {
+                body["tool_choice"] = json!("auto");
+            }
         }
         ToolMode::None => {
             // Keep the tools declared but forbid calls: some models return an
@@ -1451,20 +1976,40 @@ async fn stream_once(
     }
 
     let url = cfg.chat_url();
-    let mut request = client
-        .post(&url)
-        .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1");
-    if let Some(authorization) = api_key_header(&cfg.api_key) {
-        request = request.header(reqwest::header::AUTHORIZATION, authorization);
-    }
-    if wants_opencode_session(&url) {
-        request = request.header("x-opencode-session", "jarvis-voice");
-    }
+    let make_request = |body: &Value| {
+        let mut request = client
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, "jarvis-rs/0.1");
+        if let Some(authorization) = api_key_header(&cfg.api_key) {
+            request = request.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        if wants_opencode_session(&url) {
+            request = request.header("x-opencode-session", "jarvis-voice");
+        }
+        request.json(body)
+    };
     let request_started = Instant::now();
-    let response = match cancellable(interrupted, request.json(&body).send()).await {
+    let mut response = match cancellable(interrupted, make_request(&body).send()).await {
         Some(response) => response?,
         None => bail!("interrupted"),
     };
+    if !response.status().is_success()
+        && settings.forced_tool.is_some()
+        && matches!(response.status().as_u16(), 400 | 422)
+    {
+        if cfg.debug {
+            eprintln!(
+                "[{}] [llm] named tool_choice rejected ({}); retrying with auto",
+                config::log_timestamp(),
+                response.status()
+            );
+        }
+        body["tool_choice"] = json!("auto");
+        response = match cancellable(interrupted, make_request(&body).send()).await {
+            Some(response) => response?,
+            None => bail!("interrupted"),
+        };
+    }
 
     if !response.status().is_success() {
         let status = response.status();
@@ -1475,6 +2020,7 @@ async fn stream_once(
     let mut stream = response.bytes_stream();
     let mut pending: Vec<u8> = Vec::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut calls: BTreeMap<usize, Acc> = BTreeMap::new();
     let mut splitter = Splitter::new();
     let mut ttft_ms: Option<u64> = None;
@@ -1483,7 +2029,12 @@ async fn stream_once(
     let say_timed = |sentence: &str| {
         let _ = first_sentence_ms.get_or_init(|| round_started.elapsed().as_millis() as u64);
         let mut gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        gate.feed(sentence, settings.gate_claims, say);
+        gate.feed(
+            sentence,
+            settings.gate_claims,
+            settings.allow_negative_claims,
+            say,
+        );
     };
 
     while let Some(chunk) = match cancellable(interrupted, stream.next()).await {
@@ -1518,6 +2069,13 @@ async fn stream_once(
             let Some(delta) = choices.first().and_then(|c| c.get("delta")) else {
                 continue;
             };
+
+            if let Some(thought) = reasoning_delta(delta) {
+                if reasoning.chars().count() < 12_000 {
+                    reasoning.push_str(thought);
+                }
+                on_reasoning(thought);
+            }
 
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() && ttft_ms.is_none() {
@@ -1611,6 +2169,7 @@ async fn stream_once(
 
     Ok(StreamOutcome {
         content,
+        reasoning,
         calls,
         metrics: round_metrics,
         held,
@@ -1632,8 +2191,8 @@ mod tests {
     use super::{
         MAX_TOOL_ROUNDS, SentenceGate, Splitter, ToolMode, anthropic_messages,
         anthropic_request_body, api_key_header, compact_history, looks_like_action_request,
-        looks_like_unbacked_action_claim, parse_dsml_calls, request_body, round_mode, strip_dsml,
-        vision_body, wants_opencode_session,
+        looks_like_unbacked_action_claim, parse_dsml_calls, request_body, requested_tool_name,
+        round_mode, strip_dsml, vision_body, wants_opencode_session,
     };
 
     #[test]
@@ -1814,12 +2373,74 @@ mod tests {
             "Конечно, открываю YouTube.",
             "Сейчас открою YouTube.",
             "Ставлю на паузу.",
+            "Вызвал — инструмент отказал: путь вне разрешенных директорий.",
+            "Вызвал инструмент mcp__filesystem__read_text_file.",
+            "Такого файла нет — в Documents его не нашлось.",
+            "Ответ: файл не найден — ENOENT, такого пути в Documents нет.",
+            "Поиск по этой абракадабре ничего не дал — трека нет.",
+            "Не выйдет — этот файл вне разрешенной директории, доступ только к Documents.",
+            "Инструмент вернул ошибку доступа.",
+            "Запускаю его.",
+            "Запускаю EA Updater.",
+            "Такого приложения нет — open_app его не нашёл.",
+            "MCP filesystem отказал: файл не прочитан.",
+            "Вызвал — он не открыл ничего, а выдал список на выбор.",
         ] {
             assert!(
                 looks_like_unbacked_action_claim(claim),
                 "claim not detected: {claim}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_tool_requests_map_to_forced_tool_names() {
+        let available = vec![
+            "open_app".to_string(),
+            "run_command".to_string(),
+            "mcp__filesystem__read_text_file".to_string(),
+            "mcp__filesystem__list_allowed_directories".to_string(),
+            "mcp__spotify__search".to_string(),
+            "mcp__spotify__status".to_string(),
+            "mcp__spotify__play".to_string(),
+        ];
+        assert_eq!(
+            requested_tool_name(
+                "Вызови инструмент mcp__filesystem__read_text_file с path=\"x\"",
+                &available
+            )
+            .as_deref(),
+            Some("mcp__filesystem__read_text_file")
+        );
+        assert_eq!(
+            requested_tool_name(
+                "Прочитай через MCP filesystem файл C:\\Windows\\hosts",
+                &available
+            )
+            .as_deref(),
+            Some("mcp__filesystem__read_text_file")
+        );
+        assert_eq!(
+            requested_tool_name("Найди через MCP Spotify трек X", &available).as_deref(),
+            Some("mcp__spotify__search")
+        );
+        assert_eq!(
+            requested_tool_name("Проверь статус Spotify через MCP", &available).as_deref(),
+            Some("mcp__spotify__status")
+        );
+        assert_eq!(requested_tool_name("Открой блокнот", &available), None);
+        assert_eq!(
+            requested_tool_name("Не используй run_command для этого", &available),
+            None
+        );
+        assert_eq!(
+            requested_tool_name("Не используй MCP, прочитай файл вручную", &available),
+            None
+        );
+        assert_eq!(
+            requested_tool_name("Открой приложение ZyzzyxQwerty 987654", &available).as_deref(),
+            Some("open_app")
+        );
     }
 
     #[test]
@@ -1859,14 +2480,14 @@ mod tests {
         let said = std::cell::RefCell::new(Vec::new());
         let say = |part: &str| said.borrow_mut().push(part.to_string());
         let mut normal = SentenceGate::default();
-        normal.feed("Сегодня ясно.", true, &say);
+        normal.feed("Сегодня ясно.", true, false, &say);
         assert_eq!(said.into_inner(), ["Сегодня ясно."]);
 
         let said = std::cell::RefCell::new(Vec::new());
         let say = |part: &str| said.borrow_mut().push(part.to_string());
         let mut claim = SentenceGate::default();
-        claim.feed("Открыл YouTube.", true, &say);
-        claim.feed("Что-нибудь ещё?", true, &say);
+        claim.feed("Открыл YouTube.", true, false, &say);
+        claim.feed("Что-нибудь ещё?", true, false, &say);
         assert!(said.borrow().is_empty());
         assert_eq!(
             claim.finish().unwrap(),
@@ -1876,8 +2497,26 @@ mod tests {
         let said = std::cell::RefCell::new(Vec::new());
         let say = |part: &str| said.borrow_mut().push(part.to_string());
         let mut ungated = SentenceGate::default();
-        ungated.feed("Открыл YouTube.", false, &say);
+        ungated.feed("Открыл YouTube.", false, false, &say);
         assert_eq!(said.into_inner(), ["Открыл YouTube."]);
+
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut late = SentenceGate::default();
+        late.feed("Вот результат.", true, false, &say);
+        late.feed("Вызвал инструмент, файл не найден.", true, false, &say);
+        assert_eq!(said.into_inner(), ["Вот результат."]);
+        assert_eq!(
+            late.finish().unwrap(),
+            ["Вызвал инструмент, файл не найден."]
+        );
+
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |part: &str| said.borrow_mut().push(part.to_string());
+        let mut backed_failure = SentenceGate::default();
+        backed_failure.feed("Не нашёл приложение с таким именем.", true, true, &say);
+        assert_eq!(said.into_inner(), ["Не нашёл приложение с таким именем."]);
+        assert!(backed_failure.finish().is_none());
     }
 
     #[test]
@@ -2123,6 +2762,39 @@ mod tests {
         .await;
         setter.await.unwrap();
         assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn playback_commands_block_browser_tools() {
+        assert!(super::looks_like_playback_command("Включи Sample Track"));
+        assert!(super::looks_like_playback_command(
+            "А теперь включи обратно Sample Track этих"
+        ));
+        assert!(super::looks_like_playback_command("Поставь Sample Artist"));
+        assert!(!super::looks_like_playback_command(
+            "Включи новости за сегодня"
+        ));
+        assert!(!super::looks_like_playback_command(
+            "Расскажи про Sample Track"
+        ));
+        assert!(!super::looks_like_playback_command("Какая погода?"));
+    }
+
+    #[test]
+    fn reasoning_delta_reads_common_provider_fields() {
+        assert_eq!(
+            super::reasoning_delta(&json!({"reasoning_content": "step one"})),
+            Some("step one")
+        );
+        assert_eq!(
+            super::reasoning_delta(&json!({"reasoning": "step two"})),
+            Some("step two")
+        );
+        assert_eq!(
+            super::reasoning_delta(&json!({"thinking": "step three"})),
+            Some("step three")
+        );
+        assert_eq!(super::reasoning_delta(&json!({"content": "answer"})), None);
     }
 
     #[test]

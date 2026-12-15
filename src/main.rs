@@ -3,7 +3,7 @@ use std::time::Instant;
 use anyhow::Result;
 use jarvis_rs::config::{self, Config};
 use jarvis_rs::engine::{
-    self, AssistantState, EngineCommand, EngineEvent, JarvisEngine, TranscriptSource, TurnMetrics,
+    self, AssistantState, EngineCommand, EngineEvent, JarvisEngine, TurnMetrics,
 };
 use jarvis_rs::{audio, llm, mcp, stt, tools, tts, wake};
 
@@ -232,6 +232,7 @@ async fn ask_with_console_tools(
 ) -> Result<String> {
     let ignore = |_: &str| {};
     let ignore_delta = |_: &str| {};
+    let ignore_reasoning = |_: &str| {};
     let ignore_status = |_: &str, _: &str| {};
     let on_tool_started = |name: &str, detail: &str| {
         if detail.is_empty() {
@@ -249,6 +250,7 @@ async fn ask_with_console_tools(
     let callbacks = llm::TurnCallbacks {
         on_sentence: &ignore,
         on_delta: &ignore_delta,
+        on_reasoning: &ignore_reasoning,
         on_status: &ignore_status,
         on_tool_started: &on_tool_started,
         on_tool_finished: &on_tool_finished,
@@ -326,11 +328,13 @@ fn render_event(event: EngineEvent) {
         EngineEvent::Transcript { text, .. } => println!("Ты: {text}"),
         EngineEvent::AssistantSentence(_)
         | EngineEvent::AssistantDelta(_)
+        | EngineEvent::AssistantReasoningDelta(_)
         | EngineEvent::Status { .. }
         | EngineEvent::NowPlaying(_) => {}
         EngineEvent::TurnPerf(metrics) => println!("{}", perf_line(&metrics)),
         EngineEvent::AssistantReply {
             text,
+            reasoning: _,
             llm_ttft_ms,
             tts_first_ms,
             total_ms,
@@ -377,95 +381,7 @@ fn render_event(event: EngineEvent) {
 }
 
 fn perf_line(metrics: &TurnMetrics) -> String {
-    let origin = match metrics.origin {
-        TranscriptSource::Voice => "voice",
-        TranscriptSource::Text => "text",
-    };
-    let mut line = format!(
-        "[{}] [perf] {origin} total={}ms",
-        config::log_timestamp(),
-        metrics.total_ms
-    );
-    if let Some(first) = metrics.first_audio_from_turn_ms {
-        line.push_str(&format!(" first_audio={first}ms"));
-    }
-    if let Some(e2e) = metrics.voice_e2e_ms {
-        line.push_str(&format!(" voice_e2e={e2e}ms"));
-    }
-    if metrics.origin == TranscriptSource::Voice {
-        line.push_str(&format!(
-            " | vad speech={}ms tail={}ms | stt {} stt={}ms aliases={}ms",
-            metrics.vad_speech_ms,
-            metrics.vad_tail_ms,
-            if metrics.stt_engine.is_empty() {
-                "?"
-            } else {
-                &metrics.stt_engine
-            },
-            metrics.stt_ms,
-            metrics.aliases_ms
-        ));
-    }
-    if metrics.duck_ms > 0 || metrics.prompt_memory_ms > 0 {
-        line.push_str(&format!(
-            " | setup duck={}ms prompt_memory={}ms",
-            metrics.duck_ms, metrics.prompt_memory_ms
-        ));
-    }
-    if !metrics.llm_rounds.is_empty() {
-        let rounds = metrics
-            .llm_rounds
-            .iter()
-            .map(|round| {
-                format!(
-                    "r{}(ttft={}ms, first={}, total={}ms)",
-                    round.round,
-                    round.ttft_ms,
-                    round
-                        .first_sentence_ms
-                        .map(|ms| format!("{ms}ms"))
-                        .unwrap_or_else(|| "-".to_string()),
-                    round.total_ms
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        line.push_str(&format!(" | llm {rounds}"));
-    }
-    if !metrics.tools.is_empty() {
-        let tools = metrics
-            .tools
-            .iter()
-            .map(|tool| match (tool.capture_ms, tool.vision_http_ms) {
-                (Some(capture), Some(http)) => format!(
-                    "{}={}ms(capture={}ms, vision_http={}ms)",
-                    tool.name, tool.duration_ms, capture, http
-                ),
-                _ => format!("{}={}ms", tool.name, tool.duration_ms),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        line.push_str(&format!(" | tools {tools}"));
-    }
-    if let Some(engine) = &metrics.tts_engine {
-        line.push_str(&format!(" | tts {engine}"));
-        if let Some(synth) = metrics.tts_synth_first_ms {
-            line.push_str(&format!(" synth_first={synth}ms"));
-        }
-        if let Some(lag) = metrics.tts_playback_lag_ms {
-            line.push_str(&format!(" playback_lag={lag}ms"));
-        }
-        if !metrics.tts_utterances.is_empty() {
-            let per_sentence = metrics
-                .tts_utterances
-                .iter()
-                .map(|utterance| format!("{}/{}ms", utterance.engine, utterance.synth_ms))
-                .collect::<Vec<_>>()
-                .join(", ");
-            line.push_str(&format!(" utterances=[{per_sentence}]"));
-        }
-    }
-    line
+    metrics.perf_line()
 }
 
 fn stt_label(cfg: &Config) -> &'static str {

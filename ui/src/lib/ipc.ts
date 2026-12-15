@@ -141,6 +141,7 @@ export interface TranscriptEntry {
   sources?: SourceLink[];
   attachments?: string[];
   trace?: string[];
+  reasoning?: string;
 }
 
 export interface SourceLink {
@@ -205,6 +206,36 @@ export interface PcSummary {
 export interface ConnectedService {
   name: string;
   enabled: boolean;
+  command?: string;
+  args?: string[];
+}
+
+export interface McpServiceInput {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export interface McpInstallSpec {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export interface McpCatalogEntry {
+  id: string;
+  suggestedName: string;
+  name: string;
+  description: string;
+  repo: string;
+  url: string;
+  category: string;
+  stars: number;
+  source: string;
+  catalogUrl: string;
+  install?: McpInstallSpec;
+  installNote?: string;
 }
 
 export interface ApiKeyStatus {
@@ -224,6 +255,16 @@ export interface ModelStatus {
   size_bytes: number;
   total_bytes: number;
   path: string;
+}
+
+export interface ProviderModelList {
+  provider: string;
+  label: string;
+  configured: boolean;
+  key_source: string;
+  base_url: string;
+  models: string[];
+  error?: string | null;
 }
 
 export interface DownloadProgress {
@@ -541,6 +582,18 @@ export async function setServiceEnabled(name: string, enabled: boolean): Promise
   await invoke("set_service_enabled", { name, enabled });
 }
 
+export async function addMcpService(input: McpServiceInput): Promise<void> {
+  await invoke("add_mcp_service", { input });
+}
+
+export async function removeMcpService(name: string): Promise<void> {
+  await invoke("remove_mcp_service", { name });
+}
+
+export async function searchMcpCatalog(query: string): Promise<McpCatalogEntry[]> {
+  return invoke<McpCatalogEntry[]>("search_mcp_catalog", { query });
+}
+
 export async function listApiKeys(): Promise<ApiKeyStatus[]> {
   return invoke<ApiKeyStatus[]>("list_api_keys");
 }
@@ -559,6 +612,16 @@ export async function saveSettings(settings: JarvisSettings): Promise<JarvisSett
 
 export async function listModels(): Promise<ModelStatus[]> {
   return invoke<ModelStatus[]>("list_models");
+}
+
+export async function listProviderModels(
+  provider?: string,
+  baseUrl?: string,
+): Promise<ProviderModelList[]> {
+  return invoke<ProviderModelList[]>("list_provider_models", {
+    provider: provider ?? null,
+    baseUrl: baseUrl ?? null,
+  });
 }
 
 export async function downloadModel(id: string): Promise<void> {
@@ -589,8 +652,24 @@ export async function windowMinimize(): Promise<void> {
   await invoke("window_minimize");
 }
 
-export async function windowToggleMaximize(): Promise<void> {
-  await invoke("window_toggle_maximize");
+export async function windowToggleMaximize(): Promise<boolean> {
+  return invoke<boolean>("window_toggle_maximize");
+}
+
+export async function isWindowMaximized(): Promise<boolean> {
+  try {
+    return await invoke<boolean>("is_main_maximized");
+  } catch {
+    try {
+      return await getCurrentWindow().isMaximized();
+    } catch {
+      return false;
+    }
+  }
+}
+
+export function listenWindowResized(handler: () => void): Promise<UnlistenFn> {
+  return getCurrentWindow().onResized(() => handler());
 }
 
 export async function windowHide(): Promise<void> {

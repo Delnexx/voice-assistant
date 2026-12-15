@@ -25,20 +25,20 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    MONITORINFOF_PRIMARY, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+    MONITORINFOF_PRIMARY, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppSource {
     Configured,
+    PcMap,
     Registry,
     StartMenu,
 }
@@ -47,6 +47,7 @@ impl AppSource {
     pub fn label(self) -> &'static str {
         match self {
             AppSource::Configured => "apps.json",
+            AppSource::PcMap => "pc_map.json",
             AppSource::Registry => "реестр",
             AppSource::StartMenu => "меню Пуск",
         }
@@ -264,8 +265,34 @@ fn publish_pc_map(map: PcMap) {
     }
 }
 
+fn sanitize_path_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = trimmed.trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn parse_pc_map(raw: &str) -> Result<PcMap, serde_json::Error> {
-    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+    let mut map: PcMap = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    // Generated pc_map.json can contain NUL bytes or accidentally nested
+    // quotes in paths. Drop impossible entries instead of letting them shadow
+    // a healthy discovered application, and unquote valid targets.
+    map.apps = map
+        .apps
+        .into_iter()
+        .filter_map(|(name, target)| sanitize_path_entry(&target).map(|target| (name, target)))
+        .collect();
+    map.folders = map
+        .folders
+        .into_iter()
+        .filter_map(|(name, path)| sanitize_path_entry(&path).map(|path| (name, path)))
+        .collect();
+    Ok(map)
 }
 
 fn playlist_hints_from_text(text: &str) -> Vec<String> {
@@ -604,12 +631,18 @@ pub fn fuzzy_name_score(query: &str, candidate: &str) -> Option<u32> {
     if !query_key.is_empty() && query_key == candidate_key {
         return Some(12);
     }
-    if query_key.chars().count() >= 3
+    let query_key_len = query_key.chars().count();
+    let candidate_key_len = candidate_key.chars().count();
+    if query_key_len >= 3
+        && candidate_key_len >= 3
         && (candidate_key.contains(&query_key) || query_key.contains(&candidate_key))
+        && query_key_len.min(candidate_key_len) * 5 >= query_key_len.max(candidate_key_len) * 3
     {
         return Some(35);
     }
-    if candidate_latin.starts_with(&query_latin) || query_latin.contains(&candidate_latin) {
+    if (!candidate_latin.is_empty() && query_latin.starts_with(&candidate_latin))
+        || (!query_latin.is_empty() && query_latin.contains(&candidate_latin))
+    {
         return Some(50);
     }
     if query_latin.chars().count() >= 3 {
@@ -627,7 +660,7 @@ pub fn fuzzy_name_score(query: &str, candidate: &str) -> Option<u32> {
 const APP_ALIASES: &[(&str, &str)] = &[
     ("блокнот", "notepad"),
     ("проводник", "explorer"),
-    ("калькулятор", "calc"),
+    ("калькулятор", "calculator"),
     ("диспетчер задач", "taskmgr"),
     ("телеграм", "telegram"),
     ("телеграмма", "telegram"),
@@ -640,6 +673,7 @@ const APP_ALIASES: &[(&str, &str)] = &[
     ("спотифаем", "spotify"),
     ("терминал", "windows terminal"),
     ("wt", "windows terminal"),
+    ("powershell", "windows powershell"),
 ];
 
 fn app_query_variants(query: &str) -> Vec<String> {
@@ -693,7 +727,7 @@ fn app_score(query: &str, candidate: &str) -> Option<u32> {
     None
 }
 
-fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<AppEntry> {
+fn rank_apps_scored(query: &str, apps: &[AppEntry]) -> Vec<(u32, AppEntry)> {
     let variants = app_query_variants(query);
     let mut scored: Vec<(u32, usize, AppEntry)> = apps
         .iter()
@@ -713,17 +747,32 @@ fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<AppEntry> {
             .then(a.1.cmp(&b.1))
             .then(a.2.name.cmp(&b.2.name))
     });
-    scored.into_iter().map(|(_, _, app)| app).collect()
+    scored
+        .into_iter()
+        .map(|(score, _, app)| (score, app))
+        .collect()
+}
+
+#[cfg(test)]
+fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<AppEntry> {
+    rank_apps_scored(query, apps)
+        .into_iter()
+        .map(|(_, app)| app)
+        .collect()
 }
 
 fn dedup_entries(entries: Vec<AppEntry>) -> Vec<AppEntry> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for entry in entries {
+    for mut entry in entries {
         let key = normalize_app_name(&entry.name);
+        let Some(target) = sanitize_path_entry(&entry.target) else {
+            continue;
+        };
         if key.is_empty() || !seen.insert(key) {
             continue;
         }
+        entry.target = target;
         out.push(entry);
         if out.len() >= 1_500 {
             break;
@@ -931,7 +980,7 @@ pub async fn open_app(query: &str, configured: Vec<AppEntry>) -> Result<String> 
         return Ok(list_apps(&apps));
     }
 
-    let ranked = rank_apps(&query, &apps);
+    let ranked = rank_apps_scored(&query, &apps);
     if ranked.is_empty() {
         return Ok(no_match_message(&query, &apps));
     }
@@ -939,15 +988,17 @@ pub async fn open_app(query: &str, configured: Vec<AppEntry>) -> Result<String> 
     let variants = app_query_variants(&query);
     let exact_matches: Vec<&AppEntry> = ranked
         .iter()
-        .filter(|app| {
+        .filter(|(_, app)| {
             let name = normalize_app_name(&app.name);
             name == exact || variants.contains(&name)
         })
+        .map(|(_, app)| app)
         .collect();
+    const AUTO_LAUNCH_MAX_SCORE: u32 = 60;
     let chosen = if exact_matches.len() == 1 {
         Some(exact_matches[0].clone())
-    } else if ranked.len() == 1 {
-        Some(ranked[0].clone())
+    } else if ranked.len() == 1 && ranked[0].0 <= AUTO_LAUNCH_MAX_SCORE {
+        Some(ranked[0].1.clone())
     } else {
         None
     };
@@ -961,7 +1012,11 @@ pub async fn open_app(query: &str, configured: Vec<AppEntry>) -> Result<String> 
         ));
     }
 
-    let mut names: Vec<String> = ranked.iter().take(8).map(|app| app.name.clone()).collect();
+    let mut names: Vec<String> = ranked
+        .iter()
+        .take(8)
+        .map(|(_, app)| app.name.clone())
+        .collect();
     names.dedup();
     Ok(format!(
         "Уточни, какое приложение открыть: {}",
@@ -969,13 +1024,127 @@ pub async fn open_app(query: &str, configured: Vec<AppEntry>) -> Result<String> 
     ))
 }
 
-async fn launch(app: &AppEntry) -> Result<()> {
-    let mut command = tokio::process::Command::new("cmd");
-    command.args(["/C", "start", "", app.target.as_str()]);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    command.spawn().context("failed to start process")?;
+fn shell_execute_error(code: isize) -> String {
+    match code {
+        0 => "недостаточно памяти".to_string(),
+        2 => "файл не найден".to_string(),
+        3 => "путь не найден".to_string(),
+        5 => "доступ запрещён".to_string(),
+        26 => "ошибка общего доступа".to_string(),
+        27 => "неполная ассоциация файла".to_string(),
+        28..=31 => "ошибка DDE".to_string(),
+        32 => "библиотека DLL не найдена".to_string(),
+        other => format!("код ShellExecute={other}"),
+    }
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &str, params: Option<&str>) -> Result<()> {
+    let wide: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let params_wide: Option<Vec<u16>> = params
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.encode_utf16().chain(Some(0)).collect());
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(wide.as_ptr()),
+            params_wide
+                .as_deref()
+                .map_or(PCWSTR::null(), |params| PCWSTR(params.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        bail!("{}", shell_execute_error(code));
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn shell_execute_open(target: &str, _params: Option<&str>) -> Result<()> {
+    std::process::Command::new(target)
+        .spawn()
+        .with_context(|| format!("не удалось запустить {target}"))?;
+    Ok(())
+}
+
+async fn launch(app: &AppEntry) -> Result<()> {
+    launch_with_params(app, None).await
+}
+
+async fn launch_with_params(app: &AppEntry, params: Option<&str>) -> Result<()> {
+    let target = sanitize_path_entry(&app.target)
+        .ok_or_else(|| anyhow!("некорректная цель запуска для «{}»", app.name))?;
+    let name = app.name.clone();
+    let params = params.map(str::to_string);
+    tokio::task::spawn_blocking(move || shell_execute_open(&target, params.as_deref()))
+        .await
+        .map_err(|err| anyhow!("launch task: {err}"))?
+        .with_context(|| format!("не удалось открыть «{name}»"))
+}
+
+pub async fn open_external_url(url: &str) -> Result<()> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        bail!("URL must start with http:// or https://");
+    }
+    let target = url.to_string();
+    tokio::task::spawn_blocking(move || shell_execute_open(&target, None))
+        .await
+        .map_err(|err| anyhow!("open URL task: {err}"))??;
+    Ok(())
+}
+
+pub async fn open_external_url_in_browser(
+    browser: &str,
+    url: &str,
+    configured: Vec<AppEntry>,
+) -> Result<String> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        bail!("URL must start with http:// or https://");
+    }
+    let browser = browser.trim();
+    if browser.is_empty() {
+        open_external_url(url).await?;
+        return Ok(format!("Открыл {url}"));
+    }
+    let query = browser.to_string();
+    let apps = tokio::task::spawn_blocking(move || discover_all(configured))
+        .await
+        .map_err(|err| anyhow!("app discovery task: {err}"))?;
+    let ranked: Vec<(u32, AppEntry)> = rank_apps_scored(&query, &apps)
+        .into_iter()
+        .filter(|(_, app)| {
+            let target = app.target.trim().to_lowercase();
+            !(target.starts_with("http://") || target.starts_with("https://"))
+        })
+        .collect();
+    const AUTO_LAUNCH_MAX_SCORE: u32 = 60;
+    let Some((score, app)) = ranked.first().cloned() else {
+        bail!("Не нашёл браузер «{browser}» в системе");
+    };
+    if score > AUTO_LAUNCH_MAX_SCORE {
+        let names: Vec<String> = ranked
+            .iter()
+            .take(5)
+            .map(|(_, app)| app.name.clone())
+            .collect();
+        bail!(
+            "Не нашёл браузер «{browser}». Возможные варианты: {}",
+            names.join(", ")
+        );
+    }
+    launch_with_params(&app, Some(url)).await?;
+    Ok(format!(
+        "Открыл {url} в {} (источник: {}).",
+        app.name,
+        app.source.label()
+    ))
 }
 
 // ---- windows ----------------------------------------------------------
@@ -1923,6 +2092,45 @@ mod tests {
         assert!(fuzzy_name_score("роуд треп", "Road Trip").is_some());
         assert!(fuzzy_name_score("роут трип", "Road Trip").is_some());
         assert!(fuzzy_name_score("случайный набор", "Road Trip").is_none());
+        assert!(fuzzy_name_score("абракадабрасуперапп 999", "EA").is_none());
+        assert!(fuzzy_name_score("абракадабрасуперапп 999", "Hex").is_none());
+    }
+
+    #[test]
+    fn calculator_alias_resolves_configured_entry_and_junk_query_is_empty() {
+        let apps = vec![
+            app("calculator", "calc.exe", AppSource::Configured),
+            app("EA", "ea.exe", AppSource::StartMenu),
+            app("Hex", "hex.exe", AppSource::StartMenu),
+            app("code", "code.exe", AppSource::StartMenu),
+            app(
+                "Windows PowerShell",
+                "C:\\PowerShell.lnk",
+                AppSource::StartMenu,
+            ),
+        ];
+        assert_eq!(rank_apps("калькулятор", &apps)[0].name, "calculator");
+        assert_eq!(rank_apps("powershell", &apps)[0].name, "Windows PowerShell");
+        assert!(rank_apps("АбракадабраСуперапп 999", &apps).is_empty());
+        assert_eq!(AppSource::PcMap.label(), "pc_map.json");
+    }
+
+    #[test]
+    fn pc_map_drops_invalid_targets_and_unquotes_paths() {
+        let map = parse_pc_map(
+            r#"{"apps":{
+                "broken":"C:\\Windows\\\u0000powershell.exe",
+                "quoted":"\"C:\\Apps\\MediaPlayer\\mediaplayer.exe\"",
+                "empty":"   "
+            }}"#,
+        )
+        .unwrap();
+        assert!(!map.apps.contains_key("broken"));
+        assert!(!map.apps.contains_key("empty"));
+        assert_eq!(
+            map.apps.get("quoted").map(String::as_str),
+            Some(r"C:\Apps\MediaPlayer\mediaplayer.exe")
+        );
     }
 
     #[test]

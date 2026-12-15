@@ -25,7 +25,7 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       className={`segmented ${wide ? "is-wide" : ""}`}
-      role="tablist"
+      role="radiogroup"
       aria-label={ariaLabel}
       style={
         {
@@ -41,8 +41,8 @@ export function SegmentedControl<T extends string>({
           <button
             key={option.value}
             type="button"
-            role="tab"
-            aria-selected={selected}
+            role="radio"
+            aria-checked={selected}
             className={`segmented-item ${selected ? "is-selected" : ""}`}
             onClick={() => onChange(option.value)}
           >

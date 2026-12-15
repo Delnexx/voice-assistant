@@ -33,6 +33,7 @@ interface DialogueViewProps {
   activity: ToolActivity | null;
   liveSources: SourceLink[];
   liveTrace: string[];
+  liveReasoning: string;
   streamingReply: string;
   suspended: boolean;
   muted: boolean;
@@ -113,6 +114,17 @@ function readAttachmentFile(file: File): Promise<ChatAttachmentInput | null> {
   });
 }
 
+function ReasoningPanel({ text, live = false }: { text?: string; live?: boolean }) {
+  const value = (text ?? "").trim();
+  if (!value) return null;
+  return (
+    <details className={`answer-reasoning${live ? " is-live" : ""}`} open>
+      <summary>{live ? "Размышляю…" : "Размышления"}</summary>
+      <div className="reasoning-text">{value}</div>
+    </details>
+  );
+}
+
 function SearchTracePanel({
   sources = [],
   trace = [],
@@ -127,7 +139,11 @@ function SearchTracePanel({
   return (
     <details className={live ? "search-live" : "answer-search"} open>
       <summary>
-        {live ? "Ход поиска" : "Поиск и источники"}
+        {sources.length > 0
+          ? live
+            ? "Ход поиска"
+            : "Поиск и источники"
+          : "Ход ответа"}
         {sources.length > 0 ? ` · ${sources.length}` : ""}
       </summary>
       {steps.length > 0 && (
@@ -170,6 +186,7 @@ export default function DialogueView({
   activity,
   liveSources,
   liveTrace,
+  liveReasoning,
   streamingReply,
   suspended,
   muted,
@@ -264,7 +281,7 @@ export default function DialogueView({
     event.preventDefault();
     if (!input.trim() && attachments.length === 0) return;
     onSubmit(attachments);
-    setAttachments([]);
+    if (!busy) setAttachments([]);
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLFormElement>) => {
@@ -434,6 +451,9 @@ export default function DialogueView({
                         </div>
                       )}
                     </div>
+                    {!user && !system && (entry.reasoning?.trim()?.length ?? 0) > 0 && (
+                      <ReasoningPanel text={entry.reasoning} />
+                    )}
                     {!user &&
                       !system &&
                       ((entry.sources?.length ?? 0) > 0 ||
@@ -466,6 +486,7 @@ export default function DialogueView({
                     {streamingReply}
                     <span className="draft-caret" aria-hidden="true" />
                   </div>
+                  <ReasoningPanel text={liveReasoning} live />
                   <SearchTracePanel
                     sources={liveSources}
                     trace={liveTrace}
@@ -495,6 +516,7 @@ export default function DialogueView({
                       пока нет.
                     </p>
                   )}
+                  <ReasoningPanel text={liveReasoning} live />
                   <SearchTracePanel
                     sources={liveSources}
                     trace={liveTrace}
@@ -592,8 +614,9 @@ export default function DialogueView({
             type="submit"
             className="input-action send"
             disabled={!input.trim() && attachments.length === 0}
+            aria-disabled={busy || undefined}
             aria-label="Отправить"
-            title="Отправить"
+            title={busy ? "Дождитесь ответа или прервите его" : "Отправить"}
           >
             <Icon name="send" className="h-[17px] w-[17px]" />
           </button>

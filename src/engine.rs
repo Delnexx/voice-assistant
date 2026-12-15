@@ -68,6 +68,100 @@ pub struct TurnMetrics {
     pub voice_e2e_ms: Option<u64>,
 }
 
+impl TurnMetrics {
+    pub fn perf_line(&self) -> String {
+        let origin = match self.origin {
+            TranscriptSource::Voice => "voice",
+            TranscriptSource::Text => "text",
+        };
+        let mut line = format!(
+            "[{}] [perf] {origin} total={}ms",
+            crate::config::log_timestamp(),
+            self.total_ms
+        );
+        if let Some(first) = self.first_audio_from_turn_ms {
+            line.push_str(&format!(" first_audio={first}ms"));
+        }
+        if let Some(e2e) = self.voice_e2e_ms {
+            line.push_str(&format!(" voice_e2e={e2e}ms"));
+        }
+        if self.origin == TranscriptSource::Voice {
+            line.push_str(&format!(
+                " | vad speech={}ms tail={}ms | stt {} stt={}ms aliases={}ms",
+                self.vad_speech_ms,
+                self.vad_tail_ms,
+                if self.stt_engine.is_empty() {
+                    "?"
+                } else {
+                    &self.stt_engine
+                },
+                self.stt_ms,
+                self.aliases_ms
+            ));
+        }
+        if self.duck_ms > 0 || self.prompt_memory_ms > 0 {
+            line.push_str(&format!(
+                " | setup duck={}ms prompt_memory={}ms",
+                self.duck_ms, self.prompt_memory_ms
+            ));
+        }
+        if !self.llm_rounds.is_empty() {
+            let rounds = self
+                .llm_rounds
+                .iter()
+                .map(|round| {
+                    format!(
+                        "r{}(ttft={}ms, first={}, total={}ms)",
+                        round.round,
+                        round.ttft_ms,
+                        round
+                            .first_sentence_ms
+                            .map(|ms| format!("{ms}ms"))
+                            .unwrap_or_else(|| "-".to_string()),
+                        round.total_ms
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            line.push_str(&format!(" | llm {rounds}"));
+        }
+        if !self.tools.is_empty() {
+            let tools = self
+                .tools
+                .iter()
+                .map(|tool| match (tool.capture_ms, tool.vision_http_ms) {
+                    (Some(capture), Some(http)) => format!(
+                        "{}={}ms(capture={}ms, vision_http={}ms)",
+                        tool.name, tool.duration_ms, capture, http
+                    ),
+                    _ => format!("{}={}ms", tool.name, tool.duration_ms),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            line.push_str(&format!(" | tools {tools}"));
+        }
+        if let Some(engine) = &self.tts_engine {
+            line.push_str(&format!(" | tts {engine}"));
+            if let Some(synth) = self.tts_synth_first_ms {
+                line.push_str(&format!(" synth_first={synth}ms"));
+            }
+            if let Some(lag) = self.tts_playback_lag_ms {
+                line.push_str(&format!(" playback_lag={lag}ms"));
+            }
+            if !self.tts_utterances.is_empty() {
+                let per_sentence = self
+                    .tts_utterances
+                    .iter()
+                    .map(|utterance| format!("{}/{}ms", utterance.engine, utterance.synth_ms))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                line.push_str(&format!(" utterances=[{per_sentence}]"));
+            }
+        }
+        line
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSummary {
     pub app_id: String,
@@ -107,8 +201,12 @@ pub enum EngineEvent {
     /// Raw answer text delta for immediate UI rendering while the model and
     /// TTS are still working.
     AssistantDelta(String),
+    /// Streaming model reasoning/thinking text (never spoken).
+    AssistantReasoningDelta(String),
     AssistantReply {
         text: String,
+        #[serde(default)]
+        reasoning: String,
         llm_ttft_ms: u64,
         tts_first_ms: u64,
         total_ms: u64,
@@ -484,6 +582,7 @@ pub struct JarvisEngine {
     last_tts_volume: f32,
     wait_token: u64,
     reset_history_pending: bool,
+    recent_spoken: String,
 }
 
 impl JarvisEngine {
@@ -527,6 +626,7 @@ impl JarvisEngine {
             last_tts_volume: crate::tts::global_volume(),
             wait_token: 0,
             reset_history_pending: false,
+            recent_spoken: String::new(),
         };
 
         let join = tokio::spawn(async move { engine.run(command_rx).await });
@@ -933,19 +1033,17 @@ impl JarvisEngine {
                     }
                     self.tts.interrupt();
                     self.set_state(AssistantState::Muted);
-                } else {
+                } else if self.busy(active, tts_wait) {
                     self.resume_wake();
-                    if self.busy(active, tts_wait) {
-                        self.set_state(
-                            if active.as_ref().is_some_and(|turn| turn.outcome.is_some()) {
-                                AssistantState::Speaking
-                            } else {
-                                AssistantState::Thinking
-                            },
-                        );
-                    } else {
-                        return CommandOutcome::Continue(Some(self.next_idle_work(false).await));
-                    }
+                    self.set_state(
+                        if active.as_ref().is_some_and(|turn| turn.outcome.is_some()) {
+                            AssistantState::Speaking
+                        } else {
+                            AssistantState::Thinking
+                        },
+                    );
+                } else {
+                    return CommandOutcome::Continue(Some(self.next_idle_work(false).await));
                 }
                 CommandOutcome::Continue(None)
             }
@@ -955,6 +1053,15 @@ impl JarvisEngine {
 
     fn busy(&self, active: &Option<ActiveTurn>, tts_wait: &Option<TtsWait>) -> bool {
         active.is_some() || tts_wait.is_some()
+    }
+
+    fn remember_spoken(&mut self, sentence: &str) {
+        self.recent_spoken.push_str(sentence);
+        self.recent_spoken.push(' ');
+        let len = self.recent_spoken.chars().count();
+        if len > 1200 {
+            self.recent_spoken = self.recent_spoken.chars().skip(len - 1200).collect();
+        }
     }
 
     fn request_interrupt(&self, active: &mut Option<ActiveTurn>) {
@@ -1092,6 +1199,7 @@ impl JarvisEngine {
             let tool_started_events = self.events.clone();
             let tool_finished_events = self.events.clone();
             let delta_events = self.events.clone();
+            let reasoning_events = self.events.clone();
             let status_events = self.events.clone();
             let on_sentence = move |sentence: &str| {
                 let _ = sentence_tx.send(TurnSignal::Sentence(sentence.to_string()));
@@ -1099,6 +1207,12 @@ impl JarvisEngine {
             let on_delta = move |delta: &str| {
                 if !delta.is_empty() {
                     let _ = delta_events.send(EngineEvent::AssistantDelta(delta.to_string()));
+                }
+            };
+            let on_reasoning = move |delta: &str| {
+                if !delta.is_empty() {
+                    let _ = reasoning_events
+                        .send(EngineEvent::AssistantReasoningDelta(delta.to_string()));
                 }
             };
             let on_status = move |label: &str, detail: &str| {
@@ -1138,6 +1252,7 @@ impl JarvisEngine {
                 let callbacks = TurnCallbacks {
                     on_sentence: &on_sentence,
                     on_delta: &on_delta,
+                    on_reasoning: &on_reasoning,
                     on_status: &on_status,
                     on_tool_started: &on_tool_started,
                     on_tool_finished: &on_tool_finished,
@@ -1238,6 +1353,7 @@ impl JarvisEngine {
             .map(|result| result.metrics.clone())
             .unwrap_or_default();
         let media_started = llm_metrics.started_media;
+        let reply_reasoning = llm_metrics.reasoning.clone();
 
         let origin = turn.origin.transcript_source();
         let vad_speech_ms = wake.as_ref().map(|w| w.vad_speech_ms).unwrap_or_default();
@@ -1307,6 +1423,7 @@ impl JarvisEngine {
             .unwrap_or(total);
         self.emit(EngineEvent::AssistantReply {
             text: reply_text,
+            reasoning: reply_reasoning,
             llm_ttft_ms: llm_ttft.as_millis() as u64,
             tts_first_ms: tts_first.as_millis() as u64,
             total_ms: total.as_millis() as u64,
@@ -1367,6 +1484,7 @@ impl JarvisEngine {
         };
         let first = !turn.spoke_any;
         if speak && allowed {
+            self.remember_spoken(&sentence);
             self.tts.say_with_generation(&sentence, generation);
             turn.spoke_any = true;
             if first {
@@ -1400,7 +1518,15 @@ impl JarvisEngine {
                 self.set_state(AssistantState::Listening);
             }
             BargeSignal::Command(text, wake) => {
-                if is_stop_phrase(&text) {
+                if is_self_echo_command(&text, &self.recent_spoken) {
+                    if self.cfg.debug {
+                        eprintln!(
+                            "[{}] [barge] ignored self-echo: {text}",
+                            crate::config::log_timestamp()
+                        );
+                    }
+                    self.listen_after_turn = false;
+                } else if is_stop_phrase(&text) {
                     self.listen_after_turn = false;
                 } else {
                     self.queued_turns.push_back(QueuedTurn {
@@ -1601,6 +1727,21 @@ impl JarvisEngine {
                 }
                 WakeEvent::Command(text) => {
                     if text.trim().is_empty() {
+                        continue;
+                    }
+                    if self.realtime_barge_pending
+                        && is_self_echo_command(&text, &self.recent_spoken)
+                    {
+                        if self.cfg.debug {
+                            eprintln!(
+                                "[{}] [barge] ignored self-echo: {text}",
+                                crate::config::log_timestamp()
+                            );
+                        }
+                        self.realtime_barge_pending = false;
+                        self.listen_after_turn = false;
+                        self.set_state(AssistantState::Idle);
+                        self.resume_wake();
                         continue;
                     }
                     if self.realtime_barge_pending {
@@ -1959,6 +2100,40 @@ fn voice_e2e_ms(
     first_audio_ms.map(|ms| vad_tail_ms + stt_ms + ms)
 }
 
+fn normalized_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_self_echo_command(heard: &str, spoken: &str) -> bool {
+    let heard_words = normalized_words(heard);
+    let spoken_words = normalized_words(spoken);
+    if heard_words.is_empty() || spoken_words.is_empty() {
+        return false;
+    }
+    let heard_text = heard_words.join(" ");
+    let spoken_text = spoken_words.join(" ");
+    if heard_text.chars().count() >= 3
+        && (spoken_text.contains(&heard_text) || heard_text.contains(&spoken_text))
+    {
+        return true;
+    }
+    if heard_words.len() < 2 {
+        return false;
+    }
+    let overlap = heard_words
+        .iter()
+        .filter(|word| spoken_words.contains(word))
+        .count();
+    overlap * 100 >= heard_words.len() * 60
+}
+
 fn is_stop_phrase(text: &str) -> bool {
     let normalized = text
         .to_lowercase()
@@ -1966,21 +2141,37 @@ fn is_stop_phrase(text: &str) -> bool {
         .chars()
         .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
         .collect::<String>();
-    let first = normalized.split_whitespace().next().unwrap_or("");
-    matches!(
-        first,
-        "стоп"
-            | "стой"
-            | "хватит"
-            | "замолчи"
-            | "тихо"
-            | "отмена"
-            | "перестань"
-            | "stop"
-            | "shut"
-            | "quiet"
-            | "enough"
-    )
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 5 {
+        return false;
+    }
+    let is_stop = |token: &str| {
+        matches!(
+            token,
+            "стоп"
+                | "стой"
+                | "хватит"
+                | "замолчи"
+                | "заткнись"
+                | "тихо"
+                | "отмена"
+                | "перестань"
+                | "stop"
+                | "shut"
+                | "quiet"
+                | "enough"
+        )
+    };
+    let is_polite = |token: &str| {
+        matches!(
+            token,
+            "пожалуйста" | "please" | "уже" | "now" | "прямо" | "сейчас"
+        )
+    };
+    if is_stop(tokens[0]) || is_stop(tokens[tokens.len() - 1]) {
+        return true;
+    }
+    tokens.len() >= 2 && is_stop(tokens[1]) && tokens[2..].iter().all(|token| is_polite(token))
 }
 
 /// Ask one question without voice, wake word, reminders, or UI events.
@@ -2358,8 +2549,14 @@ mod tests {
         assert_eq!(value["type"], "transcript");
         assert_eq!(value["data"]["source"], "voice");
 
+        let reasoning_delta = EngineEvent::AssistantReasoningDelta("step".to_string());
+        let value = serde_json::to_value(&reasoning_delta).unwrap();
+        assert_eq!(value["type"], "assistant_reasoning_delta");
+        assert_eq!(value["data"], "step");
+
         let reply = EngineEvent::AssistantReply {
             text: "done".to_string(),
+            reasoning: "think".to_string(),
             llm_ttft_ms: 10,
             tts_first_ms: 20,
             total_ms: 30,
@@ -2368,6 +2565,7 @@ mod tests {
         let value = serde_json::to_value(&reply).unwrap();
         assert_eq!(value["type"], "assistant_reply");
         assert_eq!(value["data"]["total_ms"], 30);
+        assert_eq!(value["data"]["reasoning"], "think");
 
         let now = EngineEvent::NowPlaying(None);
         let value = serde_json::to_value(&now).unwrap();
@@ -2604,7 +2802,22 @@ mod tests {
         assert!(is_stop_phrase("стоп"));
         assert!(is_stop_phrase("Stop, please"));
         assert!(is_stop_phrase("хватит"));
+        assert!(is_stop_phrase("Javier Stop."));
+        assert!(is_stop_phrase("Джарвис, стоп"));
+        assert!(is_stop_phrase("Javier stop please"));
         assert!(!is_stop_phrase("включи музыку"));
+        assert!(!is_stop_phrase("включи стоп-кран"));
+        assert!(!is_stop_phrase("останови музыку"));
+    }
+
+    #[test]
+    fn self_echo_commands_are_rejected() {
+        let spoken = "Всё норм. Норм, значит норм.";
+        assert!(is_self_echo_command("Всё норм.", spoken));
+        assert!(is_self_echo_command("Норм, значит норм.", spoken));
+        assert!(is_self_echo_command("норм", spoken));
+        assert!(!is_self_echo_command("Джарвис, скажи который час", spoken));
+        assert!(!is_self_echo_command("", spoken));
     }
 
     #[test]

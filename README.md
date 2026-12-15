@@ -95,7 +95,10 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   `BARGE_SPEECH_TRIGGER_MS` of post-AEC speech, TTS stops and the same
   segmenter keeps collecting the full phrase. A loopback device error or
   output-device switch immediately falls back to classic gating, then reopens
-  loopback with a 0.5-2 s backoff. A short post-reply echo guard ignores
+  loopback with a 0.5-2 s backoff. If the selected microphone is itself a
+  render loopback (`CABLE Output` paired with `CABLE Input`, Stereo Mix, or a
+  device exposing a Loopback endpoint), live barge-in stays in classic mode so
+  JARVIS cannot answer its own TTS. A short post-reply echo guard ignores
   trailing speaker reverb, and `BARGE_IN_MIN_RMS` raises the RMS gate while
   JARVIS is speaking.
 - **Keyboard controls** — `Enter` arms the command listening window without the
@@ -116,6 +119,15 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
 - Any OpenAI-compatible chat endpoint: OpenCode, OpenAI, DeepSeek, OpenRouter,
   Ollama, LM Studio, and similar. `LLM_URL` takes precedence over
   `OPENCODE_BASE_URL`; `LLM_API_KEY` may be empty for local endpoints.
+- **Auto-detected provider keys and model lists:** keys saved in Settings →
+  `API-ключи` (DPAPI) and provider-specific environment variables (`OPENCODE_API_KEY`,
+  `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`,
+  `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `CUSTOM_LLM_API_KEY`)
+  are discovered automatically. Settings → `Модели` queries every provider with
+  a usable key concurrently (`/models`, Gemini native models API, Anthropic
+  paginated `/v1/models`) and shows clickable lists with key source, search and
+  refresh; clicking a model saves provider/model/base URL immediately. Auth
+  errors never expose provider response bodies or key fragments.
 - Streaming SSE with tool calls, a five-round LLM loop, duplicate-call
   suppression, and a final `tool_choice: none` round so every turn ends with an
   answer.
@@ -158,15 +170,19 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   prompt instructs the model to prefer the newest/authoritative source instead
   of citing a stale version as the latest. Ignored live check:
   `cargo test --release github_search_live_smoke -- --ignored`.
-- **Streaming UI:** raw model deltas (`AssistantDelta`) and explicit phase
-  events (`Status`: thinking, searching, reading a page, analyzing sources,
-  generating an answer, running a scenario) are streamed to the UI
-  immediately. The dialogue shows the active phase, tool summary and elapsed
-  seconds (with a slow-response hint after 12 s) instead of blank dots, renders
-  the answer token-by-token while TTS is still working, shows search/source
-  trace and source cards with snippets under the final answer, and appends
-  clear system error bubbles when a turn fails. Replacing a stalled turn no
-  longer adds an empty «Ответ прерван.» bubble.
+- **Streaming UI + reasoning:** raw model deltas (`AssistantDelta`), model
+  reasoning/thinking deltas (`AssistantReasoningDelta` from OpenAI-compatible
+  `reasoning_content`/`reasoning`/`thinking` or Anthropic thinking blocks) and
+  explicit phase events (`Status`: thinking, searching, reading a page,
+  analyzing sources, generating an answer, running a scenario) are streamed to
+  the UI immediately. Every assistant answer with reasoning shows a
+  collapsible «Размышления» block (persisted in chat history); tool/search
+  steps are recorded for every tool, not just web search. The dialogue shows
+  the active phase, tool summary and elapsed seconds (with a slow-response hint
+  after 12 s), renders the answer token-by-token while TTS is still working,
+  shows source cards with snippets under the final answer, and appends clear
+  system error bubbles when a turn fails. Replacing a stalled turn no longer
+  adds an empty «Ответ прерван.» bubble.
 - Voice scenarios stored in settings run directly before the LLM: a trigger
   phrase executes an ordered chain of actions (open app/site, set volume,
   switch output device, close/minimize windows, run command).
@@ -188,10 +204,11 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   `~/.spotify-cli` is not on `PATH`; `SPOTIFY_CLI_JS` overrides the script path)
   so titles never pass through `cmd.exe` quoting.
   - `play_music` / `mcp__spotify__play` is universal for any `Включи <X>`:
-    library/Liked Songs/recently-played priority first, then track search
-    (`type=track`, `market=from_token`, filtered matches sorted by Spotify
-    `popularity`), then artist/album (`type=artist,album`), then playlist only
-    when the user explicitly says «плейлист»/«playlist» or nothing else matched.
+    library/Liked Songs/recently-played/user-playlists/local-files priority
+    first, then track search (`type=track`, `market=from_token`, filtered
+    matches sorted by Spotify `popularity`), then artist/album
+    (`type=artist,album`), then playlist only when the user explicitly says
+    «плейлист»/«playlist» or nothing else matched.
   - Search queries always carry `market=from_token`; older tokens without the
     `user-read-private` scope fall back to the user's market (`SPOTIFY_MARKET`
     or locale/profile) instead of dropping the `market` parameter.
@@ -199,11 +216,26 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
     `X by Y`, `query` + `artist` args or the original user phrase produce
     `track:X artist:Y` and a transliterated plain-query fallback; per-word
     searches handle Cyrillic queries whose full phrase returns noise.
-  - Recent playback comes from the CLI `recent.json` even with an older token;
-    Liked Songs, recently-played history and user playlists are read when the
-    saved token has `user-library-read`, `user-read-recently-played` and
-    playlist scopes (re-run `sp login --client-id <ID>` once to grant them and
-    `user-read-private`, then search uses `market=from_token` directly).
+  - **Auto library discovery:** on MCP start the server pulls user playlists
+    (paginated, cache 2 min) and their tracks, normalizes `spotify:local:` URIs
+    (including empty artist/album metadata), and reads the Spotify Desktop
+    `local-files.bnk` index to expose the built-in «Local Files» playlist and
+    its tracks even without playlist API scopes. Filename metadata is used as
+    an alias when tags are missing/odd. Recent playback also comes from the CLI
+    `recent.json`; Liked Songs/recently-played/private playlists need the saved
+    token scopes `user-library-read`, `user-read-recently-played`,
+    `playlist-read-private`/`playlist-read-collaborative` (re-run
+    `sp login --client-id <ID>` once to grant them and `user-read-private`).
+    Local files inside a real Spotify playlist play through the playlist
+    context/offset; built-in pseudo-playlist Local Files tracks are recognized
+    and listed, and a direct playback attempt reports honestly that Web API
+    cannot start local-only files outside a playlist.
+  - **Verified playback & autoplay:** after every play request the server polls
+    `/me/player` until the expected track/album/artist/playlist is actually
+    playing; otherwise the tool returns an explicit error with what is really
+    playing (so the model cannot claim a false success). Single tracks play in
+    album context with an offset (playlist context for playlist/local tracks),
+    so Spotify continues automatically after the song ends instead of pausing.
   - `play_playlist` is for explicit playlists/local context; if the model routes
     a bare title there, the built-in tool delegates to the same universal
     resolver. `play_set` validates candidate tracks and supports artist sets,
@@ -301,9 +333,22 @@ optional `sherpa-onnx`, and the optional `tauri` desktop shell.
   prints `MCP spotify: 9 tools`. `SPOTIFY_CLI_JS` overrides the CLI script path
   and `SPOTIFY_MARKET` optionally sets the fallback market code.
   `node mcp_spotify.mjs --self-test` runs the offline parser/ranker tests
-  (Cyrillic, Latin, artist-hint, library-priority, step fallbacks, market and
-  popularity cases); `--test-pick "<track or artist>"` probes live selection
-  without changing playback.
+  (Cyrillic, Latin, artist-hint, library-priority, local-file URI/bnk parsing,
+  playback matchers, step fallbacks, market and popularity cases);
+  `--test-pick "<track or artist>"` probes live selection without changing
+  playback.
+- **Adding MCP servers in Settings → Services:** the MCP section supports
+  `Добавить локально` (name, command, args, env written atomically to
+  `mcp.json`), deleting servers, toggling them, and searching a built-in
+  catalog (`search_mcp_catalog`, GitHub API + README install-config extraction
+  for JSON/`npx`/`uvx`/`docker run` snippets). Search results open in a separate
+  modal window with category, stars, install command/note and link to
+  mcpservers.org. Entries with a ready command are added directly; entries
+  without a command or with environment variables open the editable form inside
+  the modal so tokens can be filled before saving. The modal stays open after
+  adding and marks added servers with a green «Добавлено» button. The connected
+  servers list is shown separately below the search bar. Ignored live check:
+  `cargo test --release mcp_catalog_search_live_smoke -- --ignored`.
 
 ### Personal overrides
 
@@ -351,7 +396,7 @@ refreshed with `pc_map(action="rescan")`; `pc_map.example.json` is the template.
 | `write_file` | Create or replace a text file under `JARVIS_TOOL_ROOT`. |
 | `list_dir` | List a directory under `JARVIS_TOOL_ROOT`. |
 | `run_command` | Run a shell command with a 30 s timeout. |
-| `open_url` | Open an HTTP/HTTPS URL in the default browser. |
+| `open_url` | Open an HTTP/HTTPS URL via `ShellExecuteW` in the default browser or a named browser (`browser="brave"`, `"chrome"`, `"msedge"`, etc.). Never launches `explorer.exe`. |
 | `memory` | Save, search, list, or delete durable user memories. |
 | `notes` | Add, list, complete, or delete voice notes. |
 | `timers` | Set timers/reminders, list them, or cancel by id. |
@@ -679,7 +724,10 @@ Provider keys can be entered in Settings -> API keys (DPAPI) and override the
 matching environment variables: `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
 `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`,
 `ANTHROPIC_API_KEY`, `ELEVENLABS_API_KEY`, `CUSTOM_LLM_API_KEY`,
-`CUSTOM_STT_API_KEY`, and `CUSTOM_TTS_API_KEY`.
+`CUSTOM_STT_API_KEY`, and `CUSTOM_TTS_API_KEY`. All LLM provider keys found in
+DPAPI or the environment are auto-detected and their `/models` lists are loaded
+in Settings -> `Модели`; when the active provider has no provider-specific env
+key, `LLM_API_KEY` is used as its fallback.
 
 Base URL handling: a base ending in `/v1`, `/openai`, or `/v1beta/openai` gets
 `/chat/completions`; an OpenCode host gets `/openai/v1/chat/completions`;
@@ -717,7 +765,7 @@ everything else gets `/v1/chat/completions`. Anthropic uses native
 | `WAKE_ENABLED` | `1` | Always-on wake listener. |
 | `CONTINUOUS_CHAT` | `1` | Follow-up window without the wake word. |
 | `BARGE_IN` | `1` | Allow wake/stop phrases to interrupt playback. |
-| `BARGE_IN_MIN_RMS` | `0.09` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
+| `BARGE_IN_MIN_RMS` | `0.03` | VAD RMS gate while barge-in is active, clamped to 0.001–0.1. |
 | `AEC_ENABLED` | `1` | WebRTC AEC3 using WASAPI loopback; falls back to raw mic if unavailable. |
 | `NOISE_SUPPRESSION` | `1` | Standalone WebRTC noise suppression; works even when `AEC_ENABLED=0`. |
 | `VOICE_ACTIVATION` | `wake` | `wake` (keyword) or `push_to_talk` (global key press starts listening). |
@@ -895,14 +943,15 @@ the format, release test, and release build steps on `windows-latest`.
 
 ### Tests
 
-`cargo test --release` runs the unit suite (currently 181 tests). Seven
+`cargo test --release` runs the unit suite (currently 199 tests). Eight
 `#[ignore]` tests require live hardware/network and are not part of CI:
 
 - two Supertonic worker smoke/routing tests;
 - live desktop capture (`vision`);
 - live WASAPI ducking against active sessions (`windows_media`);
 - live search smokes (`wigolo_cli_live_search_smoke`,
-  `web_search_live_smoke`, `github_search_live_smoke`).
+  `web_search_live_smoke`, `github_search_live_smoke`);
+- live MCP catalog search (`mcp_catalog_search_live_smoke`).
 
 Run ignored tests explicitly with:
 
@@ -938,8 +987,10 @@ In the live loop, verify:
 - `переведи звук на колонки` matches on the first round, rebuilds TTS/loopback,
   and speaks from the new device;
 - Spotify playlist/track/set/queue behavior, including Cyrillic/Latin titles,
-  artist hints, library priority, and the `MCP spotify: 9 tools` startup line;
+  artist hints, library priority, local files, verified playback, autoplay
+  after a track ends, and the `MCP spotify: 9 tools` startup line;
 - MCP Spotify status/search/play/control calls and absence of `MCP spotify:` errors;
+- MCP Settings: local add/delete and catalog search/add from GitHub/mcpservers.org;
 - web search for fresh facts;
 - `open_app`, `window_control`, `clipboard`, and `system_info`;
 - `pc_map` overview/windows/monitors/apps/folders/macros;

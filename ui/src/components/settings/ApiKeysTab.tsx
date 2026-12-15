@@ -4,7 +4,7 @@ import { Icon } from "../Icon";
 
 function sourceLabel(source: ApiKeyStatus["source"]): string {
   if (source === "app") return "Сохранён в JARVIS";
-  if (source === "env") return "Из файла .env";
+  if (source === "env") return "Из окружения / .env";
   return "Не задан";
 }
 
@@ -103,7 +103,13 @@ export default function ApiKeysTab({
                     <p className="mt-0.5 text-[12px] text-[#9ca3af]">{key.description}</p>
                   </div>
                 </div>
-                <div className="api-key-actions">
+                <form
+                  className="api-key-actions"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void save(key);
+                  }}
+                >
                   <input
                     type="password"
                     className="api-key-input"
@@ -124,10 +130,9 @@ export default function ApiKeysTab({
                     aria-label={`${key.label}: API-ключ`}
                   />
                   <button
-                    type="button"
+                    type="submit"
                     className="btn-primary"
                     disabled={!draft.trim() || busy}
-                    onClick={() => void save(key)}
                   >
                     {busy ? "Сохраняю..." : "Сохранить"}
                   </button>
@@ -141,7 +146,7 @@ export default function ApiKeysTab({
                       Удалить
                     </button>
                   )}
-                </div>
+                </form>
               </div>
             );
           })}

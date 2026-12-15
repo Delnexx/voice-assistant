@@ -336,6 +336,33 @@ pub fn input_name(cfg: &Config) -> String {
         .unwrap_or_else(|_| "default".to_string())
 }
 
+pub fn default_output_name() -> String {
+    cpal::default_host()
+        .default_output_device()
+        .map(|device| device.to_string())
+        .unwrap_or_default()
+}
+
+/// True when the selected microphone is actually a render/loopback endpoint
+/// paired with the current output. In that wiring JARVIS hears its own TTS
+/// digitally, so live barge-in must stay in classic fallback.
+pub fn is_loopback_route(input_name: &str, output_name: &str) -> bool {
+    let input = input_name.to_lowercase();
+    let output = output_name.to_lowercase();
+    if input.contains("stereo mix")
+        || input.contains("what u hear")
+        || input.contains("wave out mix")
+        || input.contains("loopback")
+    {
+        return true;
+    }
+    let virtual_pair = input.contains("vb-audio")
+        && output.contains("vb-audio")
+        && input.contains("cable output")
+        && output.contains("cable input");
+    virtual_pair || (input.contains("cable output") && output.contains("cable input"))
+}
+
 pub(crate) fn pick_device(cfg: &Config) -> Result<cpal::Device> {
     let host = cpal::default_host();
 
@@ -904,6 +931,19 @@ mod tests {
 
     fn rms(samples: &[f32]) -> f32 {
         (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn detects_virtual_loopback_routes() {
+        assert!(super::is_loopback_route(
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(super::is_loopback_route("Stereo Mix (Realtek)", "Speakers"));
+        assert!(!super::is_loopback_route(
+            "Microphone (USB Microphone)",
+            "Speakers (USB Audio Device)"
+        ));
     }
 
     #[test]
