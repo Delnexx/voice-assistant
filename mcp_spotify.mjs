@@ -177,6 +177,40 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout(promise, ms, fallback) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(fallback), ms);
+    Promise.resolve(promise).then(
+      (value) => finish(value),
+      () => finish(fallback),
+    );
+  });
+}
+
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(Math.max(1, limit), Math.max(1, items.length)) },
+    async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        results[index] = await fn(items[index], index);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -358,19 +392,22 @@ async function searchSpotify(type, query, { limit = 10, market = DEFAULT_MARKET 
   try {
     result = await api(buildSearchPath(type, query, { limit, market: requestedMarket }));
   } catch (error) {
-    if (
-      requestedMarket === DEFAULT_MARKET &&
-      error.status === 403 &&
-      /scope/i.test(error.message)
-    ) {
+    if (requestedMarket === DEFAULT_MARKET && error.status === 403) {
+      // Older tokens, missing user-read-private scope, or country-restricted
+      // market=from_token can all return 403 on search. Retry with a resolved
+      // explicit market code instead of surfacing a raw 403 to the caller.
       fromTokenUnsupported = true;
       const fallback = await resolveUserMarket();
       if (process.env.SPOTIFY_MCP_DEBUG) {
         console.error(
-          `[spotify-mcp] from_token requires user-read-private; using market=${fallback}`,
+          `[spotify-mcp] market=from_token search returned 403; using market=${fallback}`,
         );
       }
-      result = await api(buildSearchPath(type, query, { limit, market: fallback }));
+      try {
+        result = await api(buildSearchPath(type, query, { limit, market: fallback }));
+      } catch (fallbackError) {
+        throw fallbackError.status === 403 ? error : fallbackError;
+      }
     } else {
       throw error;
     }
@@ -1210,38 +1247,56 @@ function trackSearchQueries(intent) {
 }
 
 async function resolveTrack(intent, deps) {
-  const library = await deps.library().catch(() => ({
+  const libraryPromise = deps.library().catch(() => ({
     tracks: [],
     likedTracks: [],
     albums: [],
     playlists: [],
     playlistTracks: [],
   }));
-  const libraryTracks = [...(library.tracks || []), ...(library.playlistTracks || [])];
-  const fromLibrary = chooseBestTrack(intent, libraryTracks, {
-    requireArtist: Boolean(intent.artist),
-  });
-  if (fromLibrary) {
-    return { kind: 'track', item: fromLibrary.track, source: 'library' };
-  }
+  // A cold library scan can take a while; do not stall the first music command
+  // on it. Use a fast cached/immediate library answer when available, then
+  // search the catalog in parallel; only fall back to awaiting the full library
+  // if the catalog search does not produce a match.
+  const fastLibrary = await withTimeout(libraryPromise, 250, null);
+  const checkLibrary = (library) => {
+    if (!library) return null;
+    const libraryTracks = [...(library.tracks || []), ...(library.playlistTracks || [])];
+    const fromLibrary = chooseBestTrack(intent, libraryTracks, {
+      requireArtist: Boolean(intent.artist),
+    });
+    return fromLibrary ? { kind: 'track', item: fromLibrary.track, source: 'library' } : null;
+  };
+  const quickLibraryPick = checkLibrary(fastLibrary);
+  if (quickLibraryPick) return quickLibraryPick;
 
+  const queries = trackSearchQueries(intent).slice(0, 6);
+  const responses = await Promise.all(
+    queries.map((query) =>
+      deps
+        .search('track', query, {
+          limit: 10,
+          market: deps.market || DEFAULT_MARKET,
+        })
+        .catch(() => null),
+    ),
+  );
   const tracks = [];
   const seen = new Set();
-  for (const query of trackSearchQueries(intent)) {
-    const data = await deps.search('track', query, {
-      limit: 10,
-      market: deps.market || DEFAULT_MARKET,
-    });
+  for (const data of responses) {
     for (const track of data?.tracks?.items || []) {
       if (!track?.uri || seen.has(track.uri)) continue;
       seen.add(track.uri);
       tracks.push(track);
     }
-    const strict = chooseBestTrack(intent, tracks);
-    if (strict) return { kind: 'track', item: strict.track, source: 'catalog' };
   }
-  const fallback = chooseBestTrack(intent, tracks);
-  if (fallback) return { kind: 'track', item: fallback.track, source: 'catalog' };
+  const bestCatalog = chooseBestTrack(intent, tracks);
+  if (bestCatalog) return { kind: 'track', item: bestCatalog.track, source: 'catalog' };
+
+  if (!fastLibrary) {
+    const slowLibraryPick = checkLibrary(await libraryPromise);
+    if (slowLibraryPick) return slowLibraryPick;
+  }
   return null;
 }
 
@@ -1278,18 +1333,19 @@ function chooseBestAlbum(intent, albums, { requireArtist = false } = {}) {
 }
 
 async function resolveArtistOrAlbum(intent, deps) {
-  const library = await deps.library().catch(() => ({
-    tracks: [],
-    likedTracks: [],
-    albums: [],
-    playlists: [],
-  }));
   if (intent.explicitAlbum) {
-    const libraryAlbum = chooseBestAlbum(intent, library.albums || [], {
-      requireArtist: Boolean(intent.artist),
-    });
-    if (libraryAlbum) {
-      return { kind: 'album', item: libraryAlbum.album, source: 'library' };
+    const library = await withTimeout(
+      deps.library().catch(() => ({ albums: [] })),
+      250,
+      null,
+    );
+    if (library) {
+      const libraryAlbum = chooseBestAlbum(intent, library.albums || [], {
+        requireArtist: Boolean(intent.artist),
+      });
+      if (libraryAlbum) {
+        return { kind: 'album', item: libraryAlbum.album, source: 'library' };
+      }
     }
   }
 
@@ -1385,24 +1441,22 @@ function scorePlaylist(name, playlist, index) {
   };
 }
 
-async function resolvePlaylist(name, intent, deps) {
-  const cleanedName = cleanQuotes(name || intent?.title || intent?.query || '');
-  if (!cleanedName) return null;
+function looseNameScore(a, b) {
+  const left = latinForm(a);
+  const right = latinForm(b);
+  if (!left || !right) return 0;
+  if (left === right) return 1;
+  const maxLen = Math.max(left.length, right.length);
+  if (maxLen < 4) return 0;
+  const similarity = 1 - levenshtein(left, right) / maxLen;
+  const prefix = left.slice(0, 3) === right.slice(0, 3);
+  return prefix ? similarity + 0.05 : similarity;
+}
 
-  if (isLikedCollectionQuery(cleanedName)) {
-    const library = await deps
-      .library()
-      .catch(() => ({ likedTracks: [], playlists: [], tracks: [], albums: [] }));
-    const liked = library.likedTracks || [];
-    if (liked.length) return { kind: 'liked', tracks: liked, source: 'library' };
-  }
-
-  const library = await deps
-    .library()
-    .catch(() => ({ likedTracks: [], playlists: [], tracks: [], albums: [] }));
-  const libraryMatches = (library.playlists || [])
-    .filter((playlist) => playlist?.uri)
-    .map((playlist, index) => scorePlaylist(cleanedName, playlist, index))
+function pickLibraryPlaylist(name, library) {
+  const playlists = (library?.playlists || []).filter((playlist) => playlist?.uri);
+  const strong = playlists
+    .map((playlist, index) => scorePlaylist(name, playlist, index))
     .filter((item) => item.match >= 0.75)
     .sort(
       (a, b) =>
@@ -1410,32 +1464,83 @@ async function resolvePlaylist(name, intent, deps) {
         b.followers - a.followers ||
         a.orderIndex - b.orderIndex,
     );
-  if (libraryMatches.length) {
-    return {
-      kind: 'playlist',
-      item: libraryMatches[0].playlist,
-      source: 'library',
-    };
+  if (strong.length) {
+    return { kind: 'playlist', item: strong[0].playlist, source: 'library' };
+  }
+  // Speech recognition may garble a personal playlist name (for example a
+  // slightly misspelled version of a stored playlist). Only the user's own
+  // library is matched loosely, never the public catalog, so random playlists
+  // cannot win.
+  const loose = playlists
+    .map((playlist, index) => ({ playlist, index, score: looseNameScore(name, playlist?.name || '') }))
+    .filter((item) => item.score >= 0.55)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+  if (loose.length) {
+    return { kind: 'playlist', item: loose[0].playlist, source: 'library' };
+  }
+  return null;
+}
+
+async function resolvePlaylist(name, intent, deps) {
+  const cleanedName = cleanQuotes(name || intent?.title || intent?.query || '');
+  if (!cleanedName) return null;
+
+  if (isLikedCollectionQuery(cleanedName)) {
+    const library = await deps.library().catch(() => ({
+      likedTracks: [],
+      playlists: [],
+      tracks: [],
+      albums: [],
+    }));
+    const liked = library.likedTracks || [];
+    if (liked.length) return { kind: 'liked', tracks: liked, source: 'library' };
   }
 
-  const data = await deps.search('playlist', cleanedName, {
-    limit: 10,
-    market: deps.market || DEFAULT_MARKET,
-  });
-  const items = (data?.playlists?.items || []).filter((playlist) => playlist?.uri);
-  if (!items.length) return null;
-  const strong = items
-    .map((playlist, index) => scorePlaylist(cleanedName, playlist, index))
-    .filter((item) => item.match >= 0.6)
-    .sort(
-      (a, b) =>
-        b.match - a.match ||
-        b.followers - a.followers ||
-        a.orderIndex - b.orderIndex,
-    );
-  if (strong.length) {
-    return { kind: 'playlist', item: strong[0].playlist, source: 'catalog' };
+  const playlistsPromise = (
+    deps.playlists
+      ? deps.playlists()
+      : deps.library().then((library) => library?.playlists || [])
+  ).catch(() => []);
+  const fastPlaylists = await withTimeout(playlistsPromise, 250, null);
+  const listFrom = (playlists) => ({ playlists: playlists || [] });
+  const fastPick = fastPlaylists
+    ? pickLibraryPlaylist(cleanedName, listFrom(fastPlaylists))
+    : null;
+  if (fastPick) return fastPick;
+
+  let strongCatalog = null;
+  try {
+    const data = await deps.search('playlist', cleanedName, {
+      limit: 10,
+      market: deps.market || DEFAULT_MARKET,
+    });
+    const items = (data?.playlists?.items || []).filter((playlist) => playlist?.uri);
+    const strong = items
+      .map((playlist, index) => scorePlaylist(cleanedName, playlist, index))
+      .filter((item) => item.match >= 0.6)
+      .sort(
+        (a, b) =>
+          b.match - a.match ||
+          b.followers - a.followers ||
+          a.orderIndex - b.orderIndex,
+      );
+    if (strong.length) {
+      strongCatalog = { kind: 'playlist', item: strong[0].playlist, source: 'catalog' };
+    }
+  } catch {
+    strongCatalog = null;
   }
+
+  // User's own playlists (including private/local ones) always win over a
+  // similarly named public catalog playlist, even if the account fetch was slow.
+  if (!fastPlaylists) {
+    const slowPick = pickLibraryPlaylist(
+      cleanedName,
+      listFrom(await playlistsPromise),
+    );
+    if (slowPick) return slowPick;
+  }
+  if (strongCatalog) return strongCatalog;
   // No name match: never substitute a random/popular playlist for the query.
   return null;
 }
@@ -1669,16 +1774,14 @@ async function loadPlaylistTrackIndex({ force = false } = {}) {
   }
   if (playlistTracksLoading) return playlistTracksLoading;
   playlistTracksLoading = (async () => {
-    const playlists = await loadPlaylistSummaries();
+    const playlists = (await loadPlaylistSummaries()).slice(0, 20);
     const market = await resolveUserMarket().catch(() => 'US');
-    const out = [];
-    for (const playlist of playlists.slice(0, 20)) {
-      if (out.length >= 1500) break;
-      if (!playlist?.id || !playlist?.uri) continue;
+    const chunks = await mapLimit(playlists, 4, async (playlist) => {
+      if (!playlist?.id || !playlist?.uri) return [];
       try {
         const entries = await fetchPlaylistEntries(playlist.id, market);
+        const out = [];
         for (const { entry, position } of entries) {
-          if (out.length >= 1500) break;
           const raw = entry?.track || entry?.item || entry;
           if (!raw) continue;
           if (raw.type && raw.type !== 'track' && !raw.is_local) continue;
@@ -1691,15 +1794,17 @@ async function loadPlaylistTrackIndex({ force = false } = {}) {
           });
           if (normalized) out.push(normalized);
         }
+        return out;
       } catch (error) {
         if (process.env.SPOTIFY_MCP_DEBUG) {
           console.error(
             `[spotify-mcp] playlist "${playlist.name}" tracks: ${error.message}`,
           );
         }
+        return [];
       }
-    }
-    return out;
+    });
+    return chunks.flat().slice(0, 1500);
   })()
     .then((tracks) => {
       playlistTracksCache = { at: Date.now(), value: tracks };
@@ -1845,6 +1950,7 @@ function defaultDeps() {
     search: (type, query, { limit = 10, market = DEFAULT_MARKET } = {}) =>
       searchSpotify(type, query, { limit, market }),
     library: () => loadLibrary(),
+    playlists: () => loadPlaylistSummaries(),
     playTrack: async (track) => {
       if (track?._localPath && !track._playlistUri) {
         await playLocalTrack(track);
@@ -1897,10 +2003,25 @@ function defaultDeps() {
       markRecent(album.uri);
     },
     playArtist: async (artist) => {
-      const data = await api(
-        `/artists/${encodeURIComponent(artist.id)}/top-tracks?market=${DEFAULT_MARKET}`,
-      );
-      const tracks = (data?.tracks || []).filter((track) => track?.uri).slice(0, 10);
+      const market = await resolveUserMarket().catch(() => 'US');
+      let tracks = [];
+      try {
+        const data = await api(
+          `/artists/${encodeURIComponent(artist.id)}/top-tracks?market=${encodeURIComponent(market)}`,
+        );
+        tracks = (data?.tracks || []).filter((track) => track?.uri).slice(0, 10);
+      } catch (error) {
+        if (error.status !== 403 && error.status !== 404) throw error;
+      }
+      if (!tracks.length) {
+        // Some tokens/markets reject artist top-tracks with 403; fall back to
+        // regular track search by the artist name.
+        const data = await searchSpotify('track', artist.name || '', {
+          limit: 10,
+          market,
+        });
+        tracks = (data?.tracks?.items || []).filter((track) => track?.uri).slice(0, 10);
+      }
       if (!tracks.length) throw new Error(`У артиста «${artist.name}» нет доступных треков.`);
       const trackUris = new Set(tracks.map((track) => track.uri));
       await apiPlay(
@@ -2291,7 +2412,14 @@ async function toolPlaylist(args) {
   const intent = buildIntent({ query: name, user_query: args.user_query || `плейлист ${name}` });
   const playlist = await resolvePlaylist(name, intent, deps);
   if (!playlist) {
-    return { text: `Не нашёл плейлист «${name}» в Spotify.`, isError: true };
+    const known = await (deps.playlists
+      ? deps.playlists()
+      : deps.library().then((library) => library?.playlists || [])
+    )
+      .then((items) => (items || []).map((item) => item?.name).filter(Boolean).slice(0, 12))
+      .catch(() => []);
+    const suffix = known.length ? ` Доступные плейлисты: ${known.join(', ')}.` : '';
+    return { text: `Не нашёл плейлист «${name}» в Spotify.${suffix}`, isError: true };
   }
   if (playlist.kind === 'liked') {
     await deps.playLiked(playlist.tracks);
@@ -3049,6 +3177,26 @@ async function selfTest() {
   assert(explicitPick.source === 'library', 'library playlist priority');
   assert(explicitPick.item.uri === 'spotify:playlist:library', 'library playlist selected');
   assert(explicitDeps.calls.length === 0, 'explicit playlist skips catalog search');
+
+  // 9b. A slightly garbled personal playlist name still resolves within the
+  //     user's own library, never by picking a random global playlist.
+  const loosePlaylistDeps = makeFakeDeps({
+    library: {
+      tracks: [],
+      likedTracks: [],
+      albums: [],
+      playlists: [{ uri: 'spotify:playlist:local', name: 'Sample Mix' }],
+    },
+  });
+  const loosePlaylistPick = await resolveMusicIntent(
+    { query: 'Включи плейлист «Sample Max»' },
+    loosePlaylistDeps,
+  );
+  assert(loosePlaylistPick.kind === 'playlist', 'loose library playlist kind');
+  assert(
+    loosePlaylistPick.item.uri === 'spotify:playlist:local',
+    'garbled library playlist name resolves to the closest personal playlist',
+  );
 
   // 10. Explicit album routes to album result (and uses market=from_token).
   const albumDeps = makeFakeDeps({
