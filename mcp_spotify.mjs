@@ -18,7 +18,7 @@
  * playback-device behavior stay compatible with the existing `sp` tool.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import readline from 'node:readline';
@@ -391,6 +391,372 @@ function trackArtists(entity) {
     .join(', ');
 }
 
+function decodeUriPart(value) {
+  try {
+    return decodeURIComponent(String(value || '').replace(/\+/g, ' '));
+  } catch {
+    return String(value || '');
+  }
+}
+
+/** Spotify local files use `spotify:local:artist:album:title:duration` URIs. */
+function parseLocalUri(uri) {
+  const raw = String(uri || '');
+  if (!raw.startsWith('spotify:local:')) return null;
+  const parts = raw.slice('spotify:local:'.length).split(':');
+  let duration = 0;
+  if (parts.length >= 4 && /^\d+$/.test(parts[parts.length - 1])) {
+    duration = Number(parts.pop());
+  }
+  const title = parts.length ? decodeUriPart(parts.pop()) : '';
+  const album = parts.length ? decodeUriPart(parts.pop()) : '';
+  const artist = parts.length ? decodeUriPart(parts.join(':')) : '';
+  return { artist, album, title, duration };
+}
+
+/**
+ * Normalize regular and local-file playlist entries so the rest of the MCP
+ * resolver can match/play them uniformly. Local files may have empty
+ * `artists`/`name` while the URI still carries artist/album/title metadata.
+ */
+function normalizeTrack(track, context = {}) {
+  if (!track) return null;
+  const uri = String(track.uri || '');
+  const isLocal = Boolean(track.is_local) || uri.startsWith('spotify:local:');
+  let name = String(track.name || '').trim();
+  let artistsText = trackArtists(track).trim();
+  let album = track.album || null;
+  if (isLocal) {
+    const parsed = parseLocalUri(uri);
+    if (!name && parsed?.title) name = parsed.title;
+    if (!artistsText && parsed?.artist) artistsText = parsed.artist;
+    if (!album && parsed?.album) {
+      album = {
+        name: parsed.album,
+        uri: null,
+        artists: artistsText ? [{ name: artistsText }] : [],
+      };
+    }
+  }
+  if (!name) return null;
+  return {
+    ...track,
+    ...context,
+    name,
+    artists: artistsText
+      ? artistsText
+          .split(/\s*,\s*/)
+          .filter(Boolean)
+          .map((artistName) => ({ name: artistName }))
+      : [],
+    uri,
+    album,
+    is_local: isLocal,
+    duration_ms: Number(track.duration_ms) || Number(parseLocalUri(uri)?.duration) || 0,
+  };
+}
+
+async function fetchPaged(
+  basePath,
+  key,
+  { limit = 50, maxPages = 10, maxItems = 500, market = '' } = {},
+) {
+  const items = [];
+  let offset = 0;
+  for (let page = 0; page < maxPages && items.length < maxItems; page += 1) {
+    const separator = basePath.includes('?') ? '&' : '?';
+    const marketPart = market ? `&market=${encodeURIComponent(market)}` : '';
+    const data = await api(
+      `${basePath}${separator}limit=${limit}&offset=${offset}${marketPart}`,
+    );
+    const pageItems = (data?.[key] || []).filter(Boolean);
+    if (!pageItems.length) break;
+    items.push(...pageItems);
+    offset += pageItems.length;
+    const total = Number(data?.total);
+    if (!data?.next && !(Number.isFinite(total) && offset < total)) break;
+  }
+  return items.slice(0, maxItems);
+}
+
+function utf8Runs(buffer) {
+  const runs = [];
+  let start = -1;
+  const printable = (byte) =>
+    byte === 9 || (byte >= 0x20 && byte <= 0x7e) || byte >= 0x80;
+  for (let index = 0; index <= buffer.length; index += 1) {
+    const ok = index < buffer.length && printable(buffer[index]);
+    if (ok) {
+      if (start < 0) start = index;
+      continue;
+    }
+    if (start >= 0) {
+      const text = buffer.subarray(start, index).toString('utf8');
+      if (!text.includes('\uFFFD')) runs.push({ start, end: index, text });
+      start = -1;
+    }
+  }
+  return runs;
+}
+
+function cleanBnkMeta(raw) {
+  const text = String(raw || '')
+    .replace(/^[^ \p{L}\p{N}("«]+/u, '')
+    .replace(/[\t\x00-\x1f]+$/g, '')
+    .trim();
+  if (!text || text.length > 140) return '';
+  if (['xx', 'x', 'SPCO', 'LocalFilesStorage'].includes(text)) return '';
+  if (/^[A-Za-z]:\\/.test(text)) return '';
+  if (!/[\p{L}\p{N}]/u.test(text)) return '';
+  return text;
+}
+
+/**
+ * Parse Spotify Desktop's local-files.bnk heuristic metadata records. The
+ * file is a local binary store with repeated UTF-8 strings (title, artist,
+ * album, absolute file path); we extract paths and the metadata strings
+ * immediately preceding each path. This makes the built-in "Local Files"
+ * library discoverable even when the Web API token has no playlist scopes.
+ */
+function parseLocalFilesFromBnkBuffer(buffer) {
+  const runs = utf8Runs(buffer);
+  const paths = [];
+  for (const run of runs) {
+    const regex = /[A-Za-z]:\\[^:*?"<>|\r\n]+?\.(?:mp3|m4a|wav|flac|ogg|aac|wma|opus|mp4)\b/gi;
+    for (const match of run.text.matchAll(regex)) {
+      const absoluteStart = run.start + match.index;
+      paths.push({
+        path: match[0],
+        start: absoluteStart,
+        end: absoluteStart + match[0].length,
+        runStart: run.start,
+        runEnd: run.end,
+      });
+    }
+  }
+  const tracks = [];
+  let previousEnd = 0;
+  for (const item of paths) {
+    const meta = [];
+    for (const run of runs) {
+      if (run.end <= previousEnd) continue;
+      if (run.start >= item.runStart) break;
+      const value = cleanBnkMeta(run.text);
+      if (
+        value &&
+        value !== item.path &&
+        !/[\\/]/.test(value) &&
+        !/\.(?:mp3|m4a|wav|flac|ogg|aac|wma|opus|mp4)$/i.test(value)
+      ) {
+        meta.push(value);
+      }
+    }
+    previousEnd = item.runEnd;
+    const baseName = item.path.split(/[\\/]/).pop() || item.path;
+    const withoutExt = baseName.replace(/\.[^.]+$/, '');
+    let title = meta[0] || withoutExt;
+    let artist = meta[1] || '';
+    const album = meta[2] && meta[2] !== meta[1] ? meta[2] : '';
+    if (!artist) {
+      const separator = title.indexOf(' - ');
+      if (separator > 0) {
+        artist = title.slice(0, separator).trim();
+      } else {
+        const fileSeparator = withoutExt.indexOf(' - ');
+        if (fileSeparator > 0) {
+          artist = withoutExt.slice(0, fileSeparator).trim();
+          if (!meta[0]) title = withoutExt.slice(fileSeparator + 3).trim();
+        }
+      }
+    }
+    if (!title) continue;
+    const fileSeparator = withoutExt.indexOf(' - ');
+    const fileArtist =
+      fileSeparator > 0 ? withoutExt.slice(0, fileSeparator).trim() : '';
+    const fileTitle =
+      fileSeparator > 0 ? withoutExt.slice(fileSeparator + 3).trim() : withoutExt.trim();
+    tracks.push({ title, artist, album, path: item.path, fileTitle, fileArtist });
+  }
+  return tracks;
+}
+
+function loadLocalFilesBnk() {
+  const usersRoot = process.env.APPDATA
+    ? join(process.env.APPDATA, 'Spotify', 'Users')
+    : '';
+  if (!usersRoot || !existsSync(usersRoot)) return [];
+  let dirs = [];
+  try {
+    dirs = readdirSync(usersRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => join(usersRoot, entry.name));
+  } catch {
+    return [];
+  }
+  const out = [];
+  const seen = new Set();
+  for (const dir of dirs) {
+    const file = join(dir, 'local-files.bnk');
+    if (!existsSync(file)) continue;
+    try {
+      const parsed = parseLocalFilesFromBnkBuffer(readFileSync(file));
+      for (const entry of parsed) {
+        const key = entry.path.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const uri = `spotify:local:${encodeLocalPart(entry.artist)}:${encodeLocalPart(
+          entry.album,
+        )}:${encodeLocalPart(entry.title)}:0`;
+        const track = normalizeTrack(
+          {
+            uri,
+            name: entry.title,
+            artists: entry.artist ? [{ name: entry.artist }] : [],
+            album: entry.album ? { name: entry.album, uri: null } : null,
+            is_local: true,
+            duration_ms: 0,
+          },
+          {
+            _librarySource: 'local-files',
+            _localPath: entry.path,
+            _localFileTitle: entry.fileTitle,
+            _localFileArtist: entry.fileArtist,
+            _playlistId: '__local_files__',
+            _playlistName: 'Local Files',
+            _playlistUri: null,
+            _playlistPosition: out.length,
+          },
+        );
+        if (track) out.push(track);
+      }
+    } catch (error) {
+      if (process.env.SPOTIFY_MCP_DEBUG) {
+        console.error(`[spotify-mcp] local-files.bnk: ${error.message}`);
+      }
+    }
+  }
+  return out;
+}
+
+function encodeLocalPart(value) {
+  return encodeURIComponent(String(value || '')).replace(/%20/g, '+');
+}
+
+function runProcess(command, args, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      reject(new Error('timeout'));
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(stderr || `exit ${code}`));
+    });
+  });
+}
+
+async function localFileDurationSeconds(path) {
+  try {
+    const result = await runProcess(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=nw=1:nk=1',
+        path,
+      ],
+      5000,
+    );
+    const seconds = Number.parseFloat(result.stdout.trim());
+    if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds);
+  } catch {}
+  // WAV fallback: parse byte rate and data chunk size without ffprobe.
+  try {
+    if (path.toLowerCase().endsWith('.wav')) {
+      const buffer = readFileSync(path);
+      if (buffer.length > 44 && buffer.toString('ascii', 0, 4) === 'RIFF') {
+        const byteRate = buffer.readUInt32LE(28);
+        let offset = 12;
+        while (offset + 8 <= buffer.length) {
+          const id = buffer.toString('ascii', offset, offset + 4);
+          const size = buffer.readUInt32LE(offset + 4);
+          if (id === 'data' && byteRate > 0) {
+            return Math.max(1, Math.round(size / byteRate));
+          }
+          offset += 8 + size + (size % 2);
+        }
+      }
+    }
+  } catch {}
+  return 0;
+}
+
+function buildLocalFileUri(track, durationSeconds) {
+  return `spotify:local:${encodeLocalPart(trackArtists(track))}:${encodeLocalPart(
+    track.album?.name || '',
+  )}:${encodeLocalPart(track.name || '')}:${Math.max(0, Math.round(durationSeconds))}`;
+}
+
+async function fetchPlaylistEntries(playlistId, market) {
+  const id = encodeURIComponent(playlistId);
+  const result = [];
+  let offset = 0;
+  let useItemsEndpoint = true;
+  for (let page = 0; page < 12 && result.length < 1000; page += 1) {
+    const endpoint = useItemsEndpoint ? 'items' : 'tracks';
+    let data;
+    try {
+      data = await api(
+        `/playlists/${id}/${endpoint}?limit=100&offset=${offset}&market=${encodeURIComponent(
+          market,
+        )}`,
+      );
+    } catch (error) {
+      if (useItemsEndpoint && (error.status === 400 || error.status === 404)) {
+        useItemsEndpoint = false;
+        continue;
+      }
+      throw error;
+    }
+    const items = data?.items || [];
+    if (!items.length) break;
+    items.forEach((entry, index) => {
+      result.push({ entry, position: offset + index });
+    });
+    offset += items.length;
+    const total = Number(data?.total);
+    if (!data?.next && !(Number.isFinite(total) && offset < total)) break;
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------------------
 // Text normalization, matching and intent parsing
 // ---------------------------------------------------------------------------
@@ -572,6 +938,17 @@ function parseTitleArtist(text) {
   return { title: cleanQuotes(text), artist: '' };
 }
 
+function hasUnnegatedMatch(text, regex) {
+  for (const match of text.matchAll(regex)) {
+    const prefix = text.slice(Math.max(0, match.index - 40), match.index);
+    const tail = prefix.trim().split(/\s+/).filter(Boolean).slice(-4);
+    if (!tail.some((word) => ['не', 'без', 'not', 'without', 'no'].includes(word))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Parse a music request into title/artist/explicit flags. Works for generic
  * phrases in Russian and English, without any hardcoded song/artist names:
@@ -582,8 +959,8 @@ function parseMusicIntent(input) {
   const raw = String(input || '').trim();
   let text = raw.replace(/[.!?]+$/u, '').trim();
   let lower = fold(text);
-  const explicitPlaylist = lower.includes('плейлист') || lower.includes('playlist');
-  const explicitAlbum = lower.includes('альбом') || /\balbum\b/.test(lower);
+  const explicitPlaylist = hasUnnegatedMatch(lower, /плейлист\p{L}*|playlist/giu);
+  const explicitAlbum = hasUnnegatedMatch(lower, /альбом\p{L}*|\balbum\b/giu);
 
   text = stripLeadingCommand(text);
   lower = fold(text);
@@ -675,79 +1052,125 @@ function buildIntent(args = {}) {
 function evaluateTrack(intent, track, orderIndex = 0) {
   const titleText = intent.title || intent.query;
   const queryTokens = significantTokens(titleText);
-  const titleTokens = significantTokens(track?.name || '');
-  const artistTokens = significantTokens(trackArtists(track));
   const queryCompact = compactText(titleText);
   const queryLatin = compactLatin(titleText);
-  const trackName = track?.name || '';
-  const compactExact =
-    compactText(trackName) === queryCompact ||
-    Boolean(queryLatin) && compactLatin(trackName) === queryLatin;
-
-  let titleHitCount = 0;
-  let titleMatched = 0;
-  let totalMatched = 0;
-  for (const queryToken of queryTokens) {
-    const titleMatch = bestTokenMatch(queryToken, titleTokens);
-    const artistMatch = bestTokenMatch(queryToken, artistTokens);
-    if (titleMatch >= 0.5) {
-      titleHitCount += 1;
-      titleMatched += titleMatch;
-    }
-    totalMatched += Math.max(titleMatch, artistMatch);
-  }
-  const titleCoverage = queryTokens.length ? titleMatched / queryTokens.length : 0;
-  const totalCoverage = queryTokens.length ? totalMatched / queryTokens.length : 0;
-  // Candidate title words that are not in the user's request (remix, feat,
-  // karaoke, live, slowed, etc.) mean this is not an exact title match unless
-  // the user actually asked for those words.
-  const extraTitleTokens = titleTokens.filter(
-    (token) => bestTokenMatch(token, queryTokens) < 0.5,
-  ).length;
+  const baseArtistTokens = significantTokens(trackArtists(track));
+  const artistTokens = track?._localFileArtist
+    ? [...new Set([...baseArtistTokens, ...significantTokens(track._localFileArtist)])]
+    : baseArtistTokens;
 
   let artistScore = 1;
   let artistOk = true;
   if (intent.artist) {
-    artistScore = phraseMatchScore(intent.artist, trackArtists(track));
+    artistScore = Math.max(
+      phraseMatchScore(intent.artist, trackArtists(track)),
+      track?._localFileArtist
+        ? phraseMatchScore(intent.artist, track._localFileArtist)
+        : 0,
+    );
     artistOk = artistScore >= 0.5;
   }
 
-  const titleOk = intent.artist
-    ? titleCoverage >= 0.75 && extraTitleTokens === 0
-    : compactExact ||
-      (titleHitCount > 0 &&
-        totalCoverage >= 0.75 &&
-        extraTitleTokens === 0 &&
-        (titleCoverage >= 0.25 || titleHitCount === queryTokens.length));
+  const titleVariants = [track?.name || ''];
+  if (track?._localFileTitle) titleVariants.push(track._localFileTitle);
 
-  return {
-    titleScore: compactExact ? 1 : totalCoverage,
-    titleCoverage,
-    totalCoverage,
-    artistScore,
-    artistOk,
-    titleOk,
-    popularity: Number(track?.popularity) || 0,
-    orderIndex,
-  };
+  let best = null;
+  for (const variant of titleVariants) {
+    if (!variant.trim()) continue;
+    const titleTokens = significantTokens(variant);
+    const compactExact =
+      compactText(variant) === queryCompact ||
+      (Boolean(queryLatin) && compactLatin(variant) === queryLatin);
+
+    let titleHitCount = 0;
+    let titleMatched = 0;
+    let totalMatched = 0;
+    for (const queryToken of queryTokens) {
+      const titleMatch = bestTokenMatch(queryToken, titleTokens);
+      const artistMatch = bestTokenMatch(queryToken, artistTokens);
+      if (titleMatch >= 0.5) {
+        titleHitCount += 1;
+        titleMatched += titleMatch;
+      }
+      totalMatched += Math.max(titleMatch, artistMatch);
+    }
+    const titleCoverage = queryTokens.length ? titleMatched / queryTokens.length : 0;
+    const totalCoverage = queryTokens.length ? totalMatched / queryTokens.length : 0;
+    // Candidate title words that are not in the user's request (remix, feat,
+    // karaoke, live, slowed, etc.) mean this is not an exact title match unless
+    // the user actually asked for those words.
+    const extraTitleTokens = titleTokens.filter(
+      (token) => bestTokenMatch(token, queryTokens) < 0.5,
+    ).length;
+    const titleOk = intent.artist
+      ? titleCoverage >= 0.75 && extraTitleTokens === 0
+      : compactExact ||
+        (titleHitCount > 0 &&
+          totalCoverage >= 0.75 &&
+          extraTitleTokens === 0 &&
+          (titleCoverage >= 0.25 || titleHitCount === queryTokens.length));
+    const candidate = {
+      titleScore: compactExact ? 1 : totalCoverage,
+      titleCoverage,
+      totalCoverage,
+      artistScore,
+      artistOk,
+      titleOk,
+      popularity: Number(track?.popularity) || 0,
+      orderIndex,
+    };
+    if (
+      !best ||
+      Number(candidate.titleOk) > Number(best.titleOk) ||
+      (candidate.titleOk === best.titleOk &&
+        candidate.totalCoverage > best.totalCoverage) ||
+      (candidate.titleOk === best.titleOk &&
+        candidate.totalCoverage === best.totalCoverage &&
+        candidate.titleScore > best.titleScore)
+    ) {
+      best = candidate;
+    }
+  }
+  return (
+    best || {
+      titleScore: 0,
+      titleCoverage: 0,
+      totalCoverage: 0,
+      artistScore,
+      artistOk,
+      titleOk: false,
+      popularity: Number(track?.popularity) || 0,
+      orderIndex,
+    }
+  );
 }
 
-function chooseBestTrack(intent, tracks, { requireArtist = false } = {}) {
+function isPlayableTrackUri(uri) {
+  return (
+    typeof uri === 'string' &&
+    (uri.startsWith('spotify:track:') || uri.startsWith('spotify:local:'))
+  );
+}
+
+function rankTracksForIntent(intent, tracks, { requireArtist = false } = {}) {
   const evaluated = (tracks || [])
-    .filter((track) => track?.uri && String(track.uri).startsWith('spotify:track:'))
+    .filter((track) => isPlayableTrackUri(track?.uri))
     .map((track, index) => ({ track, ...evaluateTrack(intent, track, index) }))
     .filter((item) => item.titleOk && (!intent.artist || item.artistOk));
-  if (!evaluated.length) {
-    if (!requireArtist || !intent.artist) return null;
-    return null;
-  }
+  if (!evaluated.length) return [];
   evaluated.sort(
     (a, b) =>
       b.popularity - a.popularity ||
       b.titleScore - a.titleScore ||
       a.orderIndex - b.orderIndex,
   );
-  return evaluated[0];
+  return requireArtist && intent.artist
+    ? evaluated.filter((item) => item.artistOk)
+    : evaluated;
+}
+
+function chooseBestTrack(intent, tracks, { requireArtist = false } = {}) {
+  return rankTracksForIntent(intent, tracks, { requireArtist })[0] || null;
 }
 
 function trackSearchQueries(intent) {
@@ -787,8 +1210,10 @@ async function resolveTrack(intent, deps) {
     likedTracks: [],
     albums: [],
     playlists: [],
+    playlistTracks: [],
   }));
-  const fromLibrary = chooseBestTrack(intent, library.tracks || [], {
+  const libraryTracks = [...(library.tracks || []), ...(library.playlistTracks || [])];
+  const fromLibrary = chooseBestTrack(intent, libraryTracks, {
     requireArtist: Boolean(intent.artist),
   });
   if (fromLibrary) {
@@ -1006,14 +1431,8 @@ async function resolvePlaylist(name, intent, deps) {
   if (strong.length) {
     return { kind: 'playlist', item: strong[0].playlist, source: 'catalog' };
   }
-  // Genuine playlist search results without a literal name match: pick the
-  // most followed item instead of a random entry.
-  items.sort((a, b) => {
-    const diff = (Number(b.followers?.total) || 0) - (Number(a.followers?.total) || 0);
-    if (diff !== 0) return diff;
-    return (Number(a.popularity) || 0) - (Number(b.popularity) || 0);
-  });
-  return { kind: 'playlist', item: items[0], source: 'catalog' };
+  // No name match: never substitute a random/popular playlist for the query.
+  return null;
 }
 
 async function resolveMusicIntent(args = {}, deps = defaultDeps()) {
@@ -1134,8 +1553,164 @@ async function apiPlay(body, fallbackUri) {
   }
 }
 
+async function getPlaybackState() {
+  try {
+    return await api('/me/player');
+  } catch {
+    return null;
+  }
+}
+
+function describePlaybackState(state) {
+  if (!state) return 'нет активного устройства или Spotify не отвечает';
+  const item = state.item;
+  if (!item) return state.is_playing ? 'играет что-то без названия' : 'ничего не играет';
+  return `${state.is_playing ? 'играет' : 'на паузе'}: ${trackArtists(item)} — ${item.name}`;
+}
+
+function trackMatcher(track) {
+  const targetUri = String(track?.uri || '');
+  const targetName = fold(track?.name || '');
+  return (state) => {
+    if (!state?.is_playing || !state.item) return false;
+    if (targetUri && state.item.uri === targetUri) return true;
+    // Local files may report a slightly different URI casing/encoding.
+    return Boolean(
+      track?.is_local &&
+        targetName &&
+        state.item.name &&
+        fold(state.item.name) === targetName,
+    );
+  };
+}
+
+function albumMatcher(album) {
+  const targetUri = String(album?.uri || '');
+  return (state) =>
+    Boolean(
+      state?.is_playing &&
+        (state.context?.uri === targetUri || state.item?.album?.uri === targetUri),
+    );
+}
+
+function playlistMatcher(playlist, track = null) {
+  const targetUri = String(playlist?.uri || '');
+  return (state) =>
+    Boolean(
+      state?.is_playing &&
+        state.context?.uri === targetUri &&
+        (!track || trackMatcher(track)(state)),
+    );
+}
+
+async function verifyPlayback(matcher, label) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const state = await getPlaybackState();
+    if (state && matcher(state)) return state;
+    await delay(350);
+  }
+  const actual = await getPlaybackState();
+  throw new Error(
+    `Spotify не подтвердил воспроизведение «${label}»: ${describePlaybackState(actual)}.`,
+  );
+}
+
 let libraryCache = null;
 let libraryLoading = null;
+let playlistTracksCache = null;
+let playlistTracksLoading = null;
+let playlistSummariesCache = null;
+let playlistSummariesLoading = null;
+
+async function loadPlaylistSummaries() {
+  if (!hasScope('playlist-read-private') && !hasScope('playlist-read-collaborative')) {
+    return [];
+  }
+  if (playlistSummariesCache && Date.now() - playlistSummariesCache.at < 120000) {
+    return playlistSummariesCache.value;
+  }
+  if (playlistSummariesLoading) return playlistSummariesLoading;
+  playlistSummariesLoading = fetchPaged('/me/playlists', 'items', {
+    limit: 50,
+    maxPages: 10,
+    maxItems: 500,
+  })
+    .then((playlists) => {
+      playlistSummariesCache = { at: Date.now(), value: playlists };
+      return playlists;
+    })
+    .catch((error) => {
+      if (process.env.SPOTIFY_MCP_DEBUG) {
+        console.error(`[spotify-mcp] playlists: ${error.message}`);
+      }
+      return [];
+    })
+    .finally(() => {
+      playlistSummariesLoading = null;
+    });
+  return playlistSummariesLoading;
+}
+
+/**
+ * Automatically pull the user's playlists and their tracks (including local
+ * files) so the MCP resolver can recognize and play library-only songs.
+ */
+async function loadPlaylistTrackIndex({ force = false } = {}) {
+  if (!hasScope('playlist-read-private') && !hasScope('playlist-read-collaborative')) {
+    return [];
+  }
+  if (!force && playlistTracksCache && Date.now() - playlistTracksCache.at < 120000) {
+    return playlistTracksCache.value;
+  }
+  if (playlistTracksLoading) return playlistTracksLoading;
+  playlistTracksLoading = (async () => {
+    const playlists = await loadPlaylistSummaries();
+    const market = await resolveUserMarket().catch(() => 'US');
+    const out = [];
+    for (const playlist of playlists.slice(0, 20)) {
+      if (out.length >= 1500) break;
+      if (!playlist?.id || !playlist?.uri) continue;
+      try {
+        const entries = await fetchPlaylistEntries(playlist.id, market);
+        for (const { entry, position } of entries) {
+          if (out.length >= 1500) break;
+          const raw = entry?.track || entry?.item || entry;
+          if (!raw) continue;
+          if (raw.type && raw.type !== 'track' && !raw.is_local) continue;
+          const normalized = normalizeTrack(raw, {
+            _librarySource: 'playlist',
+            _playlistId: playlist.id,
+            _playlistName: playlist.name || '',
+            _playlistUri: playlist.uri,
+            _playlistPosition: position,
+          });
+          if (normalized) out.push(normalized);
+        }
+      } catch (error) {
+        if (process.env.SPOTIFY_MCP_DEBUG) {
+          console.error(
+            `[spotify-mcp] playlist "${playlist.name}" tracks: ${error.message}`,
+          );
+        }
+      }
+    }
+    return out;
+  })()
+    .then((tracks) => {
+      playlistTracksCache = { at: Date.now(), value: tracks };
+      return tracks;
+    })
+    .catch((error) => {
+      if (process.env.SPOTIFY_MCP_DEBUG) {
+        console.error(`[spotify-mcp] playlist tracks: ${error.message}`);
+      }
+      return [];
+    })
+    .finally(() => {
+      playlistTracksLoading = null;
+    });
+  return playlistTracksLoading;
+}
 
 async function loadLibrary({ force = false } = {}) {
   if (!force && libraryCache && Date.now() - libraryCache.at < 30000) {
@@ -1151,11 +1726,13 @@ async function loadLibrary({ force = false } = {}) {
     const seenAlbums = new Set();
     const seenPlaylists = new Set();
 
-    const addTrack = (track, source) => {
-      if (!track?.uri || !String(track.uri).startsWith('spotify:track:')) return;
-      if (seenTracks.has(track.uri)) return;
+    const addTrack = (raw, source) => {
+      const track = normalizeTrack(raw, { _librarySource: source });
+      if (!track || !isPlayableTrackUri(track.uri)) return null;
+      if (seenTracks.has(track.uri)) return null;
       seenTracks.add(track.uri);
-      tracks.push({ ...track, _librarySource: source });
+      tracks.push(track);
+      return track;
     };
     const addAlbum = (album) => {
       if (!album?.uri || seenAlbums.has(album.uri)) return;
@@ -1178,7 +1755,7 @@ async function loadLibrary({ force = false } = {}) {
       hasScope('playlist-read-private') || hasScope('playlist-read-collaborative');
     const libraryMarket = await resolveUserMarket().catch(() => 'US');
 
-    const [recentTracksRes, likedRes, recentlyPlayedRes, playlistsRes, albumsRes] =
+    const [recentTracksRes, likedRes, recentlyPlayedRes, userPlaylists, albumsRes] =
       await Promise.all([
         recentIds.length
           ? safeApi(
@@ -1191,17 +1768,21 @@ async function loadLibrary({ force = false } = {}) {
           ? safeApi(`/me/tracks?limit=50&market=${encodeURIComponent(libraryMarket)}`)
           : null,
         canReadRecent ? safeApi('/me/player/recently-played?limit=50') : null,
-        canReadPlaylists ? safeApi('/me/playlists?limit=50') : null,
+        canReadPlaylists ? loadPlaylistSummaries() : Promise.resolve([]),
         canReadLibrary
           ? safeApi(`/me/albums?limit=50&market=${encodeURIComponent(libraryMarket)}`)
           : null,
       ]);
 
     for (const entry of likedRes?.items || []) {
-      const track = entry?.track || entry;
-      if (!track) continue;
-      addTrack(track, 'liked');
-      if (track.uri && !likedTracks.some((item) => item.uri === track.uri)) {
+      const raw = entry?.track || entry;
+      if (!raw) continue;
+      const track = addTrack(raw, 'liked');
+      if (
+        track?.uri &&
+        track.uri.startsWith('spotify:track:') &&
+        !likedTracks.some((item) => item.uri === track.uri)
+      ) {
         likedTracks.push(track);
       }
     }
@@ -1211,12 +1792,31 @@ async function loadLibrary({ force = false } = {}) {
     for (const track of recentTracksRes?.tracks || []) {
       if (track) addTrack(track, 'recent');
     }
-    for (const playlist of playlistsRes?.items || []) addPlaylist(playlist);
+    for (const playlist of userPlaylists || []) addPlaylist(playlist);
     for (const entry of albumsRes?.items || []) {
       if (entry?.album) addAlbum(entry.album);
     }
 
-    return { tracks, likedTracks, albums, playlists };
+    const apiPlaylistTracks = canReadPlaylists
+      ? await loadPlaylistTrackIndex().catch(() => [])
+      : [];
+    const localFiles = loadLocalFilesBnk();
+    const playlistTracks = [...apiPlaylistTracks, ...localFiles];
+    if (
+      localFiles.length > 0 &&
+      !playlists.some((playlist) => String(playlist.name || '').toLowerCase() === 'local files')
+    ) {
+      playlists.unshift({
+        id: '__local_files__',
+        name: 'Local Files',
+        uri: 'spotify:local-files',
+        tracks: { total: localFiles.length },
+        owner: { display_name: 'Spotify Desktop' },
+        public: false,
+        _localFiles: true,
+      });
+    }
+    return { tracks, likedTracks, albums, playlists, playlistTracks };
   })()
     .then((value) => {
       libraryCache = { at: Date.now(), value };
@@ -1226,7 +1826,7 @@ async function loadLibrary({ force = false } = {}) {
       if (process.env.SPOTIFY_MCP_DEBUG) {
         console.error(`[spotify-mcp] library: ${error.message}`);
       }
-      return { tracks: [], likedTracks: [], albums: [], playlists: [] };
+      return { tracks: [], likedTracks: [], albums: [], playlists: [], playlistTracks: [] };
     })
     .finally(() => {
       libraryLoading = null;
@@ -1241,11 +1841,54 @@ function defaultDeps() {
       searchSpotify(type, query, { limit, market }),
     library: () => loadLibrary(),
     playTrack: async (track) => {
-      await apiPlay({ uris: [track.uri] }, track.uri);
+      if (track?._localPath && !track._playlistUri) {
+        await playLocalTrack(track);
+        return;
+      }
+      const hasPlaylistContext =
+        track?._playlistUri && Number.isInteger(track?._playlistPosition);
+      const hasAlbumContext =
+        track?.album?.uri && String(track.album.uri).startsWith('spotify:album:');
+      if (hasPlaylistContext) {
+        // Keep the playlist context so Spotify continues to the next track
+        // (and so local files from personal playlists resolve by position).
+        await apiPlay(
+          {
+            context_uri: track._playlistUri,
+            offset: { position: track._playlistPosition },
+          },
+          track.uri,
+        );
+        await verifyPlayback(
+          playlistMatcher({ uri: track._playlistUri }, track),
+          `${trackArtists(track)} — ${track.name}`,
+        );
+      } else if (hasAlbumContext) {
+        // Playing a bare URI list pauses after one song; album context with
+        // an offset behaves like manual playback and continues automatically.
+        await apiPlay(
+          { context_uri: track.album.uri, offset: { uri: track.uri } },
+          track.uri,
+        );
+        await verifyPlayback(
+          trackMatcher(track),
+          `${trackArtists(track)} — ${track.name}`,
+        );
+      } else {
+        await apiPlay({ uris: [track.uri] }, track.uri);
+        await verifyPlayback(
+          trackMatcher(track),
+          `${trackArtists(track)} — ${track.name}`,
+        );
+      }
       markRecent(track.uri);
     },
     playAlbum: async (album) => {
       await apiPlay({ context_uri: album.uri }, album.uri);
+      await verifyPlayback(
+        albumMatcher(album),
+        `${trackArtists(album)} — ${album.name}`,
+      );
       markRecent(album.uri);
     },
     playArtist: async (artist) => {
@@ -1254,26 +1897,59 @@ function defaultDeps() {
       );
       const tracks = (data?.tracks || []).filter((track) => track?.uri).slice(0, 10);
       if (!tracks.length) throw new Error(`У артиста «${artist.name}» нет доступных треков.`);
+      const trackUris = new Set(tracks.map((track) => track.uri));
       await apiPlay(
         { uris: tracks.map((track) => track.uri) },
         `spotify:artist:${artist.id}`,
       );
+      await verifyPlayback(
+        (state) =>
+          Boolean(
+            state?.is_playing &&
+              (trackUris.has(state.item?.uri) ||
+                state.context?.uri === `spotify:artist:${artist.id}`),
+          ),
+        artist.name || 'артист',
+      );
       markRecent(tracks[0].uri);
     },
     playPlaylist: async (playlist) => {
+      if (playlist?._localFiles || playlist?.id === '__local_files__') {
+        const local = loadLocalFilesBnk();
+        if (!local.length) throw new Error('Локальные файлы Spotify не найдены.');
+        await playLocalTrack(local[0]);
+        return;
+      }
       await apiPlay({ context_uri: playlist.uri }, playlist.uri);
+      await verifyPlayback(playlistMatcher(playlist), playlist.name || 'плейлист');
       markRecent(playlist.uri);
     },
     playLiked: async (tracks) => {
-      const uris = (tracks || [])
-        .filter((track) => track?.uri)
-        .slice(0, 50)
-        .map((track) => track.uri);
+      const chosen = (tracks || []).filter((track) => track?.uri).slice(0, 50);
+      const uris = chosen.map((track) => track.uri);
       if (!uris.length) throw new Error('В Liked Songs нет доступных треков.');
+      const uriSet = new Set(uris);
       await apiPlay({ uris }, uris[0]);
+      await verifyPlayback(
+        (state) => Boolean(state?.is_playing && uriSet.has(state.item?.uri)),
+        'любимые треки',
+      );
       markRecent(uris[0]);
     },
   };
+}
+
+async function playLocalTrack(track) {
+  if (!track?._localPath) {
+    throw new Error(`Не найден локальный файл для «${track?.name || 'трека'}».`);
+  }
+  // Spotify Web API rejects spotify:local URIs as a bare track list and the
+  // desktop protocol ignores them. Local tracks are playable through a real
+  // playlist context (handled in playTrack via _playlistUri/_playlistPosition)
+  // or manually inside Spotify; report that honestly instead of pretending.
+  throw new Error(
+    `«${trackArtists(track)} — ${track.name}» найден в Local Files, но это локальный файл вне плейлиста Spotify: Web API не запускает такие файлы напрямую. Сообщи это пользователю; повторные вызовы поиска/плейлистов не помогут. Добавь трек в обычный плейлист Spotify или включи его вручную в приложении.`,
+  );
 }
 
 async function performResolution(resolution, deps = defaultDeps()) {
@@ -1400,12 +2076,41 @@ async function toolSearch(args) {
     .sort((a, b) => (Number(b.popularity) || 0) - (Number(a.popularity) || 0))
     .slice(0, 5);
 
-  const lines = rankedTracks.map(
-    (item, index) =>
-      `${index + 1}. ${trackArtists(item.track)} — ${item.track.name} [${fmtMs(
+  const library = await loadLibrary().catch(() => ({
+    tracks: [],
+    playlistTracks: [],
+  }));
+  const libraryMatches = rankTracksForIntent(intent, [
+    ...(library.tracks || []),
+    ...(library.playlistTracks || []),
+  ]).slice(0, limit);
+  const lines = [];
+  const seenUris = new Set();
+  for (const item of libraryMatches) {
+    const track = item.track;
+    if (seenUris.has(track.uri)) continue;
+    seenUris.add(track.uri);
+    const source = track._playlistName
+      ? ` · плейлист «${track._playlistName}»`
+      : track._local
+        ? ' · локальный файл'
+        : ' · библиотека';
+    lines.push(
+      `${lines.length + 1}. ${trackArtists(track)} — ${track.name} [${fmtMs(
+        track.duration_ms,
+      )}] (${track.uri})${source}`,
+    );
+  }
+  for (const item of rankedTracks) {
+    if (seenUris.has(item.track.uri)) continue;
+    seenUris.add(item.track.uri);
+    lines.push(
+      `${lines.length + 1}. ${trackArtists(item.track)} — ${item.track.name} [${fmtMs(
         item.track.duration_ms,
       )}] (${item.track.uri})`,
-  );
+    );
+    if (lines.length >= limit) break;
+  }
   if (artists.length) {
     lines.push(`Артисты: ${artists.map((artist) => `${artist.name} (${artist.uri})`).join('; ')}`);
   }
@@ -1430,7 +2135,14 @@ async function toolPlay(args) {
   }
   await performResolution(resolution, deps);
   const item = resolution.item || {};
-  const fromLibrary = resolution.source === 'library' ? ' (из вашей библиотеки)' : '';
+  const fromLibrary =
+    resolution.source === 'library'
+      ? item._playlistName
+        ? ` (из плейлиста «${item._playlistName}»)`
+        : item._local
+          ? ' (локальный файл)'
+          : ' (из вашей библиотеки)'
+      : '';
   switch (resolution.kind) {
     case 'track':
       return {
@@ -1532,6 +2244,36 @@ async function toolQueue(args) {
 }
 
 async function toolPlaylists() {
+  try {
+    const library = await loadLibrary();
+    const playlistTracks = library.playlistTracks || [];
+    if (library.playlists?.length) {
+      const localCounts = new Map();
+      for (const track of playlistTracks) {
+        if (track?.is_local && track._playlistId) {
+          localCounts.set(track._playlistId, (localCounts.get(track._playlistId) || 0) + 1);
+        }
+      }
+      const lines = library.playlists.map((playlist, index) => {
+        const total = playlist.tracks?.total ?? playlist.items?.total ?? 0;
+        const local = localCounts.get(playlist.id) || 0;
+        const owner = playlist.owner?.display_name
+          ? ` — ${playlist.owner.display_name}`
+          : '';
+        const localPart = local > 0 ? `, локальных: ${local}` : '';
+        const privatePart = playlist.public === false ? ' · приватный' : '';
+        return `${index + 1}. ${playlist.name}${owner} [${total} треков${localPart}]${privatePart} (${playlist.uri})`;
+      });
+      return {
+        text: `Плейлисты пользователя:\n${lines.join('\n')}`,
+        isError: false,
+      };
+    }
+  } catch (error) {
+    if (process.env.SPOTIFY_MCP_DEBUG) {
+      console.error(`[spotify-mcp] playlists tool: ${error.message}`);
+    }
+  }
   const result = await runCliChecked(['playlists']);
   return { text: result.stdout || 'Плейлистов не найдено.', isError: false };
 }
@@ -1561,28 +2303,47 @@ async function toolPlaylist(args) {
   }
 
   const id = item.id || String(item.uri || '').split(':').pop();
-  const entries = [];
-  if (id) {
-    const data =
-      (await safeApi(
-        `/playlists/${encodeURIComponent(id)}/items?limit=100&market=${DEFAULT_MARKET}`,
-      )) ||
-      (await safeApi(
-        `/playlists/${encodeURIComponent(id)}/tracks?limit=100&market=${DEFAULT_MARKET}`,
-      ));
-    for (const entry of data?.items || []) {
-      entries.push(entry?.track || entry?.item || entry);
-    }
+  let entries = [];
+  if (item._localFiles || id === '__local_files__') {
+    const local = loadLocalFilesBnk();
+    entries = local.map((track, position) => ({ entry: { track }, position }));
+  } else if (id) {
+    try {
+      const market = await resolveUserMarket().catch(() => 'US');
+      entries = await fetchPlaylistEntries(id, market);
+    } catch {}
   }
+  const trackIntent = buildIntent({ query: trackQuery });
   const scored = entries
-    .map((track, index) => ({
-      track,
-      index,
-      titleScore: phraseMatchScore(trackQuery, track?.name || ''),
-    }))
-    .filter((entry) => entry.track?.uri && entry.titleScore >= 0.75)
+    .map(({ entry, position }) => {
+      const raw = entry?.track || entry?.item || entry;
+      const track = normalizeTrack(raw, {
+        _playlistId: item.id,
+        _playlistName: item.name || '',
+        _playlistUri: item.uri,
+        _playlistPosition: position,
+      });
+      if (!track || !isPlayableTrackUri(track.uri)) return null;
+      const evaluation = evaluateTrack(trackIntent, track, position);
+      return {
+        track,
+        index: position,
+        titleScore: evaluation.titleScore,
+        artistOk: evaluation.artistOk,
+        titleOk: evaluation.titleOk,
+        isLocal: Boolean(track.is_local),
+      };
+    })
+    .filter(
+      (entry) =>
+        entry &&
+        entry.track?.uri &&
+        (entry.titleOk || (entry.track._local && entry.titleScore >= 0.5)) &&
+        (!trackIntent.artist || entry.artistOk),
+    )
     .sort(
       (a, b) =>
+        Number(b.titleOk) - Number(a.titleOk) ||
         b.titleScore - a.titleScore ||
         (Number(b.track.popularity) || 0) - (Number(a.track.popularity) || 0) ||
         a.index - b.index,
@@ -1594,32 +2355,22 @@ async function toolPlaylist(args) {
     };
   }
   const chosen = scored[0];
-  const deviceId = await activeDeviceId();
-  if (!deviceId) {
-    await openLocalUri(item.uri || 'spotify:');
-    return {
-      text: `Открыл плейлист «${item.name}» в Spotify: нет активного устройства для точного запуска.`,
-      isError: false,
-    };
-  }
-  try {
-    await api(`/me/player/play?device_id=${encodeURIComponent(deviceId)}`, {
-      method: 'PUT',
-      body: { context_uri: item.uri, offset: { position: chosen.index } },
-    });
+  if (item._localFiles || chosen.track._localPath) {
+    await deps.playTrack(chosen.track);
+  } else {
+    await apiPlay(
+      { context_uri: item.uri, offset: { position: chosen.index } },
+      chosen.track.uri || item.uri,
+    );
+    await verifyPlayback(
+      playlistMatcher(item, chosen.track),
+      `${chosen.track.name} (плейлист «${item.name}»)`,
+    );
     markRecent(chosen.track.uri);
-  } catch (error) {
-    if (error.status === 403 || error.status === 404) {
-      await openLocalUri(item.uri || 'spotify:');
-      return {
-        text: `Открыл плейлист «${item.name}» в Spotify (API не дал запустить трек).`,
-        isError: false,
-      };
-    }
-    throw error;
   }
+  const localLabel = chosen.isLocal ? ' (локальный файл)' : '';
   return {
-    text: `Включён трек «${chosen.track.name}» из плейлиста «${item.name}».`,
+    text: `Включён трек «${chosen.track.name}» из плейлиста «${item.name}»${localLabel}.`,
     isError: false,
   };
 }
@@ -1740,13 +2491,15 @@ const TOOLS = [
   },
   {
     name: 'playlists',
-    description: 'Показать плейлисты пользователя в Spotify.',
+    description:
+      'Показать плейлисты пользователя в Spotify (автоматически подтягивает профиль, включая приватные и локальные файлы).',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'playlist',
     description:
       'Включить плейлист Spotify по названию или конкретный трек из него (укажи track). ' +
+      'Понимает личные плейлисты и локальные файлы (распознаёт метаданные из spotify:local URI). ' +
       'Используй для явного слова «плейлист»/«playlist» или локального плейлиста; ' +
       'для обычного названия трека используй play.',
     inputSchema: {
@@ -1872,6 +2625,8 @@ async function handleMessage(message) {
 }
 
 function startServer() {
+  // Auto-discover the user's playlists/local files as soon as MCP starts.
+  void loadLibrary().catch(() => {});
   const pending = new Set();
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const track = (promise) => {
@@ -1983,6 +2738,15 @@ async function selfTest() {
   const albumIntent = parseMusicIntent('Включи альбом «Первый снег»');
   assert(albumIntent.explicitAlbum, 'album flag');
   assert(albumIntent.title === 'Первый снег', 'album name');
+
+  const negatedPlaylist = buildIntent({
+    query: 'Несуществующий Трек',
+    user_query: 'Включи трек «Несуществующий Трек». Не включай случайный плейлист.',
+  });
+  assert(
+    !negatedPlaylist.explicitPlaylist,
+    'negated playlist must not switch the resolver to playlist mode',
+  );
 
   const combined = buildIntent({
     query: 'Тестовый ветер',
@@ -2238,6 +3002,30 @@ async function selfTest() {
     'playlist search uses market=from_token',
   );
 
+  // 8b. Unmatched query must not fall back to an unrelated popular playlist.
+  const noMatchDeps = makeFakeDeps({
+    tracks: [],
+    artists: [],
+    albums: [],
+    playlists: [
+      {
+        uri: 'spotify:playlist:unrelated',
+        name: '0000238239',
+        followers: { total: 999999 },
+        popularity: 99,
+      },
+    ],
+  });
+  const noMatchPick = await resolveMusicIntent(
+    { query: 'ыыыыыыыы несуществующий 987654321' },
+    noMatchDeps,
+  );
+  assert(noMatchPick.kind === 'none', 'unmatched query returns none instead of random playlist');
+  assert(
+    !noMatchDeps.calls.some((call) => call.play === 'playlist'),
+    'unmatched query does not start playback',
+  );
+
   // 9. Explicit playlist skips track/artist stages and prefers user's library.
   const explicitDeps = makeFakeDeps({
     playlists: [{ uri: 'spotify:playlist:global', name: 'Утренний кофе', followers: { total: 999 } }],
@@ -2284,6 +3072,110 @@ async function selfTest() {
     ),
     'resolution plays selected track',
   );
+  // 12. Local-file URIs are decoded and participate in the library priority.
+  const localUri = 'spotify:local:Demo%20Artist:Demo%20Album:Sample%20Track:123000';
+  const parsedLocal = parseLocalUri(localUri);
+  assert(parsedLocal.artist === 'Demo Artist', 'local uri artist');
+  assert(parsedLocal.album === 'Demo Album', 'local uri album');
+  assert(parsedLocal.title === 'Sample Track', 'local uri title');
+  assert(parsedLocal.duration === 123000, 'local uri duration');
+  const normalizedLocal = normalizeTrack(
+    { uri: localUri, is_local: true, name: '', artists: [] },
+    {
+      _playlistName: 'Local Files',
+      _playlistUri: 'spotify:playlist:local',
+      _playlistPosition: 2,
+    },
+  );
+  assert(normalizedLocal?.name === 'Sample Track', 'local normalize title');
+  assert(trackArtists(normalizedLocal) === 'Demo Artist', 'local normalize artist');
+  assert(normalizedLocal.is_local === true, 'local normalize flag');
+
+  const localLibraryDeps = makeFakeDeps({
+    tracks: [
+      {
+        uri: 'spotify:track:global-local-title',
+        name: 'Sample Track',
+        artists: [{ name: 'Demo Artist' }],
+        popularity: 90,
+      },
+    ],
+    library: {
+      tracks: [],
+      likedTracks: [],
+      albums: [],
+      playlists: [],
+      playlistTracks: [normalizedLocal],
+    },
+  });
+  const localPick = await resolveMusicIntent({ query: 'Sample Track' }, localLibraryDeps);
+  assert(localPick.kind === 'track', 'local library pick kind');
+  assert(localPick.source === 'library', 'local library priority source');
+  assert(localPick.item.uri === localUri, 'local playlist track wins over catalog');
+  assert(localPick.item._playlistUri === 'spotify:playlist:local', 'local playlist context kept');
+
+  // Matchers verify real playback rather than trusting the API call blindly.
+  assert(
+    trackMatcher({ uri: 'spotify:track:x', name: 'X' })({
+      is_playing: true,
+      item: { uri: 'spotify:track:x', name: 'X' },
+    }),
+    'track matcher positive',
+  );
+  assert(
+    !trackMatcher({ uri: 'spotify:track:x', name: 'X' })({
+      is_playing: true,
+      item: { uri: 'spotify:track:y', name: 'Y' },
+    }),
+    'track matcher negative',
+  );
+  assert(
+    playlistMatcher(
+      { uri: 'spotify:playlist:p' },
+      { uri: 'spotify:track:x', name: 'X' },
+    )({
+      is_playing: true,
+      context: { uri: 'spotify:playlist:p' },
+      item: { uri: 'spotify:track:x', name: 'X' },
+    }),
+    'playlist matcher positive',
+  );
+
+  // 13. Spotify Desktop local-files.bnk heuristic parser.
+  const bnk = Buffer.from(
+    'SPCO\0\0Sample Title\0\0Demo Artist\0\0Demo Album\0\0C:\\Music\\Demo Artist - Sample Title.mp3\0\0xx',
+    'utf8',
+  );
+  const parsedBnk = parseLocalFilesFromBnkBuffer(bnk);
+  assert(parsedBnk.length === 1, 'local-files.bnk entry count');
+  assert(parsedBnk[0].title === 'Sample Title', 'local-files.bnk title');
+  assert(parsedBnk[0].artist === 'Demo Artist', 'local-files.bnk artist');
+  assert(parsedBnk[0].album === 'Demo Album', 'local-files.bnk album');
+  assert(
+    parsedBnk[0].path === 'C:\\Music\\Demo Artist - Sample Title.mp3',
+    'local-files.bnk path',
+  );
+
+  // 14. Local metadata may differ from filename tags; filename aliases still
+  //     resolve generic queries.
+  const aliasLocal = normalizeTrack(
+    {
+      uri: 'spotify:local:Demo+Artist::Wrong+Tag:0',
+      name: 'Wrong Tag',
+      artists: [{ name: 'Demo Artist' }],
+      is_local: true,
+    },
+    {
+      _localPath: 'C:\\Music\\Demo Artist - Sample Title.mp3',
+      _localFileTitle: 'Sample Title',
+      _localFileArtist: 'Demo Artist',
+    },
+  );
+  const aliasPick = rankTracksForIntent(
+    buildIntent({ query: 'Sample Title Demo Artist' }),
+    [aliasLocal],
+  )[0];
+  assert(aliasPick?.track?.uri === aliasLocal.uri, 'local filename alias matching');
   return true;
 }
 
@@ -2311,6 +3203,18 @@ async function livePick(query) {
     console.log(`PICK LIKED: ${(resolution.tracks || []).length} tracks`);
   }
 }
+
+export {
+  buildIntent,
+  defaultDeps,
+  evaluateTrack,
+  loadLibrary,
+  loadLocalFilesBnk,
+  parseLocalFilesFromBnkBuffer,
+  parseMusicIntent,
+  rankTracksForIntent,
+  resolveMusicIntent,
+};
 
 const entry = process.argv[1] || '';
 if (process.argv[2] === '--self-test') {

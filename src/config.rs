@@ -693,11 +693,52 @@ fn tts_percent(volume: f32) -> u8 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyUse {
     Llm,
     Stt,
     Tts,
+}
+
+fn llm_provider_secret_name(provider: LlmProvider) -> Option<&'static str> {
+    match provider {
+        LlmProvider::Opencode => Some(crate::secrets::OPENCODE_API_KEY),
+        LlmProvider::Openai => Some(crate::secrets::OPENAI_API_KEY),
+        LlmProvider::Openrouter => Some(crate::secrets::OPENROUTER_API_KEY),
+        LlmProvider::Groq => Some(crate::secrets::GROQ_API_KEY),
+        LlmProvider::Deepseek => Some(crate::secrets::DEEPSEEK_API_KEY),
+        LlmProvider::Gemini => Some(crate::secrets::GEMINI_API_KEY),
+        LlmProvider::Anthropic => Some(crate::secrets::ANTHROPIC_API_KEY),
+        LlmProvider::Ollama => None,
+        LlmProvider::Custom => Some(crate::secrets::CUSTOM_LLM_API_KEY),
+    }
+}
+
+fn llm_provider_env_names(provider: LlmProvider, active: LlmProvider) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = match provider {
+        LlmProvider::Opencode => {
+            if provider == active {
+                vec!["LLM_API_KEY", "OPENCODE_API_KEY"]
+            } else {
+                vec!["OPENCODE_API_KEY"]
+            }
+        }
+        LlmProvider::Openai => vec!["OPENAI_API_KEY"],
+        LlmProvider::Openrouter => vec!["OPENROUTER_API_KEY"],
+        LlmProvider::Groq => vec!["GROQ_API_KEY"],
+        LlmProvider::Deepseek => vec!["DEEPSEEK_API_KEY"],
+        LlmProvider::Gemini => vec!["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        LlmProvider::Anthropic => vec!["ANTHROPIC_API_KEY"],
+        LlmProvider::Ollama => Vec::new(),
+        LlmProvider::Custom => vec!["CUSTOM_LLM_API_KEY"],
+    };
+    if provider == active
+        && !names.contains(&"LLM_API_KEY")
+        && !matches!(provider, LlmProvider::Ollama)
+    {
+        names.push("LLM_API_KEY");
+    }
+    names
 }
 
 fn parse_speech_mode(raw: Option<&str>) -> SpeechMode {
@@ -1346,21 +1387,22 @@ impl Config {
         if let Some(value) = stored {
             return value;
         }
-        let env_names: &[&str] = match (usage, provider) {
-            (KeyUse::Llm, "opencode") => &["LLM_API_KEY", "OPENCODE_API_KEY"],
-            (KeyUse::Llm, "anthropic") => &["ANTHROPIC_API_KEY"],
-            (KeyUse::Llm, "gemini") => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-            (KeyUse::Llm, "custom") => &["CUSTOM_LLM_API_KEY", "LLM_API_KEY"],
-            (KeyUse::Stt, "custom") => &["CUSTOM_STT_API_KEY"],
-            (KeyUse::Tts, "custom") => &["CUSTOM_TTS_API_KEY"],
-            (KeyUse::Tts, "elevenlabs") => &["ELEVENLABS_API_KEY"],
-            (KeyUse::Llm, "openai") | (KeyUse::Stt, "openai") | (KeyUse::Tts, "openai") => {
-                &["OPENAI_API_KEY"]
-            }
-            (KeyUse::Llm, "openrouter") => &["OPENROUTER_API_KEY"],
-            (_, "groq") => &["GROQ_API_KEY"],
-            (KeyUse::Llm, "deepseek") => &["DEEPSEEK_API_KEY"],
-            _ => &[],
+        let env_names: Vec<&str> = match usage {
+            KeyUse::Llm => LlmProvider::from_id_checked(provider)
+                .map(|provider| llm_provider_env_names(provider, self.llm_provider))
+                .unwrap_or_default(),
+            KeyUse::Stt => match provider {
+                "openai" => vec!["OPENAI_API_KEY"],
+                "groq" => vec!["GROQ_API_KEY"],
+                "custom" => vec!["CUSTOM_STT_API_KEY"],
+                _ => Vec::new(),
+            },
+            KeyUse::Tts => match provider {
+                "openai" => vec!["OPENAI_API_KEY"],
+                "elevenlabs" => vec!["ELEVENLABS_API_KEY"],
+                "custom" => vec!["CUSTOM_TTS_API_KEY"],
+                _ => Vec::new(),
+            },
         };
         env_names
             .iter()
@@ -1370,8 +1412,32 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// Resolve the provider key and where it came from (`app`, `env`, `local`,
+    /// or `none`). Used by the model picker to auto-detect every provider that
+    /// has a usable key instead of only the currently selected one.
+    pub fn llm_provider_key_info(&self, provider: LlmProvider) -> (String, &'static str) {
+        if provider == LlmProvider::Ollama {
+            return (String::new(), "local");
+        }
+        if let Some(secret_name) = llm_provider_secret_name(provider)
+            && let Some(value) = crate::secrets::get(&self.db_path, secret_name)
+        {
+            return (value, "app");
+        }
+        let env_names = llm_provider_env_names(provider, self.llm_provider);
+        for name in env_names {
+            if let Ok(value) = std::env::var(name) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return (trimmed.to_string(), "env");
+                }
+            }
+        }
+        (String::new(), "none")
+    }
+
     pub fn llm_provider_api_key(&self, provider: LlmProvider) -> String {
-        self.provider_key(provider.as_str(), KeyUse::Llm)
+        self.llm_provider_key_info(provider).0
     }
 
     pub fn stt_provider_api_key(&self, provider: &str) -> String {
@@ -1671,7 +1737,10 @@ fn build_chat_url(base: &str) -> String {
 /// 2. the executable's directory;
 /// 3. the repository root when the executable lives in `target\debug` or
 ///    `target\release`;
-/// 4. the compile-time manifest directory, as a development-only fallback.
+/// 4. the detected application directory (`app_dir()`).
+///
+/// No compile-time path is consulted, so a copied release binary never reads
+/// configs or data from the build machine's repository.
 pub fn resolve_runtime_path(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     if path.is_absolute() {
@@ -1681,19 +1750,15 @@ pub fn resolve_runtime_path(path: impl AsRef<Path>) -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    resolve_with_bases(
-        path,
-        &cwd,
-        exe_dir.as_deref(),
-        option_env!("CARGO_MANIFEST_DIR").map(Path::new),
-    )
+    let app_root = app_dir();
+    resolve_with_bases(path, &cwd, exe_dir.as_deref(), Some(&app_root))
 }
 
 fn candidates_for(
     path: &Path,
     cwd: &Path,
     exe_dir: Option<&Path>,
-    manifest: Option<&Path>,
+    app_root: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     push_unique(&mut candidates, cwd.join(path));
@@ -1705,8 +1770,8 @@ fn candidates_for(
             push_unique(&mut candidates, root.join(path));
         }
     }
-    if let Some(manifest) = manifest {
-        push_unique(&mut candidates, manifest.join(path));
+    if let Some(app_root) = app_root {
+        push_unique(&mut candidates, app_root.join(path));
     }
     candidates
 }
@@ -1715,9 +1780,9 @@ fn resolve_with_bases(
     path: &Path,
     cwd: &Path,
     exe_dir: Option<&Path>,
-    manifest: Option<&Path>,
+    app_root: Option<&Path>,
 ) -> PathBuf {
-    let candidates = candidates_for(path, cwd, exe_dir, manifest);
+    let candidates = candidates_for(path, cwd, exe_dir, app_root);
     candidates
         .iter()
         .find(|candidate| candidate.exists())
@@ -1732,10 +1797,16 @@ fn push_unique(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
 }
 
 fn is_cargo_profile(dir: &Path) -> bool {
-    matches!(
+    if !matches!(
         dir.file_name().and_then(|name| name.to_str()),
         Some("debug" | "release")
-    )
+    ) {
+        return false;
+    }
+    dir.ancestors()
+        .skip(1)
+        .take(2)
+        .any(|parent| parent.file_name().and_then(|name| name.to_str()) == Some("target"))
 }
 
 fn env_path(key: &str, default: &str) -> PathBuf {
@@ -1820,7 +1891,7 @@ fn barge_in_min_rms_from(raw: Option<&str>) -> f32 {
     raw.and_then(|value| value.trim().parse::<f32>().ok())
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.001, 0.1))
-        .unwrap_or(0.09)
+        .unwrap_or(0.03)
 }
 
 fn barge_speech_trigger_ms_from(raw: Option<&str>) -> u64 {
@@ -1906,13 +1977,13 @@ mod tests {
     fn path_candidates_follow_runtime_fallback_order() {
         let cwd = Path::new("work");
         let exe_dir = Path::new("repo").join("target").join("release");
-        let manifest = Path::new("build").join("manifest");
+        let app_root = Path::new("app");
 
         let candidates = candidates_for(
             Path::new("apps.json"),
             cwd,
             Some(exe_dir.as_path()),
-            Some(manifest.as_path()),
+            Some(app_root),
         );
 
         assert_eq!(
@@ -1921,7 +1992,7 @@ mod tests {
                 cwd.join("apps.json"),
                 exe_dir.join("apps.json"),
                 Path::new("repo").join("apps.json"),
-                manifest.join("apps.json"),
+                app_root.join("apps.json"),
             ]
         );
     }
@@ -1943,6 +2014,21 @@ mod tests {
                 exe_dir.join("apps.json"),
             ]
         );
+
+        let release_dir = Path::new("repo").join("release");
+        let candidates = candidates_for(
+            Path::new("apps.json"),
+            Path::new("work"),
+            Some(release_dir.as_path()),
+            None,
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                Path::new("work").join("apps.json"),
+                release_dir.join("apps.json"),
+            ]
+        );
     }
 
     #[test]
@@ -1951,8 +2037,8 @@ mod tests {
         let cwd = root.join("work");
         let exe_dir = root.join("repo").join("target").join("release");
         let repo_root = root.join("repo");
-        let manifest = root.join("manifest");
-        for dir in [&cwd, &exe_dir, &repo_root, &manifest] {
+        let app_root = root.join("app");
+        for dir in [&cwd, &exe_dir, &repo_root, &app_root] {
             fs::create_dir_all(dir).unwrap();
         }
 
@@ -1962,7 +2048,7 @@ mod tests {
                 relative,
                 &cwd,
                 Some(exe_dir.as_path()),
-                Some(manifest.as_path()),
+                Some(app_root.as_path()),
             )
         };
 
@@ -1977,16 +2063,16 @@ mod tests {
         fs::write(cwd.join(relative), "{}").unwrap();
         assert_eq!(resolve(), cwd.join(relative));
 
-        // For target\release builds the repo root wins over the manifest dir.
+        // For target\release builds the repo root wins over the app directory.
         fs::remove_file(cwd.join(relative)).unwrap();
         fs::remove_file(exe_dir.join(relative)).unwrap();
         fs::write(repo_root.join(relative), "{}").unwrap();
         assert_eq!(resolve(), repo_root.join(relative));
 
-        // The compile-time manifest dir is the last resort.
+        // The detected app directory is the last resort.
         fs::remove_file(repo_root.join(relative)).unwrap();
-        fs::write(manifest.join(relative), "{}").unwrap();
-        assert_eq!(resolve(), manifest.join(relative));
+        fs::write(app_root.join(relative), "{}").unwrap();
+        assert_eq!(resolve(), app_root.join(relative));
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2069,6 +2155,52 @@ mod tests {
 
         crate::secrets::set(&cfg.db_path, crate::secrets::TAVILY_API_KEY, None).unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_env_names_use_specific_keys_and_active_generic_fallback() {
+        assert_eq!(
+            llm_provider_env_names(LlmProvider::Opencode, LlmProvider::Opencode),
+            vec!["LLM_API_KEY", "OPENCODE_API_KEY"]
+        );
+        assert_eq!(
+            llm_provider_env_names(LlmProvider::Opencode, LlmProvider::Openai),
+            vec!["OPENCODE_API_KEY"]
+        );
+        assert_eq!(
+            llm_provider_env_names(LlmProvider::Openai, LlmProvider::Openai),
+            vec!["OPENAI_API_KEY", "LLM_API_KEY"]
+        );
+        assert_eq!(
+            llm_provider_env_names(LlmProvider::Openrouter, LlmProvider::Openai),
+            vec!["OPENROUTER_API_KEY"]
+        );
+        assert_eq!(
+            llm_provider_env_names(LlmProvider::Gemini, LlmProvider::Gemini),
+            vec!["GEMINI_API_KEY", "GOOGLE_API_KEY", "LLM_API_KEY"]
+        );
+        assert!(llm_provider_env_names(LlmProvider::Ollama, LlmProvider::Ollama).is_empty());
+    }
+
+    #[test]
+    fn provider_key_info_prefers_dpapi_store() {
+        let dir = test_dir("provider-key-dpapi");
+        let db_path = dir.join("jarvis.db");
+        crate::secrets::set(
+            &db_path,
+            crate::secrets::GROQ_API_KEY,
+            Some("stored-groq-key"),
+        )
+        .unwrap();
+        let mut cfg = Config::from_env().unwrap();
+        cfg.db_path = db_path;
+        let (key, source) = cfg.llm_provider_key_info(LlmProvider::Groq);
+        assert_eq!(key, "stored-groq-key");
+        assert_eq!(source, "app");
+        let (ollama_key, ollama_source) = cfg.llm_provider_key_info(LlmProvider::Ollama);
+        assert!(ollama_key.is_empty());
+        assert_eq!(ollama_source, "local");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2381,12 +2513,12 @@ mod tests {
 
     #[test]
     fn barge_min_rms_defaults_and_clamps() {
-        assert_eq!(barge_in_min_rms_from(None), 0.09);
+        assert_eq!(barge_in_min_rms_from(None), 0.03);
         assert_eq!(barge_in_min_rms_from(Some("0.02")), 0.02);
-        assert_eq!(barge_in_min_rms_from(Some("bad")), 0.09);
+        assert_eq!(barge_in_min_rms_from(Some("bad")), 0.03);
         assert_eq!(barge_in_min_rms_from(Some("0.0001")), 0.001);
         assert_eq!(barge_in_min_rms_from(Some("5")), 0.1);
-        assert_eq!(barge_in_min_rms_from(Some("NaN")), 0.09);
+        assert_eq!(barge_in_min_rms_from(Some("NaN")), 0.03);
     }
 
     #[test]

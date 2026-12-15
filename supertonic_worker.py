@@ -69,7 +69,7 @@ def main() -> int:
                 clean = normalize_for_ru_silero(raw_text, stress=False)
                 lang = str(request.get("lang") or LANG)
 
-            if not clean:
+            if not clean or not any(ch.isalnum() for ch in clean):
                 reply({"ok": True, "path": out, "skipped": True})
                 continue
 

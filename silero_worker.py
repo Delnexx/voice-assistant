@@ -79,7 +79,7 @@ def main() -> int:
 
             if audio is None:
                 clean_ru = normalize_for_ru_silero(raw_text)
-                if not clean_ru:
+                if not clean_ru or not any(ch.isalnum() for ch in clean_ru):
                     # Punctuation/emoji-only chunk: skip silently, not an error.
                     reply({"ok": True, "path": out, "skipped": True})
                     continue

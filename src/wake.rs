@@ -558,6 +558,13 @@ fn run_listener(
             return Ok(());
         }
     };
+    let input_name = audio::input_name(&cfg);
+    let mut loopback_route = audio::is_loopback_route(&input_name, &audio::default_output_name());
+    if loopback_route && cfg.voice_barge_mode == BargeMode::Live {
+        eprintln!(
+            "wake: live barge-in disabled: input «{input_name}» is a render loopback of the current output"
+        );
+    }
 
     if let Err(err) = stream.play() {
         let _ = ready.send(Err(format!("не удалось запустить микрофон: {err}")));
@@ -574,20 +581,24 @@ fn run_listener(
     let mut loopback_rebuild_due = loopback.is_none() || aec.is_none();
     let mut loopback_retry_at = Instant::now();
     let mut loopback_backoff = Duration::from_millis(500);
-    let initial_live = live_barge_ready(
-        cfg.voice_barge_mode,
-        cfg.aec_enabled,
-        aec.is_some(),
-        loopback_frames.is_some(),
-        loopback_healthy.load(Ordering::SeqCst),
-        true,
-    );
+    let loopback_present = loopback_frames.is_some();
+    let loopback_ok = loopback_healthy.load(Ordering::SeqCst);
+    let initial_live = !loopback_route
+        && live_barge_ready(
+            cfg.voice_barge_mode,
+            cfg.aec_enabled,
+            aec.is_some(),
+            loopback_present,
+            loopback_ok,
+            true,
+        );
     if cfg.debug {
         eprintln!(
-            "[{}] [wake] aec={} loopback={} barge_mode={} live_barge={}",
+            "[{}] [wake] aec={} ns={} loopback={} barge_mode={} live_barge={}",
             config::log_timestamp(),
-            aec.is_some(),
-            loopback_frames.is_some(),
+            cfg.aec_enabled && aec.is_some() && loopback_present && loopback_ok,
+            cfg.noise_suppression && aec.is_some(),
+            loopback_present,
             cfg.voice_barge_mode.as_str(),
             initial_live
         );
@@ -686,6 +697,12 @@ fn run_listener(
         let route_changed = route_epoch_now != route_epoch;
         if route_changed {
             route_epoch = route_epoch_now;
+            loopback_route = audio::is_loopback_route(&input_name, &audio::default_output_name());
+            if loopback_route && cfg.voice_barge_mode == BargeMode::Live {
+                eprintln!(
+                    "wake: live barge-in disabled: input «{input_name}» is a render loopback of the current output"
+                );
+            }
         }
         let stream_invalid = loopback
             .as_ref()
@@ -839,14 +856,15 @@ fn run_listener(
                     }
 
                     let warmup_ready = barge_ready_at.is_none_or(|at| Instant::now() >= at);
-                    let live_barge = live_barge_ready(
-                        voice_barge_mode,
-                        cfg.aec_enabled,
-                        aec.is_some(),
-                        loopback_frames.is_some(),
-                        loopback_healthy.load(Ordering::SeqCst),
-                        warmup_ready,
-                    );
+                    let live_barge = !loopback_route
+                        && live_barge_ready(
+                            voice_barge_mode,
+                            cfg.aec_enabled,
+                            aec.is_some(),
+                            loopback_frames.is_some(),
+                            loopback_healthy.load(Ordering::SeqCst),
+                            warmup_ready,
+                        );
                     if barge
                         && live_barge
                         && segmenter.is_speech()
@@ -1259,7 +1277,7 @@ fn process_segment(
                     pause_control(control);
                     emit_command(event_tx, barge_tx, last_metrics, cmd, metrics);
                 }
-            } else if barge && heard.split_whitespace().count() <= 4 && is_stop_phrase(&heard) {
+            } else if barge && heard.split_whitespace().count() <= 5 && is_stop_phrase(&heard) {
                 if debug {
                     eprintln!(
                         "[{}] [wake] barge stop phrase matched: {heard}",
@@ -1700,22 +1718,37 @@ fn is_stop_phrase(text: &str) -> bool {
         .chars()
         .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
         .collect::<String>();
-    let first = normalized.split_whitespace().next().unwrap_or("");
-    matches!(
-        first,
-        "стоп"
-            | "стой"
-            | "хватит"
-            | "замолчи"
-            | "заткнись"
-            | "тихо"
-            | "отмена"
-            | "перестань"
-            | "stop"
-            | "shut"
-            | "quiet"
-            | "enough"
-    )
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 5 {
+        return false;
+    }
+    let is_stop = |token: &str| {
+        matches!(
+            token,
+            "стоп"
+                | "стой"
+                | "хватит"
+                | "замолчи"
+                | "заткнись"
+                | "тихо"
+                | "отмена"
+                | "перестань"
+                | "stop"
+                | "shut"
+                | "quiet"
+                | "enough"
+        )
+    };
+    let is_polite = |token: &str| {
+        matches!(
+            token,
+            "пожалуйста" | "please" | "уже" | "now" | "прямо" | "сейчас"
+        )
+    };
+    if is_stop(tokens[0]) || is_stop(tokens[tokens.len() - 1]) {
+        return true;
+    }
+    tokens.len() >= 2 && is_stop(tokens[1]) && tokens[2..].iter().all(|token| is_polite(token))
 }
 
 fn is_filler(token: &str) -> bool {
@@ -2573,6 +2606,9 @@ mod tests {
         assert!(super::is_stop_phrase("Стоп."));
         assert!(super::is_stop_phrase("хватит, Джарвис"));
         assert!(super::is_stop_phrase("замолчи пожалуйста"));
+        assert!(super::is_stop_phrase("Javier Stop."));
+        assert!(super::is_stop_phrase("Джарвис, стоп"));
+        assert!(super::is_stop_phrase("Javier stop please"));
         assert!(!super::is_stop_phrase("включи стоп-кран"));
         assert!(!super::is_stop_phrase("не то"));
     }

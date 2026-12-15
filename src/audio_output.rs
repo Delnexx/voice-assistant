@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
@@ -31,12 +32,21 @@ pub struct AudioDevice {
     pub volume_percent: u8,
 }
 
+struct TempCsv(PathBuf);
+
+impl Drop for TempCsv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn list(cfg: &Config) -> Result<Vec<AudioDevice>> {
     let _guard = svv_lock();
     let csv_path = cfg
         .temp_dir
         .join(format!("svv_devices_{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&csv_path);
+    let _csv_cleanup = TempCsv(csv_path.clone());
 
     let mut command = Command::new(&cfg.soundvolumeview_bin);
     command.arg("/scomma").arg(&csv_path);

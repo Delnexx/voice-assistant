@@ -99,7 +99,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first — prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query; use fetch_page only for a specific authoritative URL when snippets are insufficient.",
+                "description": "Search the web for fresh information: news, prices, patches, release notes, changelogs, versions, game release dates, PC builds and specs. Use the current user message; translate game and tech queries to English. NEVER use for finding/playing music, tracks, artists or playlists — call play_music or mcp__spotify__play instead. For GitHub projects, releases, changelogs and version numbers, results automatically include official GitHub release notes first — prefer those over blog snippets and never open browser tabs for research; if the returned GitHub release already contains the full changelog body, do not call fetch_page for the same URL. Prefer one well-targeted query; use fetch_page only for a specific authoritative URL when snippets are insufficient.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -396,10 +396,13 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "open_url",
-                "description": "Open an http/https URL in the user's default browser. Use ONLY when the user explicitly asks to open a site or page. Never use open_url to search, verify facts, or show source links — use web_search/fetch_page for research.",
+                "description": "Open an http/https URL in the default browser or in a specific browser requested by the user. Use ONLY when the user explicitly asks to open a site or page. If the user says 'в браузере Brave/Chrome/Firefox/Edge', pass the browser parameter and do NOT call open_app for the browser first. Never use open_url to search, verify facts, show source links, or look up/play music — use web_search/fetch_page for research and play_music/mcp__spotify__play for music.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"url": {"type": "string"}},
+                    "properties": {
+                        "url": {"type": "string", "description": "http/https URL to open"},
+                        "browser": {"type": "string", "description": "Optional browser name/alias when explicitly requested, e.g. brave, chrome, firefox, msedge, yandex. Omit for the system default browser."}
+                    },
                     "required": ["url"]
                 }
             }
@@ -454,7 +457,7 @@ pub fn schema() -> Value {
             "type": "function",
             "function": {
                 "name": "fetch_page",
-                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when a specific authoritative page (official GitHub release/changelog, docs, article) is needed to answer accurately; do not open browser tabs for this.",
+                "description": "Fetch a full web page and return readable plain text (up to ~6000 chars). Use when a specific authoritative page (official GitHub release/changelog, docs, article) is needed to answer accurately; do not use for music lookup and do not open browser tabs for this.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -637,7 +640,7 @@ pub async fn execute_timed(
     if let Some(result) = crate::mcp::call(name, &args).await {
         let output = match result {
             Ok(text) => text,
-            Err(err) => format!("Ошибка инструмента {name}: {err}"),
+            Err(err) => format!("Ошибка инструмента {name}: {err:#}"),
         };
         return ToolExecOutcome {
             output,
@@ -658,7 +661,7 @@ pub async fn execute_timed(
         .await;
         let output = match result {
             Ok(text) => text,
-            Err(err) => format!("Ошибка инструмента {name}: {err}"),
+            Err(err) => format!("Ошибка инструмента {name}: {err:#}"),
         };
         return ToolExecOutcome {
             output,
@@ -801,7 +804,14 @@ pub async fn execute_timed(
             )
             .await
         }
-        "open_url" => open_url(args["url"].as_str().unwrap_or("")).await,
+        "open_url" => {
+            open_url(
+                cfg,
+                args["url"].as_str().unwrap_or(""),
+                args["browser"].as_str().unwrap_or(""),
+            )
+            .await
+        }
         "audio_output" => {
             run_audio_output(
                 cfg,
@@ -833,7 +843,7 @@ pub async fn execute_timed(
 
     let output = match result {
         Ok(text) => text,
-        Err(err) => format!("Ошибка инструмента {name}: {err}"),
+        Err(err) => format!("Ошибка инструмента {name}: {err:#}"),
     };
     ToolExecOutcome {
         output,
@@ -2442,7 +2452,7 @@ fn configured_apps(cfg: &Config) -> Result<Vec<pc_control::AppEntry>> {
             .map(|(name, target)| pc_control::AppEntry {
                 name: name.clone(),
                 target: target.clone(),
-                source: pc_control::AppSource::Configured,
+                source: pc_control::AppSource::PcMap,
             }),
     );
     entries.sort_by_key(|entry| entry.name.clone());
@@ -4231,29 +4241,25 @@ async fn run_command(cfg: &Config, command: &str, cwd: &str, shell: &str) -> Res
     Ok(truncate(&text, 4000))
 }
 
-async fn open_url(url: &str) -> Result<String> {
+async fn open_url(cfg: &Config, url: &str, browser: &str) -> Result<String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         anyhow::bail!("разрешены только http/https ссылки");
     }
-    open_external_url(url).await?;
-    Ok(format!("Открыл {url}"))
+    let browser = browser.trim();
+    if browser.is_empty() {
+        pc_control::open_external_url(url).await?;
+        return Ok(format!("Открыл {url}"));
+    }
+    let configured = configured_apps(cfg)?;
+    pc_control::open_external_url_in_browser(browser, url, configured).await
 }
 
-/// Open an HTTP(S) URL in the user's default browser. Shared by the model
-/// `open_url` tool and the desktop source chips. Uses `explorer.exe` instead
-/// of `cmd /C start` so search-result URLs are never parsed by a shell.
+/// Open an HTTP(S) URL in the user's default browser via ShellExecuteW. Shared
+/// by the model `open_url` tool and the desktop source chips. Never shells out
+/// to `explorer.exe` (which can open Documents instead of the URL).
 pub async fn open_external_url(url: &str) -> Result<()> {
-    let url = url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        anyhow::bail!("URL must start with http:// or https://");
-    }
-    let mut command = tokio::process::Command::new("explorer.exe");
-    command.arg(url);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    command.spawn().context("failed to open URL")?;
-    Ok(())
+    pc_control::open_external_url(url).await
 }
 
 async fn get_weather(client: &reqwest::Client, city: &str) -> Result<String> {

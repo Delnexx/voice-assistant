@@ -5,6 +5,7 @@ import {
   getTtsVolume,
   interruptTurn,
   isMainWindowVisible,
+  isWindowMaximized,
   listAudioOutputs,
   listenConfirmRequest,
   listenDownloadProgress,
@@ -12,6 +13,7 @@ import {
   listenMainVisibility,
   listenSettingsChanged,
   listenTranscript,
+  listenWindowResized,
   resolveConfirmation,
   saveSettings,
   sendAsk,
@@ -104,6 +106,7 @@ function sourceCountLabel(count: number): string {
 
 function traceForToolStarted(name?: string, detail?: string): string | null {
   const clean = (detail ?? "").trim();
+  if (!name) return null;
   switch (name) {
     case "web_search":
       return clean ? `Ищу в интернете: «${clean}»` : "Поиск в интернете";
@@ -113,8 +116,37 @@ function traceForToolStarted(name?: string, detail?: string): string | null {
       return clean ? `Уточняю погоду: ${clean}` : "Уточняю погоду";
     case "see_screen":
       return "Смотрю на экран";
-    default:
-      return null;
+    case "play_music":
+    case "mcp__spotify__play":
+    case "spotify_dj":
+      return clean ? `Включаю: ${clean}` : "Включаю музыку";
+    case "play_playlist":
+    case "play_playlist_track":
+    case "play_set":
+      return clean ? `Включаю плейлист: ${clean}` : "Включаю плейлист";
+    case "spotify_control":
+    case "media_control":
+    case "mcp__spotify__control":
+      return clean ? `Управляю воспроизведением: ${clean}` : "Управляю воспроизведением";
+    case "spotify_queue":
+    case "mcp__spotify__queue":
+      return "Управляю очередью Spotify";
+    case "spotify_devices":
+    case "mcp__spotify__devices":
+      return "Проверяю устройства Spotify";
+    case "mcp__spotify__search":
+      return clean ? `Ищу в Spotify: ${clean}` : "Ищу в Spotify";
+    case "mcp__spotify__status":
+      return "Проверяю, что играет в Spotify";
+    case "mcp__spotify__playlists":
+    case "mcp__spotify__playlist":
+      return "Смотрю плейлисты Spotify";
+    case "mcp__spotify__whoami":
+      return "Проверяю аккаунт Spotify";
+    default: {
+      const label = actionLabelForTool(name);
+      return clean ? `${label}: ${clean}` : label;
+    }
   }
 }
 
@@ -132,10 +164,22 @@ function actionLabelForTool(name?: string): string {
     case "play_playlist":
     case "play_playlist_track":
     case "play_set":
+    case "mcp__spotify__play":
+    case "mcp__spotify__playlist":
       return "Включаю музыку";
     case "spotify_control":
     case "media_control":
+    case "mcp__spotify__control":
       return "Управляю воспроизведением";
+    case "spotify_queue":
+    case "mcp__spotify__queue":
+      return "Управляю очередью Spotify";
+    case "mcp__spotify__status":
+      return "Проверяю, что играет в Spotify";
+    case "mcp__spotify__search":
+      return "Ищу в Spotify";
+    case "mcp__spotify__playlists":
+      return "Смотрю плейлисты Spotify";
     case "audio_output":
       return "Настраиваю звук";
     case "window_control":
@@ -168,8 +212,14 @@ function traceForToolFinished(
       return lower.includes("ошибка") ? null : "Снимок экрана проанализирован";
     case "get_weather":
       return lower.includes("ошибка") ? null : "Погода получена";
-    default:
-      return null;
+    default: {
+      const clean = summarizeToolResult(summary ?? "").split("\n")[0]?.trim() ?? "";
+      if (!clean) return null;
+      if (clean.toLowerCase().startsWith("ошибка")) {
+        return clean.length > 150 ? `Ошибка: ${clean.slice(0, 150)}…` : `Ошибка: ${clean}`;
+      }
+      return clean.length > 170 ? `${clean.slice(0, 170)}…` : clean;
+    }
   }
 }
 
@@ -211,12 +261,15 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const [activity, setActivity] = useState<ToolActivity | null>(null);
   const [liveSources, setLiveSources] = useState<SourceLink[]>([]);
   const [liveTrace, setLiveTrace] = useState<string[]>([]);
+  const [liveReasoning, setLiveReasoning] = useState("");
   const [draftReply, setDraftReply] = useState("");
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
+  const [maximized, setMaximized] = useState(false);
   const levelRef = useRef<AudioLevel>(initial.audio_level);
   const pendingSourcesRef = useRef<SourceLink[]>([]);
   const pendingTraceRef = useRef<string[]>([]);
+  const pendingPhasesRef = useRef<string[]>([]);
   const sawDeltasRef = useRef(false);
   const busyRef = useRef(false);
   const outputTimer = useRef<number | undefined>(undefined);
@@ -396,12 +449,34 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
 
   useEffect(() => {
     let active = true;
+    let unlisten = () => {};
+    const refresh = () => {
+      void isWindowMaximized().then((value) => {
+        if (active) setMaximized(value);
+      });
+    };
+    refresh();
+    void listenWindowResized(refresh)
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     let unlistenTranscript = () => {};
     let unlistenConfirm = () => {};
     void listenTranscript((next) => {
       if (!active) return;
       pendingSourcesRef.current = [];
       pendingTraceRef.current = [];
+      pendingPhasesRef.current = [];
       sawDeltasRef.current = false;
       busyRef.current = false;
       setTranscript(next);
@@ -409,6 +484,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
       setActivity(null);
       setLiveSources([]);
       setLiveTrace([]);
+      setLiveReasoning("");
       setDraftReply("");
     }).then((stop) => {
       if (active) unlistenTranscript = stop;
@@ -443,12 +519,17 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           setDraftReply("");
           setLiveSources([]);
           setLiveTrace([]);
+          setLiveReasoning("");
           pendingTraceRef.current = [];
+          pendingPhasesRef.current = [];
           sawDeltasRef.current = false;
         }
         if (next === "thinking") {
           busyRef.current = true;
           setStreaming(true);
+        }
+        if (next === "speaking") {
+          setActivity({ label: "Отвечаю", detail: "Озвучиваю ответ…" });
         }
         void applyIslandMode(islandModeRef.current, next);
       } else if (event.type === "audio_level") {
@@ -465,11 +546,13 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         if (data.text?.trim() || (data.attachments?.length ?? 0) > 0) {
           pendingSourcesRef.current = [];
           pendingTraceRef.current = [];
+          pendingPhasesRef.current = [];
           sawDeltasRef.current = false;
           busyRef.current = true;
           setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
           setLiveSources([]);
           setLiveTrace([]);
+          setLiveReasoning("");
           setDraftReply("");
           setTranscript((current) => [
             ...current.slice(-499),
@@ -486,10 +569,24 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         const data = event.data as { label?: string; detail?: string };
         if (data.label?.trim()) {
           busyRef.current = true;
+          const step = [data.label.trim(), data.detail?.trim()].filter(Boolean).join(": ");
+          if (
+            step &&
+            pendingPhasesRef.current[pendingPhasesRef.current.length - 1] !== step
+          ) {
+            pendingPhasesRef.current = [...pendingPhasesRef.current, step];
+          }
           setActivity({
             label: data.label.trim(),
             detail: data.detail?.trim() || undefined,
           });
+          setStreaming(true);
+        }
+      } else if (event.type === "assistant_reasoning_delta") {
+        const delta = String(event.data ?? "");
+        if (delta) {
+          busyRef.current = true;
+          setLiveReasoning((current) => (current + delta).slice(0, 16000));
           setStreaming(true);
         }
       } else if (event.type === "assistant_delta") {
@@ -506,16 +603,23 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           setDraftReply((current) => (current ? `${current} ${sentence}` : sentence));
         }
       } else if (event.type === "assistant_reply") {
-        const data = event.data as { text?: string; interrupted?: boolean };
+        const data = event.data as {
+          text?: string;
+          reasoning?: string;
+          interrupted?: boolean;
+        };
         const sources = pendingSourcesRef.current;
         const trace = pendingTraceRef.current;
+        const finalTrace = trace;
         pendingSourcesRef.current = [];
         pendingTraceRef.current = [];
+        pendingPhasesRef.current = [];
         sawDeltasRef.current = false;
         busyRef.current = false;
         setActivity(null);
         setLiveSources([]);
         setLiveTrace([]);
+        setLiveReasoning("");
         setDraftReply("");
         setStreaming(false);
         if (data.text?.trim()) {
@@ -526,7 +630,8 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
               text: data.text!,
               at: Date.now(),
               sources: sources.length > 0 ? sources : undefined,
-              trace: trace.length > 0 ? trace : undefined,
+              trace: finalTrace.length > 0 ? finalTrace : undefined,
+              reasoning: data.reasoning?.trim() ? data.reasoning : undefined,
             },
           ]);
         }
@@ -624,10 +729,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
         setActivity(null);
         setLiveSources([]);
         setLiveTrace([]);
+        setLiveReasoning("");
         setDraftReply("");
         setStreaming(false);
         pendingSourcesRef.current = [];
         pendingTraceRef.current = [];
+        pendingPhasesRef.current = [];
         sawDeltasRef.current = false;
         if (duringTurn) {
           setTranscript((current) => [
@@ -777,16 +884,22 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   };
 
   const submit = async (attachments: ChatAttachmentInput[] = []) => {
+    if (busyRef.current) {
+      showNotice("Дождитесь окончания ответа или нажмите «Прервать».");
+      return;
+    }
     const text = input.trim();
     if (!text && attachments.length === 0) return;
     setInput("");
     pendingSourcesRef.current = [];
     pendingTraceRef.current = [];
+    pendingPhasesRef.current = [];
     sawDeltasRef.current = false;
     busyRef.current = true;
     setActivity({ label: "Думаю", detail: "Понимаю запрос…" });
     setLiveSources([]);
     setLiveTrace([]);
+    setLiveReasoning("");
     setDraftReply("");
     setStreaming(true);
     try {
@@ -804,11 +917,13 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
   const interrupt = async () => {
     pendingSourcesRef.current = [];
     pendingTraceRef.current = [];
+    pendingPhasesRef.current = [];
     sawDeltasRef.current = false;
     busyRef.current = false;
     setActivity(null);
     setLiveSources([]);
     setLiveTrace([]);
+    setLiveReasoning("");
     setDraftReply("");
     setStreaming(false);
     try {
@@ -861,9 +976,12 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
           onSelectOutput={(id) => void chooseOutput(id)}
           onOutputVolume={changeOutputVolume}
           onTtsVolume={changeTtsVolume}
+          maximized={maximized}
           onRefreshVolumes={() => void refreshVolumes()}
           onMinimize={() => void windowMinimize()}
-          onToggleMaximize={() => void windowToggleMaximize()}
+          onToggleMaximize={() =>
+            void windowToggleMaximize().then((value) => setMaximized(value))
+          }
           onHide={() => void windowHide()}
         />
 
@@ -887,6 +1005,7 @@ export default function MainWindow({ initial }: { initial: InitialState }) {
                 activity={activity}
                 liveSources={liveSources}
                 liveTrace={liveTrace}
+                liveReasoning={liveReasoning}
                 streamingReply={draftReply}
                 suspended={!windowVisible}
                 muted={muted}

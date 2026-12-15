@@ -8,6 +8,7 @@ interface TitleBarProps {
   selectedOutput: string;
   outputVolume: number;
   ttsVolume: number;
+  maximized: boolean;
   onSelectOutput: (id: string) => void;
   onOutputVolume: (value: number) => void;
   onTtsVolume: (value: number) => void;
@@ -35,6 +36,7 @@ export default function TitleBar({
   selectedOutput,
   outputVolume,
   ttsVolume,
+  maximized,
   onSelectOutput,
   onOutputVolume,
   onTtsVolume,
@@ -160,10 +162,10 @@ export default function TitleBar({
               type="button"
               className="titlebar-button"
               onClick={onToggleMaximize}
-              aria-label="Развернуть"
-              title="Развернуть"
+              aria-label={maximized ? "Восстановить" : "Развернуть"}
+              title={maximized ? "Восстановить" : "Развернуть"}
             >
-              <Icon name="maximize" className="h-3.5 w-3.5" />
+              <Icon name={maximized ? "restore" : "maximize"} className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"

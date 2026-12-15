@@ -24,6 +24,7 @@ export type IconName =
   | "close"
   | "minimize"
   | "maximize"
+  | "restore"
   | "download"
   | "plus"
   | "history"
@@ -127,6 +128,12 @@ const paths: Record<IconName, ReactNode> = {
   close: <path d="m6 6 12 12M18 6 6 18" />,
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />,
+  restore: (
+    <>
+      <rect x="4.5" y="8" width="11" height="11" rx="1.5" />
+      <path d="M8.5 8V5.5h10v11h-2.5" />
+    </>
+  ),
   download: (
     <>
       <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5" />
